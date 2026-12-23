@@ -63,12 +63,14 @@ $NodeStageDir      = Join-Path $RuntimeRoot "node"
 $RouterStageDir    = Join-Path $RuntimeRoot "router"
 $McpStageDir       = Join-Path $RuntimeRoot "mcp"
 $BackendStageDir   = Join-Path $RuntimeRoot "backend"
+$FrontendStageDir  = Join-Path $RuntimeRoot "frontend\dist"
 $DownloadCacheDir  = Join-Path $OutputDir "cache"
 $ManifestPath      = Join-Path $RuntimeRoot "runtime-manifest.json"
 $SystemTarExe      = Join-Path $env:WINDIR "System32\tar.exe"
 $VerifyGateScript  = Join-Path $ScriptDir "verify-staged-runtime.py"
 $WheelGateScript   = Join-Path $ScriptDir "check_python_wheels.py"
 $BackendPyproject  = Join-Path $RepoRoot "backend\pyproject.toml"
+$FrontendDistSrc   = Join-Path $RepoRoot "frontend\dist"
 $RouterRootDir     = Join-Path $RepoRoot "router\freellmapi"
 $RouterServerDir   = Join-Path $RouterRootDir "server"
 $RouterPackageJson = Join-Path $RouterServerDir "package.json"
@@ -277,6 +279,8 @@ if ($DryRun) {
     Write-StageLog "DryRun validation plan:" "Cyan"
     Write-StageLog "  1. Python PBS ($PythonVersion+$PythonReleaseTag) -> $PythonStageDir" "Gray"
     Write-StageLog "     - Write python312._pth (Lib, Lib\site-packages, DLLs, ..\backend, ., import site)" "Gray"
+    Write-StageLog "     - Stage backend/app, backend/prompts, backend/profiles, backend/mcp_servers.json -> $BackendStageDir (no .env/.db/.venv/tests)" "Gray"
+    Write-StageLog "     - Stage frontend/dist -> $FrontendStageDir (when prebuilt)" "Gray"
     Write-StageLog "     - Install binary wheels via: uv pip install --only-binary=:all:" "Gray"
     Write-StageLog "     - Pre-compile bytecode via: python.exe -m compileall -q -o 1" "Gray"
     Write-StageLog "     - Trim bloat while preserving LICENSE*/COPYING*/NOTICE*/AUTHORS*/METADATA" "Gray"
@@ -335,9 +339,33 @@ $PthPath = Join-Path $PythonStageDir "python312._pth"
 [System.IO.File]::WriteAllLines($PthPath, $PthLines, [System.Text.UTF8Encoding]::new($false))
 Write-StageLog "Wrote isolated $PthPath" "Green"
 
-# Copy backend/app into staged/runtime/backend
+# Copy backend/app and required runtime assets into staged/runtime/backend
+# (never copy .env, .db, .venv, or tests/)
 Copy-Item -Path (Join-Path $RepoRoot "backend\app") -Destination (Join-Path $BackendStageDir "app") -Recurse -Force
+foreach ($assetDir in @("prompts", "profiles")) {
+    $srcDir = Join-Path $RepoRoot "backend\$assetDir"
+    if (-not (Test-Path -LiteralPath $srcDir)) {
+        throw "Required backend runtime directory missing: $srcDir"
+    }
+    Copy-Item -Path $srcDir -Destination (Join-Path $BackendStageDir $assetDir) -Recurse -Force
+}
+$McpConfigSrc = Join-Path $RepoRoot "backend\mcp_servers.json"
+if (-not (Test-Path -LiteralPath $McpConfigSrc)) {
+    throw "Required backend runtime config missing: $McpConfigSrc"
+}
+Copy-Item -LiteralPath $McpConfigSrc -Destination (Join-Path $BackendStageDir "mcp_servers.json") -Force
 Copy-Item -LiteralPath $BrandJsonPath -Destination (Join-Path $RuntimeRoot "brand.json") -Force
+
+# Stage built frontend/dist into staged/runtime/frontend/dist when already built.
+# (In CI Job 1, npm run build runs after Python staging/notices generation and repacks runtime.tar.)
+if (Test-Path -LiteralPath (Join-Path $FrontendDistSrc "index.html")) {
+    New-Item -ItemType Directory -Path $FrontendStageDir -Force | Out-Null
+    Copy-Item -Path (Join-Path $FrontendDistSrc "*") -Destination $FrontendStageDir -Recurse -Force
+    Write-StageLog "Staged frontend/dist -> $FrontendStageDir" "Green"
+}
+else {
+    Write-StageLog "WARN: frontend/dist/index.html not found yet; ensure frontend is built and staged before packaging." "Yellow"
+}
 
 # Install binary wheels via uv pip install --only-binary=:all:
 $StagedPythonExe = Join-Path $PythonStageDir "python.exe"

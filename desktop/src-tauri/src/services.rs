@@ -304,12 +304,18 @@ pub fn logs_dir_for(root: &Path) -> PathBuf {
     root.join("data").join("logs")
 }
 
-/// Returns `true` if `frontend/dist/index.html` exists under `root`.
+/// Returns `true` if `index.html` exists in packaged (`runtime/frontend/dist`) or dev (`frontend/dist`) layout under `root`.
 pub fn has_frontend_dist(root: &Path) -> bool {
-    root.join("frontend")
+    root.join("runtime")
+        .join("frontend")
         .join("dist")
         .join("index.html")
         .is_file()
+        || root
+            .join("frontend")
+            .join("dist")
+            .join("index.html")
+            .is_file()
 }
 
 /// Build lean Node.js V8 launch flags for FreeLLMAPI Router targeting a specific entry script.
@@ -1696,6 +1702,16 @@ mod tests {
         assert!(!root.join("start-opensolen.ps1").exists());
         assert!(!root.join("backend").exists());
         assert!(is_opensolen_root(&root));
+
+        assert!(!has_frontend_dist(&root));
+        let staged_dist_index = root
+            .join("runtime")
+            .join("frontend")
+            .join("dist")
+            .join("index.html");
+        fs::create_dir_all(staged_dist_index.parent().unwrap()).unwrap();
+        fs::write(&staged_dist_index, "<html></html>").unwrap();
+        assert!(has_frontend_dist(&root));
 
         let resolved = resolve_opensolen_root_from(
             None,

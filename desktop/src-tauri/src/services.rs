@@ -233,15 +233,28 @@ pub struct ServiceSupervisor {
     restart_in_progress: AtomicBool,
 }
 
-/// Checks if a directory looks like the OpenSolen repository root.
+/// Checks if a directory looks like a valid OpenSolen root (dev checkout or packaged runtime layout).
 pub fn is_opensolen_root(candidate: &Path) -> bool {
-    candidate.join("backend").join("app").join("main.py").is_file()
-        && candidate.join("start-opensolen.ps1").is_file()
+    let is_dev_root = candidate.join("backend").join("app").join("main.py").is_file()
+        && candidate.join("start-opensolen.ps1").is_file();
+    let is_packaged_root = candidate
+        .join("runtime")
+        .join("python")
+        .join("python.exe")
+        .is_file()
+        && candidate
+            .join("runtime")
+            .join("backend")
+            .join("app")
+            .join("main.py")
+            .is_file();
+    is_dev_root || is_packaged_root
 }
 
 /// Pure, testable OpenSolen root resolution:
 /// 1. `OPENSOLEN_ROOT` env override (if set and non-empty)
-/// 2. Walk up from `exe_path` until `backend/app/main.py` and `start-opensolen.ps1` exist
+/// 2. Walk up from `exe_path` until either dev (`backend/app/main.py` + `start-opensolen.ps1`)
+///    or packaged (`runtime/python/python.exe` + `runtime/backend/app/main.py`) layout exists
 /// 3. Fallback path (e.g. `D:\Projects\OpenSolen`) if present
 pub fn resolve_opensolen_root_from(
     env_override: Option<&str>,
@@ -414,20 +427,39 @@ pub fn build_service_specs_with_router_token(
     };
 
     // 2. OpenSolen Backend (SO_EXCLUSIVEADDRUSE dynamic binding + --ipc-stdin)
-    let backend_dir = root.join("backend");
-    let venv_python = backend_dir
+    // Prefer staged embedded runtime (runtime/python/python.exe + runtime/backend/app/main.py)
+    // in installed and portable layouts; fall back to dev checkout (backend/.venv).
+    let staged_backend_dir = root.join("runtime").join("backend");
+    let staged_backend_main = staged_backend_dir.join("app").join("main.py");
+    let embedded_python = root.join("runtime").join("python").join("python.exe");
+    let staged_backend_available = embedded_python.is_file() && staged_backend_main.is_file();
+
+    let dev_backend_dir = root.join("backend");
+    let venv_python = dev_backend_dir
         .join(".venv")
         .join("Scripts")
         .join("python.exe");
-    let embedded_python = root.join("runtime").join("python").join("python.exe");
-    let (python_exe, is_embedded_runtime) = if venv_python.is_file() {
-        (venv_python, false)
-    } else if embedded_python.is_file() {
-        (embedded_python, true)
-    } else {
-        (venv_python, false)
-    };
-    let backend_available = backend_dir.is_dir() && python_exe.is_file();
+    let dev_backend_available = dev_backend_dir.is_dir() && venv_python.is_file();
+
+    let (python_exe, backend_dir, is_embedded_runtime, backend_available, backend_reason) =
+        if staged_backend_available {
+            (embedded_python, staged_backend_dir, true, true, None)
+        } else if dev_backend_available {
+            (venv_python, dev_backend_dir, false, true, None)
+        } else if dev_backend_dir.is_dir() && embedded_python.is_file() {
+            (embedded_python, dev_backend_dir, true, true, None)
+        } else {
+            (
+                venv_python,
+                dev_backend_dir,
+                false,
+                false,
+                Some(
+                    "runtime/python/python.exe + runtime/backend/app/main.py or backend/.venv/Scripts/python.exe not found"
+                        .to_string(),
+                ),
+            )
+        };
     let backend_spec = ServiceSpec {
         kind: ServiceKind::Backend,
         program: python_exe,
@@ -439,11 +471,7 @@ pub fn build_service_specs_with_router_token(
         ],
         log_path: logs_dir.join(ServiceKind::Backend.log_filename()),
         available: backend_available,
-        unavailable_reason: if backend_available {
-            None
-        } else {
-            Some("backend/.venv/Scripts/python.exe not found".to_string())
-        },
+        unavailable_reason: backend_reason,
     };
 
     vec![freellm_spec, backend_spec]
@@ -1646,6 +1674,58 @@ mod tests {
             .env
             .iter()
             .any(|(k, v)| k == "ROUTER_TOKEN" && v == "tok-staged"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_packaged_runtime_root_and_builds_backend_spec_without_dev_files() {
+        let root = make_temp_dir("packaged-root");
+        let exe_path = root.join("OpenSolen.exe");
+        fs::write(&exe_path, b"").unwrap();
+
+        // Only packaged runtime layout exists: no start-opensolen.ps1, no <root>/backend/
+        let embedded_python = root.join("runtime").join("python").join("python.exe");
+        let staged_backend_dir = root.join("runtime").join("backend");
+        let staged_main_py = staged_backend_dir.join("app").join("main.py");
+        fs::create_dir_all(embedded_python.parent().unwrap()).unwrap();
+        fs::write(&embedded_python, b"").unwrap();
+        fs::create_dir_all(staged_main_py.parent().unwrap()).unwrap();
+        fs::write(&staged_main_py, "# stub").unwrap();
+
+        assert!(!root.join("start-opensolen.ps1").exists());
+        assert!(!root.join("backend").exists());
+        assert!(is_opensolen_root(&root));
+
+        let resolved = resolve_opensolen_root_from(
+            None,
+            Some(&exe_path),
+            Path::new("Z:\\nonexistent-opensolen-fallback"),
+        );
+        assert_eq!(resolved, root);
+
+        let specs = build_service_specs_with_router_token(&root, Some("tok-pkg"));
+        let backend = &specs[1];
+        assert_eq!(backend.kind, ServiceKind::Backend);
+        assert!(backend.available);
+        assert_eq!(backend.unavailable_reason, None);
+        assert_eq!(backend.program, embedded_python);
+        assert_eq!(backend.working_dir, staged_backend_dir);
+        assert_eq!(
+            backend.args,
+            vec![
+                "-I",
+                "-s",
+                "-B",
+                "-m",
+                "app.main",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8080",
+                "--ipc-stdin",
+            ]
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

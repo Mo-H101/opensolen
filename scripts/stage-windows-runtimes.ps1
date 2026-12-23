@@ -88,7 +88,7 @@ $MinMsvcpVersion = [Version]"14.42.0.0"
 $PythonArchiveName = "cpython-$PythonVersion+$PythonReleaseTag-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 $PythonDownloadUri = ([System.UriBuilder]::new("https", $PythonDownloadHost, 443, "/$PythonDownloadRepo/releases/download/$PythonReleaseTag/$PythonArchiveName")).Uri.AbsoluteUri
 $NodeExeUri        = ([System.UriBuilder]::new("https", $NodeDownloadHost, 443, "/dist/v$NodeVersion/win-x64/node.exe")).Uri.AbsoluteUri
-$NodeLicenseUri    = ([System.UriBuilder]::new("https", $NodeDownloadHost, 443, "/dist/v$NodeVersion/LICENSE")).Uri.AbsoluteUri
+$NodeLicenseUri    = ([System.UriBuilder]::new("https", "raw.githubusercontent.com", 443, "/nodejs/node/v$NodeVersion/LICENSE")).Uri.AbsoluteUri
 
 function Write-StageLog {
     param([string]$Message, [string]$Color = "Cyan")
@@ -115,13 +115,13 @@ function Assert-FileSha256 {
 }
 
 function Find-MsvcCrtDirectory {
+    $seenDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $candidates = New-Object System.Collections.Generic.List[string]
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path -LiteralPath $vswhere) {
-        $vsInstalls = & $vswhere -all -products * -property installationPath 2>$null
-        foreach ($install in @($vsInstalls)) {
-            if ([string]::IsNullOrWhiteSpace($install)) { continue }
-            $redistBase = Join-Path $install "VC\Redist\MSVC"
+        $vsInstalls = @(& $vswhere -all -products * -property installationPath 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+        foreach ($install in $vsInstalls) {
+            $redistBase = Join-Path ([string]$install) "VC\Redist\MSVC"
             if (Test-Path -LiteralPath $redistBase) {
                 $verDirs = Get-ChildItem -LiteralPath $redistBase -Directory -ErrorAction SilentlyContinue |
                     Sort-Object Name -Descending
@@ -131,29 +131,45 @@ function Find-MsvcCrtDirectory {
                             $_.Name -like "Microsoft.VC*.CRT" -and
                             $_.FullName -like "*\x64\*" -and
                             $_.FullName -notlike "*\onecore\*" -and
+                            $_.FullName -notlike "*\spectre\*" -and
                             $_.FullName -notlike "*\debug_nonredist\*"
                         }
                     foreach ($cm in $crtMatches) {
-                        $candidates.Add($cm.FullName)
+                        $fullPath = [string]$cm.FullName
+                        if ($seenDirs.Add($fullPath)) {
+                            [void]$candidates.Add($fullPath)
+                        }
                     }
                 }
             }
         }
     }
 
+    $validMatches = New-Object System.Collections.Generic.List[object]
     foreach ($dir in $candidates) {
-        $msvcpPath = Join-Path $dir "msvcp140.dll"
+        $dirStr = [string]$dir
+        $msvcpPath = Join-Path $dirStr "msvcp140.dll"
         if (-not (Test-Path -LiteralPath $msvcpPath)) { continue }
         $fvi = (Get-Item -LiteralPath $msvcpPath).VersionInfo
         $ver = [Version]::new($fvi.FileMajorPart, $fvi.FileMinorPart, $fvi.FileBuildPart, $fvi.FilePrivatePart)
         if ($ver -ge $MinMsvcpVersion) {
-            return @{
-                Directory = $dir
+            [void]$validMatches.Add([pscustomobject]@{
+                Directory    = $dirStr
+                Version      = $ver
                 MsvcpVersion = $ver.ToString()
-            }
+            })
         }
     }
-    return $null
+
+    if ($validMatches.Count -eq 0) {
+        return $null
+    }
+
+    $best = $validMatches | Sort-Object Version -Descending | Select-Object -First 1
+    return @{
+        Directory    = [string]$best.Directory
+        MsvcpVersion = [string]$best.MsvcpVersion
+    }
 }
 
 function Test-IsPreservedLicenseOrMetadataFile {
@@ -393,9 +409,28 @@ Write-StageLog "Trimming Python runtime bloat (preserving all license & metadata
 Remove-PythonBloatSafely -PythonRoot $PythonStageDir
 
 # 2. Copy unmodified MSVC CRT DLLs beside python.exe
-Write-StageLog "Copying unmodified MSVC CRT DLLs from $($crtInfo.Directory)..."
+# Note: vcomp140.dll lives in sibling Microsoft.VC*.OpenMP under the same x64 redist folder.
+$crtDir = [string](@($crtInfo.Directory) | Select-Object -First 1)
+$x64RedistDir = Split-Path -Parent $crtDir
+$openMpDir = ""
+if (-not [string]::IsNullOrWhiteSpace($x64RedistDir) -and (Test-Path -LiteralPath $x64RedistDir)) {
+    $openMpMatch = Get-ChildItem -LiteralPath $x64RedistDir -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "Microsoft.VC*.OpenMP" } |
+        Sort-Object Name -Descending |
+        Select-Object -First 1
+    if ($null -ne $openMpMatch) {
+        $openMpDir = [string]$openMpMatch.FullName
+    }
+}
+Write-StageLog "Copying unmodified MSVC CRT DLLs from $crtDir..."
 foreach ($dll in $RequiredCrtDlls) {
-    $srcDll = Join-Path $crtInfo.Directory $dll
+    $srcDll = Join-Path $crtDir $dll
+    if (-not (Test-Path -LiteralPath $srcDll) -and -not [string]::IsNullOrWhiteSpace($openMpDir)) {
+        $openMpCandidate = Join-Path $openMpDir $dll
+        if (Test-Path -LiteralPath $openMpCandidate) {
+            $srcDll = $openMpCandidate
+        }
+    }
     if (-not (Test-Path -LiteralPath $srcDll)) {
         throw "Required MSVC CRT DLL missing: $srcDll"
     }
@@ -525,7 +560,7 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host $SmokeJsonRaw
     throw "Release-blocking smoke gate FAILED (exit code $LASTEXITCODE)."
 }
-$SmokeReport = $SmokeJsonRaw | ConvertFrom-Json
+$SmokeReport = ($SmokeJsonRaw -join "`n") | ConvertFrom-Json
 Write-StageLog "Smoke gate PASSED: Python $($SmokeReport.python_version), SQLite $($SmokeReport.sqlite.sqlite_version)" "Green"
 
 # 5. Emit runtime-manifest.json & pack uncompressed POSIX pax runtime.tar

@@ -26,8 +26,8 @@ param(
     [string]$OutputDir = "",
     [string]$TarOutputPath = "",
     [string]$PythonVersion = "3.12.16",
-    [string]$PythonReleaseTag = "20261026",
-    [string]$PythonArchiveSha256 = "1f2ab53880fc67ea323398c6388e05af28addc99a8e389209f08a51fdff4b149",
+    [string]$PythonReleaseTag = "20261215",
+    [string]$PythonArchiveSha256 = "51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da",
     [string]$PythonDownloadHost = "github.com",
     [string]$PythonDownloadRepo = "astral-sh/python-build-standalone",
     [string]$NodeVersion = "24.14.0",
@@ -519,16 +519,28 @@ if (-not (Test-Path -LiteralPath $RouterEntry)) {
     $RouterEntry = Join-Path $RouterServerDir "src\index.ts"
 }
 $StagedRouterCjs = Join-Path $RouterStageDir "router.cjs"
-Write-StageLog "Bundling FreeLLMAPI router -> $StagedRouterCjs (externalizing better-sqlite3, sharp)..."
-& npx --yes esbuild $RouterEntry `
-    --bundle `
-    --platform=node `
-    --target=node24 `
-    --format=cjs `
-    --external:better-sqlite3 `
-    --external:sharp `
-    "--outfile=$StagedRouterCjs"
-if ($LASTEXITCODE -ne 0) { throw "esbuild failed for FreeLLMAPI router." }
+$RouterImportMetaShim = Join-Path $OutputDir "opensolen-import-meta-url-shim.js"
+$ShimContent = "const __opensolen_url = require('url');`nexport const __opensolen_import_meta_url = __opensolen_url.pathToFileURL(__filename).href;`n"
+[System.IO.File]::WriteAllText($RouterImportMetaShim, $ShimContent, [System.Text.UTF8Encoding]::new($false))
+Write-StageLog "Bundling FreeLLMAPI router -> $StagedRouterCjs (externalizing better-sqlite3, sharp; shimming import.meta.url)..."
+try {
+    & npx --yes esbuild $RouterEntry `
+        --bundle `
+        --platform=node `
+        --target=node24 `
+        --format=cjs `
+        --external:better-sqlite3 `
+        --external:sharp `
+        "--inject:$RouterImportMetaShim" `
+        "--define:import.meta.url=__opensolen_import_meta_url" `
+        "--outfile=$StagedRouterCjs"
+    if ($LASTEXITCODE -ne 0) { throw "esbuild failed for FreeLLMAPI router." }
+}
+finally {
+    if (Test-Path -LiteralPath $RouterImportMetaShim) {
+        Remove-Item -LiteralPath $RouterImportMetaShim -Force -ErrorAction SilentlyContinue
+    }
+}
 
 $RouterLicenseSrc = Join-Path $RouterRootDir "LICENSE"
 if (Test-Path -LiteralPath $RouterLicenseSrc) {

@@ -29,7 +29,7 @@
       IntOp $R0 $R0 + 1
     ${Loop}
 
-    ; Path-scoped fallback: terminate ONLY processes whose ExecutablePath starts with $INSTDIR\
+    ; Path-scoped fallback: terminate ONLY processes whose ExecutablePath starts with $INSTDIR
     ${If} $R1 != 0
       DetailPrint "Stopping remaining path-scoped processes under $INSTDIR..."
       nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$inst = [System.IO.Path]::GetFullPath(\"$INSTDIR\").TrimEnd(\"\\\") + \"\\\"; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$inst, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"'

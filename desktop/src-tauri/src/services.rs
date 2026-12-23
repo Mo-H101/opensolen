@@ -163,14 +163,14 @@ impl ServiceKind {
 
     pub fn log_filename(self) -> &'static str {
         match self {
-            ServiceKind::FreeLlmApi => "desktop-freellmapi.log",
+            ServiceKind::FreeLlmApi => "desktop-router.log",
             ServiceKind::Backend => "desktop-backend.log",
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
-            ServiceKind::FreeLlmApi => "FreeLLMAPI",
+            ServiceKind::FreeLlmApi => "Model Router",
             ServiceKind::Backend => "OpenSolen Backend",
         }
     }
@@ -1202,7 +1202,7 @@ impl ServiceSupervisor {
         if let Some(mut child) = freellm_child.take() {
             append_desktop_log(
                 &root,
-                &format!("Stopping managed FreeLLMAPI (PID {})", child.id()),
+                &format!("Stopping managed Model Router (PID {})", child.id()),
             );
             terminate_child(&mut child);
         }
@@ -1586,7 +1586,7 @@ mod tests {
             .any(|(k, v)| k == "FREELLMAPI_API_KEY" && v == "ephemeral-router-tok"));
         assert_eq!(
             freellm.log_path,
-            root.join("data").join("logs").join("desktop-freellmapi.log")
+            root.join("data").join("logs").join("desktop-router.log")
         );
 
         let backend = &specs[1];

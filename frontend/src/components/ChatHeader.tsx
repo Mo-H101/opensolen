@@ -128,7 +128,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       (m) =>
         m.id.toLowerCase().includes(q) ||
         m.owned_by.toLowerCase().includes(q) ||
-        (m.id === 'auto' && 'auto router freellmapi'.includes(q))
+        (m.id === 'auto' && 'auto model router'.includes(q))
     );
   }, [models, modelSearchQuery]);
 
@@ -206,7 +206,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             <span className="truncate">{selectedModelDisplay}</span>
             {selectedModelId === 'auto' && (
               <span className="hidden lg:inline text-[11px] px-1.5 py-0.5 rounded-md shrink-0 bg-[var(--bg-l3)] text-[var(--text-secondary)]">
-                FreeLLMAPI
+                Model Router
               </span>
             )}
             <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
@@ -281,7 +281,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                                   </div>
                                   <p className="text-xs mt-0.5 leading-snug truncate text-[var(--text-secondary)]">
                                     {isAuto
-                                      ? 'Mode-aware routing across FreeLLMAPI providers'
+                                      ? 'Mode-aware routing across Model Router providers'
                                       : `Provider: ${model.owned_by}`}
                                   </p>
                                 </div>

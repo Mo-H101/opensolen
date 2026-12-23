@@ -175,7 +175,7 @@ class FreeLLMAPIClient:
                 timeout=15.0,
             )
         except httpx.TimeoutException as exc:
-            raise FreeLLMAPITimeout("FreeLLMAPI model discovery timed out.") from exc
+            raise FreeLLMAPITimeout("Model Router model discovery timed out.") from exc
         except httpx.HTTPError as exc:
             raise FreeLLMAPIHTTPError(0, str(exc)) from exc
 
@@ -221,7 +221,7 @@ class FreeLLMAPIClient:
                 json=request_payload,
             )
         except httpx.TimeoutException as exc:
-            raise FreeLLMAPITimeout("FreeLLMAPI request timed out.") from exc
+            raise FreeLLMAPITimeout("Model Router request timed out.") from exc
         except httpx.HTTPError as exc:
             raise FreeLLMAPIHTTPError(0, str(exc)) from exc
 
@@ -334,7 +334,7 @@ class FreeLLMAPIClient:
             # Propagate cancellation cleanly on client disconnect or stop request
             raise
         except httpx.TimeoutException as exc:
-            raise FreeLLMAPITimeout("FreeLLMAPI stream timed out.") from exc
+            raise FreeLLMAPITimeout("Model Router stream timed out.") from exc
         except httpx.HTTPError as exc:
             raise FreeLLMAPIHTTPError(0, str(exc)) from exc
 

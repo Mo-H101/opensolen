@@ -292,3 +292,18 @@ fn tauri_bundle_conf_includes_runtime_tar_for_nsis_hook() {
         "tauri.bundle.conf.json must include resources/runtime.tar (got: {resources:?})"
     );
 }
+
+#[test]
+fn nsis_english_lang_file_defines_create_desktop_and_delete_app_data() {
+    let lang_path = manifest_dir().join("nsis").join("English.nsh");
+    let raw = fs::read_to_string(&lang_path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", lang_path.display()));
+    assert!(
+        raw.contains("LangString createDesktop ${LANG_ENGLISH}"),
+        "English.nsh must define createDesktop so the NSIS Finish page shortcut checkbox is never blank"
+    );
+    assert!(
+        raw.contains("LangString deleteAppData ${LANG_ENGLISH}"),
+        "English.nsh must define deleteAppData for the opt-in uninstall checkbox"
+    );
+}

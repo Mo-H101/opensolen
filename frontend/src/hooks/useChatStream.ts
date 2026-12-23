@@ -1,0 +1,1332 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ImageAttachment,
+  MemoryStatus,
+  NotebookSummary,
+  ToolActivityItem,
+  ToolApprovalRequest,
+  fetchConversation,
+  fetchMemoryStatus,
+  fetchNotebooks,
+  respondToToolApproval,
+  resumeChatStream,
+  selectConversationBranch,
+  stopGeneration,
+  streamChat,
+  streamEditMessage,
+  streamRegenerate,
+} from '../api/opensolen';
+import type { ChatStreamStatus } from '../utils/chatHelpers';
+import {
+  UIConversation,
+  UIMessage,
+  formatTime,
+  mapBackendMessages,
+  splitThinkingTags,
+} from '../types/chat';
+
+function mergeImages(
+  existing?: ImageAttachment[],
+  incoming?: ImageAttachment[]
+): ImageAttachment[] | undefined {
+  if (!incoming || incoming.length === 0) return existing;
+  const merged = [...(existing || [])];
+  const seen = new Set(merged.map((img) => img.file_id));
+  for (const img of incoming) {
+    if (img?.file_id && !seen.has(img.file_id)) {
+      merged.push(img);
+      seen.add(img.file_id);
+    }
+  }
+  return merged;
+}
+
+interface UseChatStreamOptions {
+  activeConvId: string | null;
+  activeConversation: UIConversation | null;
+  activeNotebookId: number | null;
+  selectedModelId: string;
+  selectedAssistant: string;
+  deepThink: boolean;
+  agentMode: boolean;
+  deepResearch?: boolean;
+  escalate: boolean;
+  attachedSourceIds: string[];
+  searchAllDocs: boolean;
+  pendingImages?: ImageAttachment[];
+  clearPendingImages?: () => void;
+  input: string;
+  setInput: React.Dispatch<React.SetStateAction<string>>;
+  setConversations: React.Dispatch<React.SetStateAction<UIConversation[]>>;
+  setActiveConvId: React.Dispatch<React.SetStateAction<string | null>>;
+  setNotebooks: React.Dispatch<React.SetStateAction<NotebookSummary[]>>;
+  setMemoryStatus: React.Dispatch<React.SetStateAction<MemoryStatus | null>>;
+  showToast: (msg: string) => void;
+}
+
+export function useChatStream({
+  activeConvId,
+  activeConversation,
+  activeNotebookId,
+  selectedModelId,
+  selectedAssistant,
+  deepThink,
+  agentMode,
+  deepResearch = false,
+  escalate,
+  attachedSourceIds,
+  searchAllDocs,
+  pendingImages = [],
+  clearPendingImages,
+  input,
+  setInput,
+  setConversations,
+  setActiveConvId,
+  setNotebooks,
+  setMemoryStatus,
+  showToast,
+}: UseChatStreamOptions) {
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [streamStatus, setStreamStatus] = useState<ChatStreamStatus>('idle');
+  const [streamingConvId, setStreamingConvId] = useState<string | null>(null);
+  const [pendingApproval, setPendingApproval] = useState<ToolApprovalRequest | null>(null);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingMsgDraft, setEditingMsgDraft] = useState('');
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Abort any in-flight SSE stream cleanly on unmount
+  useEffect(() => {
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleStopGenerating = useCallback(async () => {
+    setPendingApproval(null);
+    if (streamingConvId) {
+      stopGeneration(streamingConvId).catch(() => {});
+    }
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setIsGenerating(false);
+    setStreamStatus('idle');
+    setStreamingConvId(null);
+  }, [streamingConvId]);
+
+  const handleToolApprovalDecision = useCallback(
+    async (approvalId: string, approved: boolean) => {
+      try {
+        await respondToToolApproval(approvalId, approved);
+        setPendingApproval((prev) =>
+          prev?.approval_id === approvalId ? null : prev
+        );
+        showToast(approved ? 'Tool call approved' : 'Tool call denied');
+      } catch (err) {
+        setPendingApproval((prev) =>
+          prev?.approval_id === approvalId ? null : prev
+        );
+        showToast(
+          err instanceof Error ? err.message : 'Approval request expired'
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const handleStartEditMessage = useCallback(
+    (msg: UIMessage) => {
+      if (isGenerating || msg.dbId == null) return;
+      setEditingMsgId(msg.id);
+      setEditingMsgDraft(msg.content);
+    },
+    [isGenerating]
+  );
+
+  const handleCancelEditMessage = useCallback(() => {
+    setEditingMsgId(null);
+    setEditingMsgDraft('');
+  }, []);
+
+  const handleSendMessage = useCallback(
+    async (overridePrompt: string | null = null) => {
+      const textToSend = (overridePrompt !== null ? overridePrompt : input).trim();
+      const imagesToSend = overridePrompt !== null ? [] : pendingImages;
+      if ((!textToSend && imagesToSend.length === 0) || isGenerating) return;
+
+      const fullUserText = textToSend;
+      const imageFileIds = imagesToSend.map((img) => img.file_id);
+      const nowTime = formatTime();
+      const tempConvId = activeConvId || `temp-${Date.now()}`;
+      const userMsgId = `u-${Date.now()}`;
+      const assistantMsgId = `a-${Date.now() + 1}`;
+
+      const userMsg: UIMessage = {
+        id: userMsgId,
+        role: 'user',
+        content: fullUserText,
+        images: imagesToSend.length > 0 ? imagesToSend : undefined,
+        timestamp: nowTime,
+      };
+
+      const placeholderAiMsg: UIMessage = {
+        id: assistantMsgId,
+        role: 'assistant',
+        model: selectedModelId === 'auto' ? 'OpenSolen' : selectedModelId,
+        content: '',
+        reasoning: null,
+        routedVia: null,
+        escalated: escalate,
+        isDeepResearch: deepResearch,
+        timestamp: nowTime,
+        feedback: null,
+      };
+
+      const targetNbId = activeConversation?.notebookId ?? activeNotebookId ?? null;
+
+      if (!activeConvId) {
+        const titleSeed = textToSend || 'Image analysis';
+        const tempTitle = titleSeed.length > 36 ? `${titleSeed.slice(0, 36)}…` : titleSeed;
+        const newConv: UIConversation = {
+          id: tempConvId,
+          title: tempTitle,
+          group: 'Today',
+          updatedAt: nowTime,
+          assistant: selectedAssistant,
+          notebookId: targetNbId,
+          messages: [userMsg, placeholderAiMsg],
+          loaded: true,
+        };
+        setConversations((prev) => [newConv, ...prev]);
+        setActiveConvId(tempConvId);
+      } else {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === tempConvId
+              ? {
+                  ...c,
+                  assistant: selectedAssistant,
+                  messages: [...c.messages, userMsg, placeholderAiMsg],
+                  updatedAt: nowTime,
+                  group: 'Today',
+                }
+              : c
+          )
+        );
+      }
+
+      setInput('');
+      if (imagesToSend.length > 0) {
+        clearPendingImages?.();
+      }
+      setIsGenerating(true);
+      setStreamStatus('submitted');
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      let resolvedConvId = activeConvId || tempConvId;
+      let rawContent = '';
+      let streamReasoning = '';
+
+      try {
+        await streamChat(
+          {
+            conversation_id: activeConvId,
+            notebook_id: targetNbId,
+            message: fullUserText,
+            model: selectedModelId,
+            assistant: selectedAssistant,
+            deep_think: deepThink,
+            agent_mode: agentMode,
+            deep_research: deepResearch,
+            escalate,
+            knowledge_source_ids: attachedSourceIds.length > 0 ? attachedSourceIds : undefined,
+            search_all_documents: searchAllDocs,
+            image_file_ids: imageFileIds.length > 0 ? imageFileIds : undefined,
+          },
+          {
+            onConversation: ({ conversation_id, user_message_id, notebook_id, images }) => {
+              const prevId = resolvedConvId;
+              resolvedConvId = conversation_id;
+              setStreamingConvId(conversation_id);
+              setStreamStatus('streaming');
+              const patchUserMsg = (m: UIMessage) =>
+                m.id === userMsgId
+                  ? {
+                      ...m,
+                      dbId: user_message_id,
+                      images: images && images.length > 0 ? images : m.images,
+                    }
+                  : m;
+              if (prevId !== conversation_id) {
+                setConversations((prev) =>
+                  prev.map((c) =>
+                    c.id === prevId
+                      ? {
+                          ...c,
+                          id: conversation_id,
+                          notebookId: notebook_id !== undefined ? notebook_id : c.notebookId,
+                          messages: c.messages.map(patchUserMsg),
+                        }
+                      : c
+                  )
+                );
+                setActiveConvId(conversation_id);
+                if (targetNbId != null) {
+                  void fetchNotebooks().then(setNotebooks).catch(() => {});
+                }
+              } else {
+                setConversations((prev) =>
+                  prev.map((c) =>
+                    c.id === conversation_id
+                      ? {
+                          ...c,
+                          messages: c.messages.map(patchUserMsg),
+                        }
+                      : c
+                  )
+                );
+              }
+            },
+            onNewThreadCreated: ({ conversation_id, title, assistant, notebook_id }) => {
+              if (!conversation_id) return;
+              setConversations((prev) => {
+                if (prev.some((c) => c.id === conversation_id)) return prev;
+                return [
+                  {
+                    id: conversation_id,
+                    title: title || 'New Conversation',
+                    group: 'Today',
+                    updatedAt: formatTime(),
+                    updatedAtIso: new Date().toISOString(),
+                    assistant: assistant || selectedAssistant,
+                    notebookId: notebook_id ?? targetNbId,
+                    messages: [],
+                    loaded: true,
+                  },
+                  ...prev,
+                ];
+              });
+            },
+            onMemoryUpdated: ({ title, summary, tool }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                memoryUpdates: [
+                                  ...(m.memoryUpdates || []),
+                                  { title, summary, tool },
+                                ],
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              fetchMemoryStatus().then(setMemoryStatus).catch(() => {});
+            },
+            onSources: ({ sources }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId ? { ...m, sources } : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onMeta: ({ routed_via, mode, auto_mode, routing_tier, escalated }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                routedVia: routed_via ?? m.routedVia,
+                                mode: mode ?? m.mode,
+                                autoMode: auto_mode !== undefined ? auto_mode : m.autoMode,
+                                routingTier: routing_tier ?? m.routingTier,
+                                escalated: escalated !== undefined ? escalated : m.escalated,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onPlanUpdate: ({ steps }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId ? { ...m, planSteps: steps } : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onResearchProgress: (progress) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? { ...m, researchProgress: progress, isDeepResearch: true }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onToolApprovalRequired: (approval) => {
+              setPendingApproval(approval);
+            },
+            onToolStart: ({ id, name, arguments: args, args_preview }) => {
+              setPendingApproval((prev) => (prev?.tool_call_id === id ? null : prev));
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                toolActivities: [
+                                  ...(m.toolActivities || []),
+                                  {
+                                    id,
+                                    name,
+                                    arguments: args,
+                                    argsPreview: args_preview,
+                                    status: 'running',
+                                  },
+                                ],
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onToolResult: ({ id, name, summary, ok, result_preview, error_message, denied, images }) => {
+              const nextStatus: ToolActivityItem['status'] = ok
+                ? 'done'
+                : denied
+                ? 'denied'
+                : 'error';
+              setPendingApproval((prev) => (prev?.tool_call_id === id ? null : prev));
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) => {
+                          if (m.id !== assistantMsgId) return m;
+                          const existing = m.toolActivities || [];
+                          const hasItem = existing.some((t) => t.id === id);
+                          const nextActivities: ToolActivityItem[] = hasItem
+                            ? existing.map((t) =>
+                                t.id === id
+                                  ? {
+                                      ...t,
+                                      name,
+                                      summary,
+                                      resultPreview: result_preview ?? t.resultPreview,
+                                      errorMessage: error_message ?? t.errorMessage,
+                                      status: nextStatus,
+                                    }
+                                  : t
+                              )
+                            : [
+                                ...existing,
+                                {
+                                  id,
+                                  name,
+                                  arguments: {},
+                                  summary,
+                                  resultPreview: result_preview,
+                                  errorMessage: error_message,
+                                  status: nextStatus,
+                                },
+                              ];
+                          return {
+                            ...m,
+                            toolActivities: nextActivities,
+                            images: mergeImages(m.images, images),
+                          };
+                        }),
+                      }
+                    : c
+                )
+              );
+              fetchMemoryStatus()
+                .then((s) => setMemoryStatus(s))
+                .catch(() => {});
+            },
+            onDelta: ({ content, reasoning }) => {
+              if (content) rawContent += content;
+              if (reasoning) streamReasoning += reasoning;
+              const parsed = splitThinkingTags(rawContent);
+              const combinedReasoning =
+                [streamReasoning, parsed.reasoning].filter(Boolean).join('\n').trim() || null;
+
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                content: parsed.content,
+                                reasoning: combinedReasoning,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onTitle: ({ conversation_id, title }) => {
+              setConversations((prev) =>
+                prev.map((c) => (c.id === conversation_id ? { ...c, title } : c))
+              );
+            },
+            onDone: ({ message_id, routed_via, mode, auto_mode, images }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                dbId: message_id ?? m.dbId,
+                                routedVia: routed_via ?? m.routedVia,
+                                mode: mode ?? m.mode,
+                                autoMode: auto_mode !== undefined ? auto_mode : m.autoMode,
+                                images: mergeImages(m.images, images),
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onError: (errMsg) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                content: m.content
+                                  ? `${m.content}\n\n[Error: ${errMsg}]`
+                                  : `Could not reach FreeLLMAPI: ${errMsg}`,
+                                isError: true,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+          },
+          controller.signal
+        );
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          const message = (err as Error).message || 'Connection error';
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === resolvedConvId
+                ? {
+                    ...c,
+                    messages: c.messages.map((m) =>
+                      m.id === assistantMsgId
+                        ? {
+                            ...m,
+                            content: `I encountered a connection issue while reaching OpenSolen's backend (${message}). Make sure the backend (:8080) and FreeLLMAPI (:3001) are running.`,
+                            isError: true,
+                          }
+                        : m
+                    ),
+                  }
+                : c
+            )
+          );
+        }
+      } finally {
+        setPendingApproval(null);
+        setIsGenerating(false);
+        setStreamStatus('idle');
+        setStreamingConvId(null);
+        abortControllerRef.current = null;
+      }
+    },
+    [
+      activeConvId,
+      activeConversation?.notebookId,
+      activeNotebookId,
+      agentMode,
+      attachedSourceIds,
+      clearPendingImages,
+      deepResearch,
+      deepThink,
+      escalate,
+      input,
+      isGenerating,
+      pendingImages,
+      searchAllDocs,
+      selectedAssistant,
+      selectedModelId,
+      setActiveConvId,
+      setConversations,
+      setInput,
+      setMemoryStatus,
+      setNotebooks,
+    ]
+  );
+
+  const handleRegenerate = useCallback(
+    async (msgIndex: number) => {
+      if (!activeConversation || isGenerating) return;
+      const targetMsg = activeConversation.messages[msgIndex];
+      if (!targetMsg || targetMsg.role !== 'assistant') return;
+
+      const convId = activeConversation.id;
+      const targetUiId = targetMsg.id;
+
+      // Find the preceding user prompt in case this assistant bubble is an unsaved client-side error
+      let prevUserMsg: UIMessage | null = null;
+      for (let i = msgIndex - 1; i >= 0; i -= 1) {
+        const candidate = activeConversation.messages[i];
+        if (candidate?.role === 'user') {
+          prevUserMsg = candidate;
+          break;
+        }
+      }
+
+      if (targetMsg.isError || targetMsg.dbId == null) {
+        if (prevUserMsg?.content?.trim()) {
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === convId
+                ? { ...c, messages: c.messages.filter((m) => m.id !== targetUiId) }
+                : c
+            )
+          );
+          await handleSendMessage(prevUserMsg.content);
+        }
+        return;
+      }
+
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === targetUiId
+                    ? {
+                        ...m,
+                        content: '',
+                        reasoning: null,
+                        routedVia: null,
+                        escalated: escalate,
+                        toolActivities: [],
+                        sources: undefined,
+                        isError: false,
+                      }
+                    : m
+                ),
+              }
+            : c
+        )
+      );
+
+      setIsGenerating(true);
+      setStreamingConvId(convId);
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      let rawContent = '';
+      let streamReasoning = '';
+
+      try {
+        await streamRegenerate(
+          {
+            conversation_id: convId,
+            message_id: targetMsg.dbId,
+            model: selectedModelId,
+            assistant: selectedAssistant || activeConversation.assistant || 'auto',
+            deep_think: deepThink,
+            escalate,
+            knowledge_source_ids: attachedSourceIds.length > 0 ? attachedSourceIds : undefined,
+            search_all_documents: searchAllDocs,
+          },
+          {
+            onSources: ({ sources }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId ? { ...m, sources } : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onMeta: ({ routed_via, mode, auto_mode, routing_tier, escalated }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? {
+                                ...m,
+                                routedVia: routed_via ?? m.routedVia,
+                                mode: mode ?? m.mode,
+                                autoMode: auto_mode !== undefined ? auto_mode : m.autoMode,
+                                routingTier: routing_tier ?? m.routingTier,
+                                escalated: escalated !== undefined ? escalated : m.escalated,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onToolApprovalRequired: (approval) => {
+              setPendingApproval(approval);
+            },
+            onToolStart: ({ id, name, arguments: args }) => {
+              setPendingApproval((prev) => (prev?.tool_call_id === id ? null : prev));
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? {
+                                ...m,
+                                toolActivities: [
+                                  ...(m.toolActivities || []),
+                                  { id, name, arguments: args, status: 'running' },
+                                ],
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onToolResult: ({ id, name, summary, ok, images }) => {
+              setPendingApproval((prev) => (prev?.tool_call_id === id ? null : prev));
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) => {
+                          if (m.id !== targetUiId) return m;
+                          const existing = m.toolActivities || [];
+                          const hasItem = existing.some((t) => t.id === id);
+                          const nextActivities: ToolActivityItem[] = hasItem
+                            ? existing.map((t) =>
+                                t.id === id
+                                  ? { ...t, name, summary, status: ok ? 'done' : 'error' }
+                                  : t
+                              )
+                            : [
+                                ...existing,
+                                { id, name, arguments: {}, summary, status: ok ? 'done' : 'error' },
+                              ];
+                          return {
+                            ...m,
+                            toolActivities: nextActivities,
+                            images: mergeImages(m.images, images),
+                          };
+                        }),
+                      }
+                    : c
+                )
+              );
+            },
+            onDelta: ({ content, reasoning }) => {
+              if (content) rawContent += content;
+              if (reasoning) streamReasoning += reasoning;
+              const parsed = splitThinkingTags(rawContent);
+              const combinedReasoning =
+                [streamReasoning, parsed.reasoning].filter(Boolean).join('\n').trim() || null;
+
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? { ...m, content: parsed.content, reasoning: combinedReasoning }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onDone: ({ message_id, routed_via, mode, auto_mode }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? {
+                                ...m,
+                                dbId: message_id ?? m.dbId,
+                                routedVia: routed_via ?? m.routedVia,
+                                mode: mode ?? m.mode,
+                                autoMode: auto_mode !== undefined ? auto_mode : m.autoMode,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              fetchConversation(convId)
+                .then((detail) => {
+                  if (!detail || !Array.isArray(detail.messages)) return;
+                  setConversations((prev) =>
+                    prev.map((c) =>
+                      c.id === convId
+                        ? { ...c, messages: mapBackendMessages(detail.messages) }
+                        : c
+                    )
+                  );
+                })
+                .catch(() => {});
+            },
+            onError: (errMsg) => {
+              showToast(`Regenerate failed: ${errMsg}`);
+            },
+          },
+          controller.signal
+        );
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          const errText = (err as Error).message || '';
+          if (/404|not found/i.test(errText) && prevUserMsg?.content?.trim()) {
+            setConversations((prev) =>
+              prev.map((c) =>
+                c.id === convId
+                  ? { ...c, messages: c.messages.filter((m) => m.id !== targetUiId) }
+                  : c
+              )
+            );
+            setIsGenerating(false);
+            setStreamingConvId(null);
+            setPendingApproval(null);
+            abortControllerRef.current = null;
+            await handleSendMessage(prevUserMsg.content);
+            return;
+          }
+          showToast(`Regenerate failed: ${errText}`);
+        }
+      } finally {
+        setIsGenerating(false);
+        setStreamingConvId(null);
+        setPendingApproval(null);
+        abortControllerRef.current = null;
+      }
+    },
+    [
+      activeConversation,
+      attachedSourceIds,
+      deepThink,
+      escalate,
+      handleSendMessage,
+      isGenerating,
+      searchAllDocs,
+      selectedAssistant,
+      selectedModelId,
+      setConversations,
+      showToast,
+    ]
+  );
+
+  const handleSubmitEditMessage = useCallback(
+    async (msgIndex: number) => {
+      if (!activeConversation || isGenerating) return;
+      const targetMsg = activeConversation.messages[msgIndex];
+      const nextContent = editingMsgDraft.trim();
+      if (!targetMsg || targetMsg.role !== 'user' || targetMsg.dbId == null || !nextContent) {
+        return;
+      }
+
+      const convId = activeConversation.id;
+      const nowTime = formatTime();
+      const assistantMsgId = `a-${Date.now() + 1}`;
+      const placeholderAiMsg: UIMessage = {
+        id: assistantMsgId,
+        role: 'assistant',
+        model: selectedModelId === 'auto' ? 'OpenSolen' : selectedModelId,
+        content: '',
+        reasoning: null,
+        routedVia: null,
+        mode: null,
+        autoMode: undefined,
+        escalated: escalate,
+        timestamp: nowTime,
+        feedback: null,
+      };
+
+      setEditingMsgId(null);
+      setEditingMsgDraft('');
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (c.id !== convId) return c;
+          const kept = c.messages.slice(0, msgIndex + 1).map((m, i) =>
+            i === msgIndex ? { ...m, content: nextContent, timestamp: nowTime } : m
+          );
+          return { ...c, messages: [...kept, placeholderAiMsg], updatedAt: nowTime, group: 'Today' };
+        })
+      );
+
+      setIsGenerating(true);
+      setStreamingConvId(convId);
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      let rawContent = '';
+      let streamReasoning = '';
+
+      try {
+        await streamEditMessage(
+          {
+            conversation_id: convId,
+            message_id: targetMsg.dbId,
+            content: nextContent,
+            model: selectedModelId,
+            assistant: selectedAssistant || activeConversation.assistant || 'auto',
+            deep_think: deepThink,
+            escalate,
+            knowledge_source_ids: attachedSourceIds.length > 0 ? attachedSourceIds : undefined,
+            search_all_documents: searchAllDocs,
+          },
+          {
+            onSources: ({ sources }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId ? { ...m, sources } : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onMeta: ({ routed_via, mode, auto_mode, routing_tier, escalated }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                routedVia: routed_via ?? m.routedVia,
+                                mode: mode ?? m.mode,
+                                autoMode: auto_mode !== undefined ? auto_mode : m.autoMode,
+                                routingTier: routing_tier ?? m.routingTier,
+                                escalated: escalated !== undefined ? escalated : m.escalated,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onToolApprovalRequired: (approval) => {
+              setPendingApproval(approval);
+            },
+            onToolStart: ({ id, name, arguments: args }) => {
+              setPendingApproval((prev) => (prev?.tool_call_id === id ? null : prev));
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                toolActivities: [
+                                  ...(m.toolActivities || []),
+                                  { id, name, arguments: args, status: 'running' },
+                                ],
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onToolResult: ({ id, name, summary, ok, images }) => {
+              setPendingApproval((prev) => (prev?.tool_call_id === id ? null : prev));
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) => {
+                          if (m.id !== assistantMsgId) return m;
+                          const existing = m.toolActivities || [];
+                          const hasItem = existing.some((t) => t.id === id);
+                          const nextActivities: ToolActivityItem[] = hasItem
+                            ? existing.map((t) =>
+                                t.id === id
+                                  ? { ...t, name, summary, status: ok ? 'done' : 'error' }
+                                  : t
+                              )
+                            : [
+                                ...existing,
+                                { id, name, arguments: {}, summary, status: ok ? 'done' : 'error' },
+                              ];
+                          return {
+                            ...m,
+                            toolActivities: nextActivities,
+                            images: mergeImages(m.images, images),
+                          };
+                        }),
+                      }
+                    : c
+                )
+              );
+            },
+            onDelta: ({ content, reasoning }) => {
+              if (content) rawContent += content;
+              if (reasoning) streamReasoning += reasoning;
+              const parsed = splitThinkingTags(rawContent);
+              const combinedReasoning =
+                [streamReasoning, parsed.reasoning].filter(Boolean).join('\n').trim() || null;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? { ...m, content: parsed.content, reasoning: combinedReasoning }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onDone: ({ message_id, routed_via, mode, auto_mode }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                dbId: message_id ?? m.dbId,
+                                routedVia: routed_via ?? m.routedVia,
+                                mode: mode ?? m.mode,
+                                autoMode: auto_mode !== undefined ? auto_mode : m.autoMode,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              fetchConversation(convId)
+                .then((detail) => {
+                  if (!detail || !Array.isArray(detail.messages)) return;
+                  setConversations((prev) =>
+                    prev.map((c) =>
+                      c.id === convId
+                        ? { ...c, messages: mapBackendMessages(detail.messages) }
+                        : c
+                    )
+                  );
+                })
+                .catch(() => {});
+            },
+            onError: (errMsg) => {
+              showToast(`Edit resend failed: ${errMsg}`);
+            },
+          },
+          controller.signal
+        );
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          showToast(`Edit resend failed: ${(err as Error).message}`);
+        }
+      } finally {
+        setIsGenerating(false);
+        setStreamingConvId(null);
+        setPendingApproval(null);
+        abortControllerRef.current = null;
+      }
+    },
+    [
+      activeConversation,
+      attachedSourceIds,
+      deepThink,
+      editingMsgDraft,
+      escalate,
+      isGenerating,
+      searchAllDocs,
+      selectedAssistant,
+      selectedModelId,
+      setConversations,
+      showToast,
+    ]
+  );
+
+  const handleSwitchBranch = useCallback(
+    async (messageId: number) => {
+      if (!activeConversation || isGenerating) return;
+      const convId = activeConversation.id;
+      try {
+        const res = await selectConversationBranch(convId, messageId);
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === convId
+              ? { ...c, messages: mapBackendMessages(res.messages || []), loaded: true }
+              : c
+          )
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to switch branch');
+      }
+    },
+    [activeConversation, isGenerating, setConversations, showToast]
+  );
+
+  const handleResumeStream = useCallback(
+    async (convId: string) => {
+      if (!convId || convId.startsWith('temp-') || isGenerating) return;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      const assistantMsgId = `a-resume-${Date.now()}`;
+      let attached = false;
+      let rawContent = '';
+      let streamReasoning = '';
+
+      try {
+        const ensureAssistantBubble = () => {
+          if (attached) return;
+          attached = true;
+          setIsGenerating(true);
+          setStreamStatus('streaming');
+          setStreamingConvId(convId);
+          setConversations((prev) =>
+            prev.map((c) => {
+              if (c.id !== convId) return c;
+              const last = c.messages[c.messages.length - 1];
+              if (last?.id === assistantMsgId) return c;
+              return {
+                ...c,
+                messages: [
+                  ...c.messages,
+                  {
+                    id: assistantMsgId,
+                    role: 'assistant',
+                    model: 'OpenSolen',
+                    content: '',
+                    reasoning: null,
+                    timestamp: formatTime(),
+                    feedback: null,
+                  },
+                ],
+              };
+            })
+          );
+        };
+
+        const didAttach = await resumeChatStream(
+          convId,
+          {
+            onDelta: ({ content, reasoning }) => {
+              ensureAssistantBubble();
+              if (content) rawContent += content;
+              if (reasoning) streamReasoning += reasoning;
+              const parsed = splitThinkingTags(rawContent);
+              const combinedReasoning =
+                [streamReasoning, parsed.reasoning].filter(Boolean).join('\n').trim() || null;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? { ...m, content: parsed.content, reasoning: combinedReasoning }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onMemoryUpdated: ({ title, summary, tool }) => {
+              ensureAssistantBubble();
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                memoryUpdates: [
+                                  ...(m.memoryUpdates || []),
+                                  { title, summary, tool },
+                                ],
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              fetchMemoryStatus().then(setMemoryStatus).catch(() => {});
+            },
+            onTitle: ({ conversation_id, title }) => {
+              setConversations((prev) =>
+                prev.map((c) => (c.id === conversation_id ? { ...c, title } : c))
+              );
+            },
+            onDone: ({ message_id, routed_via, mode, auto_mode }) => {
+              if (!attached) return;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                dbId: message_id ?? m.dbId,
+                                routedVia: routed_via ?? m.routedVia,
+                                mode: mode ?? m.mode,
+                                autoMode: auto_mode !== undefined ? auto_mode : m.autoMode,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+          },
+          controller.signal
+        );
+        if (didAttach && attached) {
+          fetchConversation(convId)
+            .then((detail) => {
+              if (!detail || !Array.isArray(detail.messages)) return;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? { ...c, messages: mapBackendMessages(detail.messages), loaded: true }
+                    : c
+                )
+              );
+            })
+            .catch(() => {});
+        }
+      } catch {
+        // Ignore aborted or 404 resume attempts
+      } finally {
+        if (attached) {
+          setIsGenerating(false);
+          setStreamStatus('idle');
+          setStreamingConvId(null);
+        }
+        abortControllerRef.current = null;
+      }
+    },
+    [isGenerating, setConversations, setMemoryStatus]
+  );
+
+  return {
+    isGenerating,
+    streamStatus,
+    streamingConvId,
+    pendingApproval,
+    editingMsgId,
+    editingMsgDraft,
+    setEditingMsgDraft,
+    handleStopGenerating,
+    handleToolApprovalDecision,
+    handleStartEditMessage,
+    handleSwitchBranch,
+    handleCancelEditMessage,
+    handleSendMessage,
+    handleRegenerate,
+    handleSubmitEditMessage,
+    handleResumeStream,
+  };
+}

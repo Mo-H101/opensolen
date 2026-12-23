@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.12.0.schema.json
+PackageIdentifier: OpenSolen.OpenSolen
+PackageVersion: 2.0.0
+PackageLocale: en-US
+Publisher: OpenSolen
+PublisherUrl: https://github.com/Mo-H101/opensolen
+PublisherSupportUrl: https://github.com/Mo-H101/opensolen/issues
+PrivacyUrl: https://github.com/Mo-H101/opensolen/blob/main/PRIVACY.md
+PackageName: OpenSolen
+PackageUrl: https://github.com/Mo-H101/opensolen
+License: Apache-2.0
+LicenseUrl: https://github.com/Mo-H101/opensolen/blob/main/LICENSE
+Copyright: Copyright (c) 2026 OpenSolen Contributors
+ShortDescription: Local-first Apache-2.0 Windows AI desktop workbench with native Markdown memory, multi-provider routing, and zero telemetry.
+Description: >-
+  OpenSolen is a local-first Windows AI desktop workbench featuring the warm
+  Atelier Clay editorial UI, native Markdown Memory ([[wikilinks]] with
+  Persian/English FTS5 and ChromaDB RAG), built-in free multi-provider routing
+  plus Ollama/LM Studio support, zero-loopback-trust IPC, and Windows DPAPI
+  secret encryption.
+Moniker: opensolen
+Tags:
+  - ai
+  - assistant
+  - desktop
+  - llm
+  - local-first
+  - markdown
+  - mcp
+  - ollama
+  - privacy
+  - rag
+ReleaseNotesUrl: https://github.com/Mo-H101/opensolen/releases/tag/v2.0.0
+InstallerType: nullsoft
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+InstallerSwitches:
+  Silent: /S
+  SilentWithProgress: /S
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Mo-H101/opensolen/releases/download/v2.0.0/OpenSolen-Setup.exe
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+ManifestType: singleton
+ManifestVersion: 1.12.0

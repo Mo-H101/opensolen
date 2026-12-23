@@ -1,0 +1,342 @@
+"""
+Async OpenAI-compatible client for a local FreeLLMAPI router.
+
+Adapted from Relay's OpenAICompatibleClient:
+- Uses a single shared/pooled httpx.AsyncClient managed in FastAPI's lifespan.
+- Connects to FREELLMAPI_BASE_URL (default http://localhost:3001/v1) with
+  Bearer authentication when configured.
+- Supports achat_messages, achat_stream_messages, and alist_models.
+- Handles client disconnect (asyncio.CancelledError), usage chunks, and
+  mid-stream error chunks cleanly.
+- Captures the X-Routed-Via response header (if present) and yields a
+  meta event before content deltas.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any, AsyncIterator, Optional
+
+import httpx
+
+from app.core.config import settings
+from app.services.redaction import redact_provider_error
+
+
+class FreeLLMAPIError(Exception):
+    """Base error for FreeLLMAPI upstream failures."""
+
+
+class FreeLLMAPITimeout(FreeLLMAPIError):
+    """Raised when FreeLLMAPI does not respond within the timeout."""
+
+
+class FreeLLMAPIHTTPError(FreeLLMAPIError):
+    """Raised when FreeLLMAPI returns an HTTP >= 400 or transport error."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+async def _stream_error_text_async(response: httpx.Response) -> str:
+    try:
+        await response.aread()
+    except Exception:
+        pass
+    return response.text
+
+
+class FreeLLMAPIClient:
+    """Pooled async HTTP client for FreeLLMAPI's OpenAI-compatible API."""
+
+    def __init__(self) -> None:
+        self._client: Optional[httpx.AsyncClient] = None
+        self._catalog_ids: list[str] = []
+        self._catalog_fetched_at: float = 0.0
+        self._catalog_ttl_seconds: float = 300.0
+
+    def get_cached_model_ids(self) -> list[str]:
+        """Return cached live model IDs if fresh (within 5-min TTL), else empty list."""
+        if not self._catalog_ids:
+            return []
+        if (time.monotonic() - self._catalog_fetched_at) > self._catalog_ttl_seconds:
+            return []
+        return list(self._catalog_ids)
+
+    def set_cached_model_ids(self, model_ids: list[str]) -> None:
+        """Populate the live model catalog cache with normalized model IDs."""
+        cleaned = [str(m).strip() for m in model_ids if str(m).strip()]
+        self._catalog_ids = list(dict.fromkeys(cleaned))
+        self._catalog_fetched_at = time.monotonic() if self._catalog_ids else 0.0
+
+    def reset_model_catalog_cache(self) -> None:
+        """Clear the live model catalog cache (used in tests and shutdown)."""
+        self._catalog_ids = []
+        self._catalog_fetched_at = 0.0
+
+    async def aget_cached_model_ids(self, *, refresh_if_stale: bool = True) -> list[str]:
+        """Return cached live model IDs, optionally refreshing non-blockingly if stale."""
+        cached = self.get_cached_model_ids()
+        if cached or not refresh_if_stale:
+            return cached
+        try:
+            models = await asyncio.wait_for(self.alist_models(), timeout=2.5)
+            return [m["id"] for m in models if isinstance(m, dict) and m.get("id")]
+        except Exception:
+            return []
+
+    async def startup(self) -> None:
+        """Create the shared pooled AsyncClient (called in FastAPI lifespan)."""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(
+                    connect=10.0,
+                    read=settings.request_timeout,
+                    write=30.0,
+                    pool=10.0,
+                ),
+                limits=httpx.Limits(
+                    max_connections=50,
+                    max_keepalive_connections=20,
+                ),
+            )
+
+    async def aclose(self) -> None:
+        """Close the shared AsyncClient cleanly on shutdown."""
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+
+    async def recycle_pool(self) -> None:
+        """Close stale HTTP connections and recreate the pooled AsyncClient (e.g. after sleep/hibernate)."""
+        await self.aclose()
+        await self.startup()
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            await self.startup()
+        assert self._client is not None
+        return self._client
+
+    def _effective_api_key(self) -> str:
+        from app.core.ipc import ipc_state
+
+        router_token = ipc_state.get_router_token()
+        if router_token:
+            return router_token
+        return (settings.freellmapi_api_key or "").strip()
+
+    def _headers(self, include_content_type: bool = True) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if include_content_type:
+            headers["Content-Type"] = "application/json"
+        api_key = self._effective_api_key()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+    def _safe_error(self, status_code: int, body: str) -> str:
+        return redact_provider_error(
+            self._effective_api_key() or None,
+            status_code,
+            body,
+        )
+
+    async def ahealth_check(self) -> tuple[bool, str]:
+        """Lightweight reachability check against FreeLLMAPI /v1/models."""
+        url = f"{settings.normalized_freellmapi_base_url}/models"
+        try:
+            client = await self._get_client()
+            response = await client.get(
+                url,
+                headers=self._headers(include_content_type=False),
+                timeout=5.0,
+            )
+            if response.status_code < 400:
+                return True, f"HTTP {response.status_code}"
+            return False, f"HTTP {response.status_code}: {self._safe_error(response.status_code, response.text)}"
+        except httpx.TimeoutException:
+            return False, "timeout"
+        except httpx.HTTPError as exc:
+            return False, str(exc)
+
+    async def alist_models(self) -> list[dict[str, Any]]:
+        """Fetch available models from FreeLLMAPI GET /v1/models."""
+        url = f"{settings.normalized_freellmapi_base_url}/models"
+        try:
+            client = await self._get_client()
+            response = await client.get(
+                url,
+                headers=self._headers(include_content_type=False),
+                timeout=15.0,
+            )
+        except httpx.TimeoutException as exc:
+            raise FreeLLMAPITimeout("FreeLLMAPI model discovery timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise FreeLLMAPIHTTPError(0, str(exc)) from exc
+
+        if response.status_code >= 400:
+            raise FreeLLMAPIHTTPError(
+                response.status_code,
+                self._safe_error(response.status_code, response.text),
+            )
+
+        data = response.json()
+        raw_models = data.get("data", []) if isinstance(data, dict) else []
+        models: list[dict[str, Any]] = []
+        for item in raw_models:
+            if isinstance(item, dict) and item.get("id"):
+                models.append(
+                    {
+                        "id": str(item["id"]),
+                        "owned_by": str(item.get("owned_by", "freellmapi")),
+                    }
+                )
+            elif isinstance(item, str):
+                models.append({"id": item, "owned_by": "freellmapi"})
+        self.set_cached_model_ids([m["id"] for m in models])
+        return models
+
+    async def achat_messages(
+        self,
+        payload: dict[str, Any],
+    ) -> tuple[dict[str, Any], Optional[str]]:
+        """
+        Send a non-streaming OpenAI chat-completions payload to FreeLLMAPI.
+        Returns (response_json, routed_via).
+        """
+        url = f"{settings.normalized_freellmapi_base_url}/chat/completions"
+        request_payload = dict(payload)
+        request_payload["stream"] = False
+
+        try:
+            client = await self._get_client()
+            response = await client.post(
+                url,
+                headers=self._headers(include_content_type=True),
+                json=request_payload,
+            )
+        except httpx.TimeoutException as exc:
+            raise FreeLLMAPITimeout("FreeLLMAPI request timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise FreeLLMAPIHTTPError(0, str(exc)) from exc
+
+        if response.status_code >= 400:
+            raise FreeLLMAPIHTTPError(
+                response.status_code,
+                self._safe_error(response.status_code, response.text),
+            )
+
+        routed_via = response.headers.get("x-routed-via") or None
+        return response.json(), routed_via
+
+    async def achat_stream_messages(
+        self,
+        payload: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """
+        Stream an OpenAI chat-completions payload from FreeLLMAPI.
+
+        Yields structured dicts:
+        - {"type": "meta", "routed_via": str} (when X-Routed-Via header is present)
+        - {"type": "delta", "content": str, "reasoning": str | None, "tool_calls": list | None, "chunk": dict}
+        - {"type": "usage", "usage": dict}
+        - {"type": "error", "error": str}
+        """
+        url = f"{settings.normalized_freellmapi_base_url}/chat/completions"
+        request_payload = dict(payload)
+        request_payload["stream"] = True
+
+        try:
+            client = await self._get_client()
+            async with client.stream(
+                "POST",
+                url,
+                headers=self._headers(include_content_type=True),
+                json=request_payload,
+            ) as response:
+                if response.status_code >= 400:
+                    err_body = await _stream_error_text_async(response)
+                    raise FreeLLMAPIHTTPError(
+                        response.status_code,
+                        self._safe_error(response.status_code, err_body),
+                    )
+
+                routed_via = response.headers.get("x-routed-via")
+                if routed_via:
+                    yield {"type": "meta", "routed_via": routed_via.strip()}
+
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":
+                        break
+
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+
+                    if not isinstance(chunk, dict):
+                        continue
+
+                    # Handle mid-stream error chunks cleanly
+                    if "error" in chunk and chunk["error"]:
+                        err_obj = chunk["error"]
+                        if isinstance(err_obj, dict):
+                            err_msg = err_obj.get("message") or str(err_obj)
+                        else:
+                            err_msg = str(err_obj)
+                        yield {
+                            "type": "error",
+                            "error": self._safe_error(500, err_msg),
+                        }
+                        break
+
+                    # Handle usage chunks (final or standalone)
+                    if chunk.get("usage"):
+                        yield {"type": "usage", "usage": chunk["usage"]}
+
+                    choices = chunk.get("choices")
+                    if not choices or not isinstance(choices, list):
+                        continue
+
+                    delta = choices[0].get("delta") or {}
+                    finish_reason = choices[0].get("finish_reason") or None
+                    content = delta.get("content") or ""
+                    reasoning = (
+                        delta.get("reasoning_content")
+                        or delta.get("reasoning")
+                        or None
+                    )
+                    tool_calls = delta.get("tool_calls") or None
+
+                    if content or reasoning or tool_calls or finish_reason:
+                        yield {
+                            "type": "delta",
+                            "content": content,
+                            "reasoning": reasoning,
+                            "tool_calls": tool_calls,
+                            "finish_reason": finish_reason,
+                            "chunk": chunk,
+                        }
+
+        except asyncio.CancelledError:
+            # Propagate cancellation cleanly on client disconnect or stop request
+            raise
+        except httpx.TimeoutException as exc:
+            raise FreeLLMAPITimeout("FreeLLMAPI stream timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise FreeLLMAPIHTTPError(0, str(exc)) from exc
+
+
+freellmapi_client = FreeLLMAPIClient()

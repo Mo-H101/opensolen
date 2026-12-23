@@ -1,0 +1,37 @@
+OpenSolen
+Copyright 2026 OpenSolen Contributors
+
+This product is licensed under the Apache License, Version 2.0 (Apache-2.0).
+See the LICENSE file in the repository root for the full license text.
+
+Complete third-party dependency attributions and license texts for all bundled
+ecosystems (129 Python packages, 215 Node.js packages,
+448 Rust crates, and 3 bundled runtime components)
+are provided in THIRD_PARTY_LICENSES.txt.
+
+===============================================================================
+KEY THIRD-PARTY NOTICES
+===============================================================================
+
+1. FreeLLMAPI Router (@freellmapi/server) — MIT License
+   Copyright (c) 2026 Tashfeen Ahmed
+   Licensed under the MIT License. See THIRD_PARTY_LICENSES.txt for full text.
+
+2. Bundled Offline Variable Fonts — SIL Open Font License 1.1 (OFL-1.1)
+   - @fontsource-variable/inter (Inter)
+   - @fontsource-variable/jetbrains-mono (JetBrains Mono)
+   - @fontsource-variable/vazirmatn (Vazirmatn)
+   Shipped locally for 100% offline rendering with zero external font requests.
+
+3. Astral python-build-standalone (CPython 3.12) — PSF-2.0 + Permissive Libs
+   Includes CPython (PSF-2.0), OpenSSL (Apache-2.0), SQLite (Public Domain),
+   zlib (Zlib), libffi (MIT), expat (MIT), xz/liblzma (0BSD), bzip2, mpdecimal.
+
+4. Portable Node.js v24 LTS (win-x64) — MIT License
+   Includes Node.js (MIT) and upstream permissive dependencies per the
+   upstream aggregated LICENSE file bundled beside node.exe.
+
+5. Microsoft Visual C++ Redistributable Runtime DLLs
+   Includes unmodified msvcp140.dll, msvcp140_1.dll, vcruntime140.dll,
+   vcruntime140_1.dll, concrt140.dll, and vcomp140.dll redistributed under
+   Microsoft Visual Studio Redistributable license terms.

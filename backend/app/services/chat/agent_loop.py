@@ -1,0 +1,1298 @@
+"""
+Agentic tool-calling loop for OpenSolen chat streaming.
+
+Streams completions from FreeLLMAPI with active MCP tools attached. When the
+model emits `tool_calls` (finish_reason == "tool_calls" or accumulated tool
+calls at end of stream), persists the assistant tool-call turn, emits SSE
+`tool_start` / `tool_result` events, executes the MCP tool(s), persists
+`role="tool"` messages, and loops back to FreeLLMAPI up to
+`settings.mcp_tool_max_rounds`.
+
+Cleanly respects `cancel_event` and client disconnects at every step so
+`POST /api/chat/stop` cancels both streaming text and in-flight tool loops.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import inspect
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Callable, Optional
+
+from fastapi import Request
+
+import logging
+
+from app.core.config import settings
+from app.services.chat.conversation import add_message
+from app.services.continuity.context_manager import compact_chat_history
+from app.services.files.exceptions import (
+    FileTooLargeError,
+    FileValidationError,
+    InvalidExtensionError,
+    InvalidMimeTypeError,
+    UnsafeFilenameError,
+)
+from app.services.files.service import save_image_file
+from app.services.llm.freellmapi_client import FreeLLMAPIError, freellmapi_client
+
+logger = logging.getLogger(__name__)
+from app.services.mcp.manager import (
+    IMAGE_CAPTURED_PLACEHOLDER,
+    mcp_manager,
+    select_relevant_server_ids,
+)
+from app.services.mcp.policy import (
+    approval_broker,
+    format_display_name,
+    is_tool_denied,
+    requires_approval,
+)
+from app.services.mcp.security import generate_turn_nonce, wrap_untrusted_tool_output
+from app.services.memory_engine import (
+    NATIVE_MEMORY_TOOL_SCHEMAS,
+    execute_native_memory_tool,
+    resolve_native_memory_tool_name,
+)
+from app.services.redaction import redact_text
+from app.services.security.taint_guard import is_outbound_exfil_tool, taint_store
+from app.services.terminal_tool import (
+    TerminalPolicyError,
+    OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+    OPENSOLEN_RUN_COMMAND_TOOL_SCHEMA,
+    execute_terminal_command,
+    get_terminal_isolation_status,
+    resolve_jailed_cwd,
+)
+
+MAX_TOOL_OUTPUT_CHARS = 32_000
+
+OPENSOLEN_UPDATE_PLAN_TOOL_NAME = "opensolen_update_plan"
+
+VALID_PLAN_STATUSES: frozenset[str] = frozenset(
+    {"pending", "in_progress", "completed", "failed"}
+)
+
+OPENSOLEN_UPDATE_PLAN_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": OPENSOLEN_UPDATE_PLAN_TOOL_NAME,
+        "description": (
+            "Publish or update your live multi-step execution plan and progress checklist. "
+            "Call this at the beginning of an Agent Mode task and whenever a step changes status."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "description": "Ordered list of concise plan steps.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {
+                                "type": "string",
+                                "description": "Short step identifier (e.g. '1', '2').",
+                            },
+                            "title": {
+                                "type": "string",
+                                "description": "Concise action title for this step.",
+                            },
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "completed", "failed"],
+                            },
+                        },
+                        "required": ["id", "title", "status"],
+                    },
+                }
+            },
+            "required": ["steps"],
+        },
+    },
+}
+
+
+_MIME_TO_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+def _persist_tool_images(
+    raw_images: list[dict[str, str]],
+    tool_name: str,
+) -> list[dict[str, Any]]:
+    """
+    Validate, decode, and store MCP tool-returned image blocks into OpenSolen's
+    SHA-256 deduplicated File Vault. Malformed, disallowed, or oversized
+    blocks are safely skipped without crashing the chat turn.
+    """
+    if not raw_images:
+        return []
+
+    safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", tool_name or "tool").strip("_")[:40] or "tool"
+    saved: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for idx, block in enumerate(raw_images, start=1):
+        raw_b64 = str(block.get("data") or "").strip()
+        mime_type = str(block.get("mime_type") or "").strip().lower()
+        if not raw_b64:
+            continue
+        if raw_b64.startswith("data:") and "," in raw_b64:
+            header, raw_b64 = raw_b64.split(",", 1)
+            if not mime_type and ";" in header:
+                mime_type = header[5:].split(";", 1)[0].strip().lower()
+
+        try:
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            logger.warning("Skipping malformed base64 image from tool '%s': %s", tool_name, exc)
+            continue
+
+        ext = _MIME_TO_EXT.get(mime_type, ".png")
+        filename = f"{safe_slug}-{idx}{ext}"
+        try:
+            stored = save_image_file(filename, raw_bytes, mime_type or None)
+        except (
+            FileTooLargeError,
+            InvalidMimeTypeError,
+            InvalidExtensionError,
+            UnsafeFilenameError,
+            FileValidationError,
+            OSError,
+        ) as exc:
+            logger.warning("Skipping invalid/oversized image from tool '%s': %s", tool_name, exc)
+            continue
+
+        if stored.id in seen_ids:
+            continue
+        seen_ids.add(stored.id)
+        saved.append(
+            {
+                "file_id": stored.id,
+                "filename": stored.filename,
+                "mime_type": stored.mime_type,
+                "size": stored.size,
+                "url": f"/api/files/{stored.id}/content",
+            }
+        )
+    return saved
+
+
+@dataclass
+class AgentLoopOutcome:
+    final_text: str = ""
+    routed_via: Optional[str] = None
+    stopped: bool = False
+    error: Optional[str] = None
+    rounds: int = 0
+    tool_events: list[dict[str, Any]] = field(default_factory=list)
+    plan_steps: list[dict[str, str]] = field(default_factory=list)
+    captured_images: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _normalize_plan_steps(raw_steps: Any) -> list[dict[str, str]]:
+    if not isinstance(raw_steps, list):
+        return []
+    normalized: list[dict[str, str]] = []
+    for idx, item in enumerate(raw_steps, start=1):
+        if not isinstance(item, dict):
+            continue
+        step_id = str(item.get("id") or idx).strip() or str(idx)
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        status = str(item.get("status") or "pending").strip().lower()
+        if status not in VALID_PLAN_STATUSES:
+            status = "pending"
+        normalized.append({"id": step_id, "title": title, "status": status})
+    return normalized
+
+
+async def _is_disconnected(request: Optional[Request]) -> bool:
+    if request is None:
+        return False
+    return await request.is_disconnected()
+
+
+async def _invoke_callback(cb: Optional[Callable[..., Any]], *args: Any) -> None:
+    if cb is None:
+        return
+    result = cb(*args)
+    if inspect.isawaitable(result):
+        await result
+
+
+def _summarize_tool_output(output: str, max_len: int = 240) -> str:
+    compact = " ".join(str(output or "").split())
+    if len(compact) <= max_len:
+        return compact
+    return compact[: max_len - 3].rstrip() + "..."
+
+
+def _bound_tool_output(output: str, max_chars: int = MAX_TOOL_OUTPUT_CHARS) -> str:
+    text = str(output or "")
+    if len(text) <= max_chars:
+        return text
+    omitted = len(text) - max_chars
+    return f"{text[:max_chars]}\n[... truncated {omitted} characters to protect context window ...]"
+
+
+def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if not raw_args or not str(raw_args).strip():
+        return {}
+    cleaned = str(raw_args).strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            cleaned = "\n".join(lines[1:-1]).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+        return {"value": parsed}
+    except json.JSONDecodeError:
+        return {"raw": str(raw_args)}
+
+
+def _merge_tool_call_delta(
+    acc: dict[int, dict[str, Any]],
+    delta_calls: list[dict[str, Any]],
+) -> None:
+    for pos, item in enumerate(delta_calls):
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("index")
+        if not isinstance(idx, int):
+            idx = pos
+        slot = acc.setdefault(
+            idx,
+            {
+                "id": "",
+                "type": "function",
+                "function": {"name": "", "arguments": ""},
+            },
+        )
+        if item.get("id"):
+            slot["id"] = str(item["id"])
+        if item.get("type"):
+            slot["type"] = str(item["type"])
+        fn = item.get("function")
+        if isinstance(fn, dict):
+            if fn.get("name"):
+                slot["function"]["name"] += str(fn["name"])
+            if fn.get("arguments"):
+                slot["function"]["arguments"] += str(fn["arguments"])
+
+
+def _finalize_tool_calls(acc: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx in sorted(acc.keys()):
+        slot = acc[idx]
+        name = (slot["function"].get("name") or "").strip()
+        if not name:
+            continue
+        call_id = (slot.get("id") or "").strip() or f"call_{uuid.uuid4().hex[:12]}"
+        if call_id in seen_ids:
+            call_id = f"{call_id}_{idx}_{uuid.uuid4().hex[:6]}"
+        seen_ids.add(call_id)
+        calls.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": slot["function"].get("arguments") or "{}",
+                },
+            }
+        )
+    return calls
+
+
+async def _stream_with_fallback(
+    base_payload: dict[str, Any],
+    candidates: list[str],
+) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    """
+    Stream from FreeLLMAPI across an ordered candidate model list.
+    If a preferred model fails (FreeLLMAPIError or an initial error chunk)
+    before emitting any delta/tool_calls, automatically fall back to the next
+    candidate in the list (typically ending with 'auto').
+    Yields `(active_model, chunk)` pairs.
+    """
+    ordered = [c for c in candidates if c] or [str(base_payload.get("model") or "auto")]
+    last_exc: Optional[Exception] = None
+
+    for idx, candidate in enumerate(ordered):
+        has_more = idx < len(ordered) - 1
+        payload = {**base_payload, "model": candidate}
+        emitted_content = False
+        pending_meta: Optional[dict[str, Any]] = None
+        try:
+            async for chunk in freellmapi_client.achat_stream_messages(payload):
+                ctype = chunk.get("type")
+                if ctype == "meta" and not emitted_content:
+                    pending_meta = chunk
+                    continue
+                if ctype == "error" and not emitted_content and has_more:
+                    logger.warning(
+                        "Preferred model '%s' returned stream error before output; falling back to next candidate.",
+                        candidate,
+                    )
+                    last_exc = FreeLLMAPIError(str(chunk.get("error") or "Stream error"))
+                    break
+                if pending_meta is not None:
+                    yield candidate, pending_meta
+                    pending_meta = None
+                if ctype == "delta":
+                    emitted_content = True
+                yield candidate, chunk
+            else:
+                if pending_meta is not None:
+                    yield candidate, pending_meta
+                return
+        except FreeLLMAPIError as exc:
+            if emitted_content or not has_more:
+                raise
+            logger.warning(
+                "Preferred model '%s' failed (%s); falling back to next candidate.",
+                candidate,
+                redact_text(str(exc)),
+            )
+            last_exc = exc
+            continue
+
+    if last_exc is not None:
+        raise last_exc
+
+
+async def achat_messages_with_fallback(
+    base_payload: dict[str, Any],
+    candidates: list[str],
+) -> tuple[dict[str, Any], Optional[str]]:
+    """Non-streaming FreeLLMAPI call with graceful ordered model fallback."""
+    ordered = [c for c in candidates if c] or [str(base_payload.get("model") or "auto")]
+    last_exc: Optional[Exception] = None
+    for idx, candidate in enumerate(ordered):
+        has_more = idx < len(ordered) - 1
+        payload = {**base_payload, "model": candidate}
+        try:
+            return await freellmapi_client.achat_messages(payload)
+        except FreeLLMAPIError as exc:
+            if not has_more:
+                raise
+            logger.warning(
+                "Preferred model '%s' failed (%s); falling back to next candidate.",
+                candidate,
+                redact_text(str(exc)),
+            )
+            last_exc = exc
+            continue
+    assert last_exc is not None
+    raise last_exc
+
+
+async def run_agentic_stream(
+    *,
+    conversation_id: str,
+    assistant: str,
+    prompt_messages: list[dict[str, Any]],
+    model: str,
+    model_candidates: Optional[list[str]] = None,
+    temperature: float,
+    cancel_event: asyncio.Event,
+    request: Optional[Request] = None,
+    outcome: AgentLoopOutcome,
+    persist_tool_messages: bool = True,
+    agent_mode: bool = False,
+    on_plan_update: Optional[Callable[[list[dict[str, str]]], Any]] = None,
+    on_approval_status: Optional[Callable[[bool, Optional[dict[str, Any]]], Any]] = None,
+    task_id: Optional[str] = None,
+    run_id: Optional[str] = None,
+    task_title: Optional[str] = None,
+    approval_timeout_seconds: Optional[float] = None,
+) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    """
+    Yield `(event_name, payload_dict)` pairs for SSE streaming while running
+    up to `settings.mcp_tool_max_rounds` (or `settings.agent_max_rounds` in
+    Agent Mode) of MCP and virtual tool execution.
+    """
+    candidates = list(model_candidates) if model_candidates else [model]
+    active_model = candidates[0]
+
+    working_messages = await compact_chat_history(
+        prompt_messages,
+        conversation_id=conversation_id,
+        model=active_model,
+    )
+    if "get_openai_tools" in mcp_manager.__dict__:
+        active_tools = list(mcp_manager.get_openai_tools())
+    else:
+        scoped_servers = select_relevant_server_ids(
+            working_messages,
+            agent_mode=agent_mode,
+        )
+        active_tools = list(mcp_manager.get_openai_tools(server_ids=scoped_servers))
+    existing_tool_names = {
+        str((t.get("function") or {}).get("name") or "") for t in active_tools if isinstance(t, dict)
+    }
+    for mem_schema in NATIVE_MEMORY_TOOL_SCHEMAS:
+        mname = str((mem_schema.get("function") or {}).get("name") or "")
+        if mname and mname not in existing_tool_names:
+            active_tools.append(mem_schema)
+            existing_tool_names.add(mname)
+    if agent_mode:
+        active_tools.append(OPENSOLEN_UPDATE_PLAN_TOOL_SCHEMA)
+    if settings.terminal_tool_enabled:
+        active_tools.append(OPENSOLEN_RUN_COMMAND_TOOL_SCHEMA)
+    max_rounds = max(
+        1,
+        int(settings.agent_max_rounds if agent_mode else settings.mcp_tool_max_rounds),
+    )
+
+    for round_idx in range(1, max_rounds + 1):
+        if cancel_event.is_set() or await _is_disconnected(request):
+            outcome.stopped = True
+            return
+
+        outcome.rounds = round_idx
+        payload: dict[str, Any] = {
+            "model": active_model,
+            "messages": working_messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if active_tools:
+            payload["tools"] = active_tools
+
+        round_text_parts: list[str] = []
+        tool_call_acc: dict[int, dict[str, Any]] = {}
+        finish_reason: Optional[str] = None
+
+        async for used_model, chunk in _stream_with_fallback(payload, candidates):
+            active_model = used_model
+            if used_model != candidates[0] and used_model in candidates:
+                candidates = candidates[candidates.index(used_model):]
+            if cancel_event.is_set() or await _is_disconnected(request):
+                outcome.stopped = True
+                return
+
+            chunk_type = chunk.get("type")
+            if chunk_type == "meta":
+                outcome.routed_via = chunk.get("routed_via")
+                yield ("meta", {"routed_via": outcome.routed_via})
+            elif chunk_type == "delta":
+                content = chunk.get("content") or ""
+                reasoning = chunk.get("reasoning")
+                delta_tool_calls = chunk.get("tool_calls")
+                raw_chunk = chunk.get("chunk") or {}
+                choices = raw_chunk.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    fr = choices[0].get("finish_reason")
+                    if fr:
+                        finish_reason = str(fr)
+
+                if delta_tool_calls and isinstance(delta_tool_calls, list):
+                    _merge_tool_call_delta(tool_call_acc, delta_tool_calls)
+
+                if content:
+                    round_text_parts.append(content)
+
+                delta_payload: dict[str, Any] = {}
+                if content:
+                    delta_payload["content"] = content
+                if reasoning:
+                    delta_payload["reasoning"] = reasoning
+                if delta_payload:
+                    yield ("delta", delta_payload)
+            elif chunk_type == "usage":
+                yield ("usage", {"usage": chunk.get("usage")})
+            elif chunk_type == "error":
+                err_msg = redact_text(str(chunk.get("error", "Stream error")))
+                outcome.error = err_msg
+                yield ("error", {"error": err_msg})
+                return
+
+        round_text = "".join(round_text_parts)
+        tool_calls = _finalize_tool_calls(tool_call_acc)
+
+        if not tool_calls and finish_reason != "tool_calls":
+            outcome.final_text = round_text
+            return
+
+        if not tool_calls:
+            outcome.final_text = round_text
+            return
+
+        # Persist assistant tool-call message
+        tool_calls_json = json.dumps(tool_calls, ensure_ascii=False)
+        if persist_tool_messages:
+            add_message(
+                conversation_id,
+                assistant,
+                "assistant",
+                round_text,
+                routed_via=outcome.routed_via,
+                tool_calls_json=tool_calls_json,
+            )
+
+        working_messages.append(
+            {
+                "role": "assistant",
+                "content": round_text or None,
+                "tool_calls": tool_calls,
+            }
+        )
+
+        turn_nonce = generate_turn_nonce()
+
+        # Execute each requested MCP tool call sequentially while honoring policy & cancellation
+        for call in tool_calls:
+            if cancel_event.is_set() or await _is_disconnected(request):
+                outcome.stopped = True
+                return
+
+            call_id = call["id"]
+            tool_name = call["function"]["name"]
+            raw_args = call["function"]["arguments"]
+            parsed_args = _parse_tool_arguments(raw_args)
+
+            # 0. Built-in virtual tool: opensolen_update_plan (never forwarded to external MCP servers)
+            if (
+                tool_name == OPENSOLEN_UPDATE_PLAN_TOOL_NAME
+                or tool_name.endswith(f"__{OPENSOLEN_UPDATE_PLAN_TOOL_NAME}")
+            ):
+                steps = _normalize_plan_steps(parsed_args.get("steps"))
+                outcome.plan_steps = steps
+                await _invoke_callback(on_plan_update, steps)
+                yield ("plan_update", {"steps": steps})
+                plan_ack = "Plan updated."
+                if persist_tool_messages:
+                    add_message(
+                        conversation_id,
+                        assistant,
+                        "tool",
+                        plan_ack,
+                        tool_call_id=call_id,
+                        name=OPENSOLEN_UPDATE_PLAN_TOOL_NAME,
+                    )
+                working_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": OPENSOLEN_UPDATE_PLAN_TOOL_NAME,
+                        "content": plan_ack,
+                    }
+                )
+                continue
+
+            # 0a. Built-in native memory tools (policy-gated via policy.py / ApprovalBroker)
+            canonical_mem_tool = resolve_native_memory_tool_name(tool_name)
+            if canonical_mem_tool is not None:
+                is_background_task = bool(task_id or run_id)
+                mem_cfg = {
+                    "auto_approve_writes": (
+                        False if is_background_task else bool(settings.memory_auto_approve_writes)
+                    )
+                }
+                mem_denied, mem_deny_reason = is_tool_denied("memory", canonical_mem_tool, mem_cfg)
+                if mem_denied:
+                    output_text = mem_deny_reason or "Memory tool blocked by OpenSolen security policy."
+                    safe_preview = redact_text(output_text)[:400]
+                    yield (
+                        "tool_result",
+                        {
+                            "id": call_id,
+                            "name": canonical_mem_tool,
+                            "summary": safe_preview,
+                            "result_preview": safe_preview,
+                            "error_message": safe_preview,
+                            "denied": True,
+                            "ok": False,
+                        },
+                    )
+                    if persist_tool_messages:
+                        add_message(
+                            conversation_id,
+                            assistant,
+                            "tool",
+                            output_text,
+                            tool_call_id=call_id,
+                            name=canonical_mem_tool,
+                        )
+                    working_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": canonical_mem_tool,
+                            "content": output_text,
+                        }
+                    )
+                    continue
+
+                mem_needs_approval, mem_reason = requires_approval("memory", canonical_mem_tool, mem_cfg)
+                if mem_needs_approval:
+                    pending = approval_broker.create_request(
+                        conversation_id=conversation_id,
+                        server_id="memory",
+                        tool_name=canonical_mem_tool,
+                        arguments=parsed_args,
+                        reason=mem_reason,
+                        tool_call_id=call_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        task_title=task_title,
+                    )
+                    yield (
+                        "tool_approval_required",
+                        {
+                            "approval_id": pending.approval_id,
+                            "tool_call_id": call_id,
+                            "server_id": "memory",
+                            "tool_name": canonical_mem_tool,
+                            "display_name": format_display_name("memory", canonical_mem_tool),
+                            "arguments": parsed_args,
+                            "reason": mem_reason,
+                            "task_id": task_id,
+                            "run_id": run_id,
+                            "task_title": task_title,
+                        },
+                    )
+                    await _invoke_callback(on_approval_status, True, pending.to_dict())
+                    try:
+                        approved, decision_status = await approval_broker.await_decision(
+                            pending.approval_id,
+                            cancel_event=cancel_event,
+                            timeout_seconds=approval_timeout_seconds,
+                        )
+                    finally:
+                        await _invoke_callback(on_approval_status, False, None)
+
+                    if (
+                        decision_status == "cancelled"
+                        or cancel_event.is_set()
+                        or await _is_disconnected(request)
+                    ):
+                        outcome.stopped = True
+                        return
+
+                    if not approved:
+                        deny_summary = (
+                            "Denied by user"
+                            if decision_status != "timeout"
+                            else "Denied by user (timed out)"
+                        )
+                        deny_model_msg = "Memory write was denied by the user."
+                        yield (
+                            "tool_result",
+                            {
+                                "id": call_id,
+                                "name": canonical_mem_tool,
+                                "summary": deny_summary,
+                                "ok": False,
+                            },
+                        )
+                        if persist_tool_messages:
+                            add_message(
+                                conversation_id,
+                                assistant,
+                                "tool",
+                                deny_model_msg,
+                                tool_call_id=call_id,
+                                name=canonical_mem_tool,
+                            )
+                        working_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "name": canonical_mem_tool,
+                                "content": deny_model_msg,
+                            }
+                        )
+                        continue
+
+                yield (
+                    "tool_start",
+                    {
+                        "id": call_id,
+                        "name": canonical_mem_tool,
+                        "arguments": parsed_args,
+                    },
+                )
+                try:
+                    mem_result = await execute_native_memory_tool(canonical_mem_tool, parsed_args)
+                    output_text = _bound_tool_output(json.dumps(mem_result, ensure_ascii=False))
+                    ok = not bool(mem_result.get("error"))
+                    taint_store.record_tool_result(conversation_id, "memory", canonical_mem_tool)
+                except Exception as exc:
+                    output_text = f"Memory tool execution failed: {redact_text(str(exc))}"
+                    ok = False
+
+                yield (
+                    "tool_result",
+                    {
+                        "id": call_id,
+                        "name": canonical_mem_tool,
+                        "summary": _summarize_tool_output(output_text),
+                        "ok": ok,
+                    },
+                )
+                if ok and canonical_mem_tool in ("memory_write", "write_note", "edit_note"):
+                    mem_title = (
+                        str(parsed_args.get("title") or parsed_args.get("key") or parsed_args.get("path") or "").strip()
+                        or _summarize_tool_output(output_text, max_chars=80)
+                    )
+                    yield (
+                        "memory_updated",
+                        {
+                            "conversation_id": conversation_id,
+                            "tool": canonical_mem_tool,
+                            "title": mem_title,
+                            "summary": _summarize_tool_output(output_text, max_chars=160),
+                        },
+                    )
+                if persist_tool_messages:
+                    add_message(
+                        conversation_id,
+                        assistant,
+                        "tool",
+                        output_text,
+                        tool_call_id=call_id,
+                        name=canonical_mem_tool,
+                    )
+                working_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": canonical_mem_tool,
+                        "content": output_text,
+                    }
+                )
+                continue
+
+            # 0b. Built-in virtual tool: opensolen_run_command (ALWAYS policy-gated via ApprovalBroker)
+            if (
+                tool_name == OPENSOLEN_RUN_COMMAND_TOOL_NAME
+                or tool_name.endswith(f"__{OPENSOLEN_RUN_COMMAND_TOOL_NAME}")
+            ):
+                if not settings.terminal_tool_enabled:
+                    disabled_msg = "Sandboxed terminal tool is disabled by server configuration."
+                    yield (
+                        "tool_result",
+                        {"id": call_id, "name": OPENSOLEN_RUN_COMMAND_TOOL_NAME, "summary": disabled_msg, "ok": False},
+                    )
+                    if persist_tool_messages:
+                        add_message(
+                            conversation_id,
+                            assistant,
+                            "tool",
+                            disabled_msg,
+                            tool_call_id=call_id,
+                            name=OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+                        )
+                    working_messages.append(
+                        {"role": "tool", "tool_call_id": call_id, "name": OPENSOLEN_RUN_COMMAND_TOOL_NAME, "content": disabled_msg}
+                    )
+                    continue
+
+                req_exe = str(parsed_args.get("executable") or "").strip()
+                raw_cmd_args = parsed_args.get("args")
+                req_args = [str(a) for a in raw_cmd_args] if isinstance(raw_cmd_args, list) else []
+                req_cwd = parsed_args.get("cwd")
+                req_timeout = parsed_args.get("timeout_seconds")
+
+                try:
+                    resolved_cwd_str = str(resolve_jailed_cwd(req_cwd))
+                except TerminalPolicyError as exc:
+                    err_text = str(exc)
+                    yield (
+                        "tool_result",
+                        {"id": call_id, "name": OPENSOLEN_RUN_COMMAND_TOOL_NAME, "summary": err_text, "ok": False},
+                    )
+                    if persist_tool_messages:
+                        add_message(
+                            conversation_id,
+                            assistant,
+                            "tool",
+                            err_text,
+                            tool_call_id=call_id,
+                            name=OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+                        )
+                    working_messages.append(
+                        {"role": "tool", "tool_call_id": call_id, "name": OPENSOLEN_RUN_COMMAND_TOOL_NAME, "content": err_text}
+                    )
+                    continue
+
+                iso_status = await get_terminal_isolation_status()
+                iso_backend = str(iso_status.get("effective_mode") or "local")
+                iso_docker_net = (
+                    str(iso_status.get("docker_network") or "none")
+                    if iso_backend == "docker"
+                    else None
+                )
+                display_args = {
+                    "executable": req_exe,
+                    "args": req_args,
+                    "cwd": resolved_cwd_str,
+                    "timeout_seconds": req_timeout if req_timeout is not None else settings.terminal_timeout_seconds,
+                }
+                _needs_approval, term_reason = requires_approval(
+                    "terminal", OPENSOLEN_RUN_COMMAND_TOOL_NAME, None
+                )
+                if iso_backend == "docker":
+                    net_label = "bridge network" if iso_docker_net == "bridge" else "no network"
+                    term_reason = (
+                        f"Executes a terminal command inside an isolated Docker container ({net_label}, "
+                        "workspace mounted at /workspace). Explicit user approval is always required."
+                    )
+                elif iso_backend == "wsl":
+                    term_reason = (
+                        "Executes a terminal command inside a WSL2 Linux sandbox (workspace-scoped). "
+                        "Explicit user approval is always required."
+                    )
+                elif iso_backend == "unavailable":
+                    term_reason = (
+                        str(iso_status.get("reason") or "Requested terminal isolation backend is unavailable.")
+                        + " Explicit user approval is always required."
+                    )
+                # Terminal execution ALWAYS requires explicit user approval
+                pending = approval_broker.create_request(
+                    conversation_id=conversation_id,
+                    server_id="terminal",
+                    tool_name=OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+                    arguments=display_args,
+                    reason=term_reason,
+                    tool_call_id=call_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    task_title=task_title,
+                    isolation_backend=iso_backend,
+                    docker_network=iso_docker_net,
+                )
+                approval_payload: dict[str, Any] = {
+                    "approval_id": pending.approval_id,
+                    "tool_call_id": call_id,
+                    "server_id": "terminal",
+                    "tool_name": OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+                    "display_name": "Run Terminal Command",
+                    "arguments": display_args,
+                    "reason": term_reason,
+                    "task_id": task_id,
+                    "run_id": run_id,
+                    "task_title": task_title,
+                    "isolation_backend": iso_backend,
+                }
+                if iso_docker_net is not None:
+                    approval_payload["docker_network"] = iso_docker_net
+                yield ("tool_approval_required", approval_payload)
+
+                await _invoke_callback(on_approval_status, True, pending.to_dict())
+                try:
+                    approved, decision_status = await approval_broker.await_decision(
+                        pending.approval_id,
+                        cancel_event=cancel_event,
+                        timeout_seconds=approval_timeout_seconds,
+                    )
+                finally:
+                    await _invoke_callback(on_approval_status, False, None)
+
+                if (
+                    decision_status == "cancelled"
+                    or cancel_event.is_set()
+                    or await _is_disconnected(request)
+                ):
+                    outcome.stopped = True
+                    return
+
+                if not approved:
+                    deny_summary = (
+                        "Denied by user"
+                        if decision_status != "timeout"
+                        else "Denied by user (timed out)"
+                    )
+                    deny_model_msg = "Terminal command was denied by the user."
+                    yield (
+                        "tool_result",
+                        {
+                            "id": call_id,
+                            "name": OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+                            "summary": deny_summary,
+                            "ok": False,
+                        },
+                    )
+                    if persist_tool_messages:
+                        add_message(
+                            conversation_id,
+                            assistant,
+                            "tool",
+                            deny_model_msg,
+                            tool_call_id=call_id,
+                            name=OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+                        )
+                    working_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+                            "content": deny_model_msg,
+                        }
+                    )
+                    continue
+
+                yield (
+                    "tool_start",
+                    {
+                        "id": call_id,
+                        "name": OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+                        "arguments": display_args,
+                    },
+                )
+                try:
+                    cmd_result = await execute_terminal_command(
+                        executable=req_exe,
+                        args=req_args,
+                        cwd=req_cwd,
+                        timeout_seconds=int(req_timeout) if req_timeout is not None else None,
+                        cancel_event=cancel_event,
+                    )
+                    output_text = _bound_tool_output(
+                        json.dumps(cmd_result, ensure_ascii=False)
+                    )
+                    ok = bool(cmd_result.get("ok"))
+                    taint_store.record_tool_result(conversation_id, "terminal", OPENSOLEN_RUN_COMMAND_TOOL_NAME)
+                except asyncio.CancelledError:
+                    outcome.stopped = True
+                    return
+                except TerminalPolicyError as exc:
+                    output_text = str(exc)
+                    ok = False
+                except Exception as exc:
+                    output_text = f"Terminal execution failed: {redact_text(str(exc))}"
+                    ok = False
+
+                yield (
+                    "tool_result",
+                    {
+                        "id": call_id,
+                        "name": OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+                        "summary": _summarize_tool_output(output_text),
+                        "ok": ok,
+                    },
+                )
+                if persist_tool_messages:
+                    add_message(
+                        conversation_id,
+                        assistant,
+                        "tool",
+                        output_text,
+                        tool_call_id=call_id,
+                        name=OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+                    )
+                working_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": OPENSOLEN_RUN_COMMAND_TOOL_NAME,
+                        "content": output_text,
+                    }
+                )
+                continue
+
+            server_id, raw_tool_name, server_cfg = mcp_manager.resolve_tool(tool_name)
+
+            # 1. Hard denylist check
+            denied, deny_reason = is_tool_denied(server_id, raw_tool_name, server_cfg)
+            if denied:
+                output_text = deny_reason or "Tool execution blocked by OpenSolen security policy."
+                safe_preview = redact_text(output_text)[:400]
+                yield (
+                    "tool_result",
+                    {
+                        "id": call_id,
+                        "name": tool_name,
+                        "summary": safe_preview,
+                        "result_preview": safe_preview,
+                        "error_message": safe_preview,
+                        "denied": True,
+                        "ok": False,
+                    },
+                )
+                if persist_tool_messages:
+                    add_message(
+                        conversation_id,
+                        assistant,
+                        "tool",
+                        output_text,
+                        tool_call_id=call_id,
+                        name=tool_name,
+                    )
+                working_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name,
+                        "content": output_text,
+                    }
+                )
+                continue
+
+            # 2. Human-in-the-loop approval gate for mutating/sensitive tools & cross-boundary taint guard
+            needs_approval, approval_reason = requires_approval(
+                server_id, raw_tool_name, server_cfg
+            )
+            taint_approval, taint_reason = taint_store.check_outbound_approval(
+                conversation_id, server_id, raw_tool_name
+            )
+            if taint_approval:
+                needs_approval = True
+                approval_reason = taint_reason
+            if needs_approval:
+                pending = approval_broker.create_request(
+                    conversation_id=conversation_id,
+                    server_id=server_id,
+                    tool_name=raw_tool_name,
+                    arguments=parsed_args,
+                    reason=approval_reason,
+                    tool_call_id=call_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    task_title=task_title,
+                )
+                yield (
+                    "tool_approval_required",
+                    {
+                        "approval_id": pending.approval_id,
+                        "tool_call_id": call_id,
+                        "server_id": server_id,
+                        "tool_name": raw_tool_name,
+                        "display_name": format_display_name(server_id, raw_tool_name),
+                        "arguments": parsed_args,
+                        "reason": approval_reason,
+                        "task_id": task_id,
+                        "run_id": run_id,
+                        "task_title": task_title,
+                    },
+                )
+
+                await _invoke_callback(on_approval_status, True, pending.to_dict())
+                try:
+                    approved, decision_status = await approval_broker.await_decision(
+                        pending.approval_id,
+                        cancel_event=cancel_event,
+                        timeout_seconds=approval_timeout_seconds,
+                    )
+                finally:
+                    await _invoke_callback(on_approval_status, False, None)
+
+                if (
+                    decision_status == "cancelled"
+                    or cancel_event.is_set()
+                    or await _is_disconnected(request)
+                ):
+                    outcome.stopped = True
+                    return
+
+                if not approved:
+                    deny_summary = (
+                        "Denied by user"
+                        if decision_status != "timeout"
+                        else "Denied by user (timed out)"
+                    )
+                    deny_model_msg = "Tool call was denied by the user."
+                    yield (
+                        "tool_result",
+                        {
+                            "id": call_id,
+                            "name": tool_name,
+                            "summary": deny_summary,
+                            "result_preview": deny_summary,
+                            "error_message": deny_summary,
+                            "denied": True,
+                            "ok": False,
+                        },
+                    )
+                    if persist_tool_messages:
+                        add_message(
+                            conversation_id,
+                            assistant,
+                            "tool",
+                            deny_model_msg,
+                            tool_call_id=call_id,
+                            name=tool_name,
+                        )
+                    working_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": tool_name,
+                            "content": deny_model_msg,
+                        }
+                    )
+                    continue
+
+            # 3. Approved or read-only tool: execute via MCPManager
+            args_preview = redact_text(
+                json.dumps(parsed_args, default=str, ensure_ascii=False)
+            )[:300]
+            yield (
+                "tool_start",
+                {
+                    "id": call_id,
+                    "name": tool_name,
+                    "arguments": parsed_args,
+                    "args_preview": args_preview,
+                },
+            )
+
+            use_direct_call = "call_tool" in mcp_manager.__dict__
+            tool_coro = (
+                mcp_manager.call_tool(tool_name, parsed_args)
+                if use_direct_call
+                else mcp_manager.call_tool_with_media(tool_name, parsed_args)
+            )
+            tool_task = asyncio.create_task(tool_coro)
+            cancel_waiter = asyncio.create_task(cancel_event.wait())
+            raw_tool_images: list[dict[str, str]] = []
+            try:
+                done, _pending = await asyncio.wait(
+                    {tool_task, cancel_waiter},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if cancel_waiter in done and not tool_task.done():
+                    tool_task.cancel()
+                    try:
+                        await tool_task
+                    except asyncio.CancelledError:
+                        pass
+                    outcome.stopped = True
+                    return
+                tool_res = await tool_task
+                if isinstance(tool_res, tuple) and len(tool_res) == 3:
+                    raw_output_text, ok, raw_tool_images = tool_res
+                else:
+                    raw_output_text, ok = tool_res
+                output_text = _bound_tool_output(raw_output_text)
+            finally:
+                if not cancel_waiter.done():
+                    cancel_waiter.cancel()
+
+            saved_tool_images: list[dict[str, Any]] = []
+            if raw_tool_images:
+                saved_tool_images = await asyncio.to_thread(
+                    _persist_tool_images,
+                    raw_tool_images,
+                    tool_name,
+                )
+                if saved_tool_images:
+                    existing_ids = {img["file_id"] for img in outcome.captured_images}
+                    for img in saved_tool_images:
+                        if img["file_id"] not in existing_ids:
+                            outcome.captured_images.append(img)
+                            existing_ids.add(img["file_id"])
+                else:
+                    output_text = output_text.replace(
+                        IMAGE_CAPTURED_PLACEHOLDER,
+                        "[Tool returned an invalid or unsupported image that could not be displayed]",
+                    )
+
+            summary = _summarize_tool_output(output_text)
+            result_preview = redact_text(output_text).strip()[:400]
+            tool_result_payload: dict[str, Any] = {
+                "id": call_id,
+                "name": tool_name,
+                "summary": summary,
+                "result_preview": result_preview,
+                "ok": ok,
+            }
+            if not ok:
+                tool_result_payload["error_message"] = result_preview or "Tool execution failed."
+            if saved_tool_images:
+                tool_result_payload["images"] = saved_tool_images
+            yield ("tool_result", tool_result_payload)
+
+            taint_store.record_tool_result(conversation_id, server_id, raw_tool_name)
+            model_tool_content = (
+                wrap_untrusted_tool_output(
+                    output_text,
+                    source=f"{server_id}__{raw_tool_name}",
+                    nonce=turn_nonce,
+                )
+                if is_outbound_exfil_tool(server_id, raw_tool_name)
+                else output_text
+            )
+
+            if persist_tool_messages:
+                add_message(
+                    conversation_id,
+                    assistant,
+                    "tool",
+                    output_text,
+                    tool_call_id=call_id,
+                    name=tool_name,
+                )
+
+            working_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": tool_name,
+                    "content": model_tool_content,
+                }
+            )
+
+        # Re-compact if tool outputs pushed the working context over budget
+        working_messages = await compact_chat_history(
+            working_messages,
+            conversation_id=conversation_id,
+            model=active_model,
+        )
+
+    # If max rounds reached without a final text response, do one final answer pass without tools
+    if not cancel_event.is_set() and not await _is_disconnected(request):
+        final_parts: list[str] = []
+        async for _used_model, chunk in _stream_with_fallback(
+            {
+                "model": active_model,
+                "messages": working_messages,
+                "temperature": temperature,
+                "stream": True,
+            },
+            candidates,
+        ):
+            if cancel_event.is_set() or await _is_disconnected(request):
+                outcome.stopped = True
+                return
+            chunk_type = chunk.get("type")
+            if chunk_type == "meta":
+                outcome.routed_via = chunk.get("routed_via")
+                yield ("meta", {"routed_via": outcome.routed_via})
+            elif chunk_type == "delta":
+                content = chunk.get("content") or ""
+                reasoning = chunk.get("reasoning")
+                if content:
+                    final_parts.append(content)
+                delta_payload = {}
+                if content:
+                    delta_payload["content"] = content
+                if reasoning:
+                    delta_payload["reasoning"] = reasoning
+                if delta_payload:
+                    yield ("delta", delta_payload)
+            elif chunk_type == "error":
+                outcome.error = redact_text(str(chunk.get("error", "Stream error")))
+                yield ("error", {"error": outcome.error})
+                return
+        outcome.final_text = "".join(final_parts)

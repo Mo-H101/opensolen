@@ -1,0 +1,113 @@
+{
+  "servers": [
+    {
+      "id": "web_search",
+      "label": "Web Search",
+      "description": "Priority fallback chain: tries the strongest provider first and automatically falls back on failure or rate limits.",
+      "enabled": true,
+      "transport": "chain",
+      "auto_approve_writes": false,
+      "denied_tools": [],
+      "providers": [
+        {
+          "id": "you_search",
+          "label": "You.com",
+          "transport": "streamable-http",
+          "url": "https://api.you.com/mcp?profile=free",
+          "search_tool": "you-search",
+          "query_arg": "query"
+        },
+        {
+          "id": "duckduckgo",
+          "label": "DuckDuckGo",
+          "transport": "stdio",
+          "command": "uvx",
+          "args": [
+            "--with",
+            "curl_cffi",
+            "duckduckgo-mcp-server",
+            "--search-backend",
+            "curl"
+          ],
+          "search_tool": "search",
+          "fetch_tool": "fetch_content",
+          "query_arg": "query"
+        },
+        {
+          "id": "searxng",
+          "label": "SearXNG",
+          "transport": "streamable-http",
+          "url": "http://127.0.0.1:8081/mcp",
+          "search_tool": "searxng_web_search",
+          "fetch_tool": "web_url_read",
+          "query_arg": "query"
+        }
+      ]
+    },
+    {
+      "id": "filesystem",
+      "label": "Filesystem (Workspace)",
+      "description": "Sandboxed file access strictly jailed to D:\\Projects\\OpenSolen\\workspace.",
+      "enabled": true,
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "D:\\Projects\\OpenSolen\\workspace"
+      ],
+      "auto_approve_writes": false,
+      "denied_tools": []
+    },
+    {
+      "id": "github",
+      "label": "GitHub",
+      "description": "Read-only GitHub repositories, issues, and PRs.",
+      "enabled": false,
+      "transport": "stdio",
+      "command": "github-mcp-server",
+      "args": [
+        "stdio",
+        "--read-only"
+      ],
+      "env_passthrough": [
+        "GITHUB_PERSONAL_ACCESS_TOKEN"
+      ],
+      "auto_approve_writes": false,
+      "denied_tools": []
+    },
+    {
+      "id": "email",
+      "label": "Email (IMAP/SMTP)",
+      "description": "Local IMAP/SMTP email connector (send/delete require approval).",
+      "enabled": false,
+      "transport": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-email-server@latest",
+        "stdio"
+      ],
+      "auto_approve_writes": false,
+      "denied_tools": []
+    },
+    {
+      "id": "playwright",
+      "label": "Playwright Browser",
+      "description": "Local isolated browser automation via npx stdio (unsafe code execution stripped).",
+      "enabled": true,
+      "transport": "stdio",
+      "command": "npx",
+      "cwd": "../data/browser-captures",
+      "args": [
+        "-y",
+        "@playwright/mcp@latest",
+        "--isolated",
+        "--output-dir=../data/browser-captures"
+      ],
+      "auto_approve_writes": false,
+      "denied_tools": [
+        "browser_run_code_unsafe"
+      ]
+    }
+  ]
+}

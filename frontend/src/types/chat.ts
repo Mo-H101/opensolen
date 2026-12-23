@@ -1,0 +1,295 @@
+import { BarChart3, Layers, PenTool, Zap } from 'lucide-react';
+import {
+  AgentPlanStep,
+  AssistantProfile,
+  BackendMessage,
+  ConversationSummary,
+  ImageAttachment,
+  RagSourceCitation,
+  ResearchProgressEvent,
+  ToolActivityItem,
+} from '../api/opensolen';
+
+export interface UIMessage {
+  id: string;
+  dbId?: number;
+  parentId?: number | null;
+  branchIndex?: number;
+  branchCount?: number;
+  siblingIds?: number[];
+  role: 'user' | 'assistant';
+  content: string;
+  images?: ImageAttachment[];
+  reasoning?: string | null;
+  routedVia?: string | null;
+  mode?: string | null;
+  autoMode?: boolean;
+  escalated?: boolean;
+  routingTier?: string | null;
+  planSteps?: AgentPlanStep[];
+  researchProgress?: ResearchProgressEvent | null;
+  isDeepResearch?: boolean;
+  toolActivities?: ToolActivityItem[];
+  memoryUpdates?: Array<{ title: string; summary: string; tool?: string }>;
+  sources?: RagSourceCitation[];
+  model?: string;
+  timestamp: string;
+  feedback?: 'up' | 'down' | null;
+  isError?: boolean;
+}
+
+export interface UIConversation {
+  id: string;
+  title: string;
+  group: 'Today' | 'Previous 7 Days' | 'Previous 7 days' | 'Older';
+  updatedAt: string;
+  updatedAtIso?: string | null;
+  assistant: string;
+  notebookId?: number | null;
+  messages: UIMessage[];
+  loaded: boolean;
+  hasMoreMessages?: boolean;
+  nextBeforeId?: number | null;
+}
+
+export const DEFAULT_ASSISTANTS: AssistantProfile[] = [
+  {
+    id: 'auto',
+    name: 'Auto',
+    description: 'Automatically adapts between General, Coding, Research, and Tutor modes.',
+    model: 'auto',
+    temperature: 0.4,
+  },
+  {
+    id: 'general',
+    name: 'General',
+    description: 'Direct, grounded personal assistant.',
+    model: 'auto',
+    temperature: 0.4,
+  },
+  {
+    id: 'coding',
+    name: 'Coding',
+    description: 'Systems & full-stack software engineer.',
+    model: 'auto',
+    temperature: 0.2,
+  },
+  {
+    id: 'research',
+    name: 'Research',
+    description: 'Structured analyst citing trade-offs & assumptions.',
+    model: 'auto',
+    temperature: 0.3,
+  },
+  {
+    id: 'tutor',
+    name: 'Tutor',
+    description: 'Clear conceptual breakdowns with worked examples.',
+    model: 'auto',
+    temperature: 0.4,
+  },
+];
+
+export const MODE_LABELS: Record<string, string> = {
+  general: 'General',
+  coding: 'Coding',
+  research: 'Research',
+  tutor: 'Tutor',
+};
+
+export const SUGGESTION_CARDS = [
+  {
+    category: 'Architecture',
+    title: 'Design a resilient event-driven system',
+    prompt:
+      'Design a scalable, event-driven microservices architecture for a real-time collaborative design tool. Include key components, data flow, and trade-offs.',
+    icon: Layers,
+    color: 'from-blue-500/20 to-indigo-500/20 text-blue-400',
+  },
+  {
+    category: 'Creative Writing',
+    title: 'Craft a luxury brand manifesto',
+    prompt:
+      'Write a concise, evocative brand manifesto for a minimalist spatial computing studio called "Aether". Keep the tone refined, architectural, and visionary.',
+    icon: PenTool,
+    color: 'from-purple-500/20 to-fuchsia-500/20 text-purple-400',
+  },
+  {
+    category: 'Data Analysis',
+    title: 'Structure a SaaS cohort retention model',
+    prompt:
+      'Outline a clear SQL and Python framework to measure net dollar retention (NDR) and cohort churn for a B2B SaaS product, with a clean code example.',
+    icon: BarChart3,
+    color: 'from-sky-500/20 to-cyan-500/20 text-sky-400',
+  },
+  {
+    category: 'Rapid Prototyping',
+    title: 'Build a smooth React spring hook',
+    prompt:
+      'Write a clean, dependency-free TypeScript React hook for smooth damped spring animations using requestAnimationFrame, and explain how to use it.',
+    icon: Zap,
+    color: 'from-indigo-500/20 to-violet-500/20 text-indigo-400',
+  },
+];
+
+export function formatTime(iso?: string | null): string {
+  if (!iso) {
+    return new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  }
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  }
+  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+
+export function classifyDateGroup(iso?: string | null): 'Today' | 'Previous 7 Days' | 'Older' {
+  if (!iso) return 'Today';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return 'Today';
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (date >= startOfToday) return 'Today';
+  const sevenDaysAgo = new Date(startOfToday.getTime() - 7 * 24 * 60 * 60 * 1000);
+  if (date >= sevenDaysAgo) return 'Previous 7 Days';
+  return 'Older';
+}
+
+export function splitThinkingTags(raw: string): { content: string; reasoning: string | null } {
+  const match = raw.match(/<thinking>([\s\S]*?)<\/thinking>/i);
+  if (!match) {
+    return { content: raw, reasoning: null };
+  }
+  return {
+    reasoning: match[1].trim(),
+    content: raw.replace(/<thinking>[\s\S]*?<\/thinking>/i, '').trim(),
+  };
+}
+
+export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
+  const result: UIMessage[] = [];
+  let pendingTools: ToolActivityItem[] = [];
+  let pendingPlanSteps: AgentPlanStep[] = [];
+  let pendingBranchMeta: {
+    branchIndex?: number;
+    branchCount?: number;
+    siblingIds?: number[];
+  } | null = null;
+
+  for (const m of raw) {
+    if (m.role === 'user') {
+      pendingTools = [];
+      pendingPlanSteps = [];
+      pendingBranchMeta = null;
+      result.push({
+        id: `db-${m.id}`,
+        dbId: m.id,
+        parentId: m.parent_id ?? null,
+        branchIndex: m.branch_index,
+        branchCount: m.branch_count,
+        siblingIds: m.sibling_ids,
+        role: 'user',
+        content: m.content || '',
+        images: m.images && m.images.length > 0 ? m.images : undefined,
+        timestamp: formatTime(m.created_at),
+      });
+    } else if (m.role === 'assistant' && m.tool_calls_json) {
+      if (!pendingBranchMeta && (m.branch_count ?? 1) > 1) {
+        pendingBranchMeta = {
+          branchIndex: m.branch_index,
+          branchCount: m.branch_count,
+          siblingIds: m.sibling_ids,
+        };
+      }
+      try {
+        const calls = JSON.parse(m.tool_calls_json) as Array<{
+          id?: string;
+          function?: { name?: string; arguments?: string };
+        }>;
+        for (const call of calls) {
+          const fnName = call.function?.name || 'tool';
+          let args: Record<string, unknown> = {};
+          if (call.function?.arguments) {
+            try {
+              args = JSON.parse(call.function.arguments);
+            } catch {
+              args = { raw: call.function.arguments };
+            }
+          }
+          if (fnName === 'opensolen_update_plan' || fnName.endsWith('__opensolen_update_plan')) {
+            if (Array.isArray(args.steps)) {
+              pendingPlanSteps = args.steps as AgentPlanStep[];
+            }
+            continue;
+          }
+          pendingTools.push({
+            id: call.id || `tool-${m.id}-${pendingTools.length}`,
+            name: fnName,
+            arguments: args,
+            status: 'done',
+          });
+        }
+      } catch {
+        // Ignore malformed tool_calls_json
+      }
+    } else if (m.role === 'tool') {
+      if (m.name === 'opensolen_update_plan' || m.name?.endsWith('__opensolen_update_plan')) {
+        continue;
+      }
+      const target = pendingTools.find((t) => t.id === m.tool_call_id);
+      const summary = (m.content || '').slice(0, 240);
+      if (target) {
+        target.summary = summary;
+        target.status = 'done';
+      } else {
+        pendingTools.push({
+          id: m.tool_call_id || `tool-${m.id}`,
+          name: m.name || 'tool',
+          arguments: {},
+          status: 'done',
+          summary,
+        });
+      }
+    } else if (m.role === 'assistant') {
+      const parsed = splitThinkingTags(m.content || '');
+      const useInherited = (m.branch_count ?? 1) <= 1 && pendingBranchMeta != null;
+      result.push({
+        id: `db-${m.id}`,
+        dbId: m.id,
+        parentId: m.parent_id ?? null,
+        branchIndex: useInherited ? pendingBranchMeta?.branchIndex : m.branch_index,
+        branchCount: useInherited ? pendingBranchMeta?.branchCount : m.branch_count,
+        siblingIds: useInherited ? pendingBranchMeta?.siblingIds : m.sibling_ids,
+        role: 'assistant',
+        content: parsed.content,
+        images: m.images && m.images.length > 0 ? m.images : undefined,
+        reasoning: parsed.reasoning,
+        routedVia: m.routed_via || null,
+        planSteps: pendingPlanSteps.length > 0 ? pendingPlanSteps : undefined,
+        toolActivities: pendingTools.length > 0 ? pendingTools : undefined,
+        model: 'OpenSolen',
+        timestamp: formatTime(m.created_at),
+        feedback: null,
+      });
+      pendingTools = [];
+      pendingPlanSteps = [];
+      pendingBranchMeta = null;
+    }
+  }
+  return result;
+}
+
+export function mapSummary(c: ConversationSummary): UIConversation {
+  const refTime = c.last_activity_at || c.updated_at || c.created_at;
+  return {
+    id: c.id,
+    title: c.title || 'New Conversation',
+    group: classifyDateGroup(refTime),
+    updatedAt: formatTime(refTime),
+    updatedAtIso: refTime || null,
+    assistant: c.assistant || 'auto',
+    notebookId: c.notebook_id ?? null,
+    messages: [],
+    loaded: false,
+  };
+}

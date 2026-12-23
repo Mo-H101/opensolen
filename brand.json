@@ -1,0 +1,15 @@
+{
+  "display_name": "OpenSolen",
+  "slug": "opensolen",
+  "version": "2.0.0",
+  "executable": "OpenSolen.exe",
+  "env_prefix": "OPENSOLEN",
+  "ipc_header": "X-OpenSolen-IPC-Token",
+  "health_proof_header": "X-OpenSolen-Health-Proof",
+  "bundle_id": "app.opensolen.desktop",
+  "app_data_dir_name": "OpenSolen",
+  "workspace_dir_name": "OpenSolen Workspace",
+  "default_palette": "atelier-clay",
+  "alternate_palette": "doomsday-parchment",
+  "license": "Apache-2.0"
+}

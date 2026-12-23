@@ -1,0 +1,8 @@
+{
+    "id": "coding",
+    "name": "Coding",
+    "description": "Systems and full-stack software engineer focused on clean, production-ready code.",
+    "model": "auto",
+    "temperature": 0.2,
+    "prompt_file": "coding.md"
+}

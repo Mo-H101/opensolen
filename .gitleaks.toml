@@ -1,0 +1,18 @@
+title = "OpenSolen gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore test fixtures, example env files, and non-secret placeholder tokens."
+paths = [
+  '''(^|/)env\.example$''',
+  '''^backend/env\.example$''',
+  '''^backend/tests/''',
+  '''^frontend/src/.*\.test\.tsx?$''',
+  '''^router/freellmapi/\.env\.example$''',
+  '''^reference/''',
+]
+regexes = [
+  '''freellmapi-replace-me''',
+]

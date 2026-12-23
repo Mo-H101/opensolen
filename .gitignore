@@ -1,0 +1,54 @@
+# Runtime data & databases
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Environment secrets
+.env
+.env.local
+.env.*.local
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Cloned upstream router & agent workspace files
+router/freellmapi/
+workspace/*
+!workspace/.gitkeep
+
+# Stray Playwright MCP capture artifacts
+.playwright-mcp/
+
+# Tauri desktop shell build artifacts
+desktop/target/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+desktop/node_modules/
+
+reference/
+
+# Stray PowerShell module analysis cache files
+**/Microsoft/Windows/PowerShell/ModuleAnalysisCache
+
+# Local internal context doc
+*_CONTEXT.md

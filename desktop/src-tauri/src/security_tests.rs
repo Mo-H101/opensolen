@@ -1,0 +1,272 @@
+//! Security unit tests for Tauri v2 CSP, least-privilege capabilities, and release DevTools lockdown (M2.3 / SPEC_04).
+
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
+
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+#[test]
+fn tauri_conf_enforces_strict_csp_and_asset_modification() {
+    let conf_path = manifest_dir().join("tauri.conf.json");
+    let raw = fs::read_to_string(&conf_path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", conf_path.display()));
+    let json: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("Invalid JSON in tauri.conf.json: {e}"));
+
+    let security = json
+        .get("app")
+        .and_then(|a| a.get("security"))
+        .expect("app.security must be present in tauri.conf.json");
+
+    assert_eq!(
+        security.get("dangerousDisableAssetCspModification"),
+        Some(&Value::Bool(false)),
+        "dangerousDisableAssetCspModification must be explicitly false"
+    );
+
+    let csp = security
+        .get("csp")
+        .and_then(|c| c.as_str())
+        .expect("app.security.csp must be a non-empty string");
+
+    assert!(
+        csp.contains("img-src 'self' blob: data:"),
+        "CSP must restrict img-src to 'self' blob: data: (got: {csp})"
+    );
+    assert!(
+        csp.contains("object-src 'none'"),
+        "CSP must set object-src 'none' (got: {csp})"
+    );
+    assert!(
+        csp.contains("script-src 'self'"),
+        "CSP must enforce script-src 'self' (got: {csp})"
+    );
+    assert!(
+        csp.contains("base-uri 'none'"),
+        "CSP must set base-uri 'none' (got: {csp})"
+    );
+    assert!(
+        csp.contains("form-action 'none'"),
+        "CSP must set form-action 'none' (got: {csp})"
+    );
+    assert!(
+        csp.contains("frame-ancestors 'none'"),
+        "CSP must set frame-ancestors 'none' (got: {csp})"
+    );
+}
+
+#[test]
+fn capabilities_bind_strictly_to_main_with_least_privilege() {
+    let caps_dir = manifest_dir().join("capabilities");
+    let entries = fs::read_dir(&caps_dir)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", caps_dir.display()));
+
+    let mut checked = 0usize;
+    for entry in entries {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        checked += 1;
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
+        let json: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("Invalid JSON in {}: {e}", path.display()));
+
+        let windows: Vec<&str> = json
+            .get("windows")
+            .and_then(|w| w.as_array())
+            .expect("capability must declare windows array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            windows,
+            vec!["main"],
+            "Capability {} must bind strictly to [\"main\"]",
+            path.display()
+        );
+
+        let perms: Vec<&str> = json
+            .get("permissions")
+            .and_then(|p| p.as_array())
+            .expect("capability must declare permissions array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+
+        assert!(
+            !perms.is_empty(),
+            "Capability {} must declare explicit permissions",
+            path.display()
+        );
+        for perm in perms {
+            let low = perm.to_ascii_lowercase();
+            assert_ne!(
+                low, "core:default",
+                "Capability {} must not grant broad core:default",
+                path.display()
+            );
+            assert!(
+                !low.contains("shell:allow-execute") && !low.starts_with("shell:"),
+                "Capability {} must not grant shell permissions (found {perm})",
+                path.display()
+            );
+            assert!(
+                !low.starts_with("fs:"),
+                "Capability {} must not grant fs:* WebView permissions (found {perm})",
+                path.display()
+            );
+        }
+    }
+    assert!(checked >= 1, "Expected at least one capability JSON file");
+}
+
+#[test]
+fn cargo_toml_does_not_enable_release_devtools_feature() {
+    let cargo_path = manifest_dir().join("Cargo.toml");
+    let raw = fs::read_to_string(&cargo_path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", cargo_path.display()));
+    assert!(
+        !raw.contains("\"devtools\""),
+        "Cargo.toml must not enable the Tauri devtools feature in release builds"
+    );
+}
+
+#[test]
+fn tauri_conf_enforces_nsis_lzma_webview2_bootstrapper_and_no_unsigned_updater_artifacts() {
+    let conf_path = manifest_dir().join("tauri.conf.json");
+    let raw = fs::read_to_string(&conf_path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", conf_path.display()));
+    let json: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("Invalid JSON in tauri.conf.json: {e}"));
+
+    let bundle = json
+        .get("bundle")
+        .expect("bundle section must be present in tauri.conf.json");
+    assert_eq!(
+        bundle.get("createUpdaterArtifacts"),
+        Some(&Value::Bool(false)),
+        "bundle.createUpdaterArtifacts must be false (signing runs in M6.2 release workflow)"
+    );
+
+    let windows = bundle
+        .get("windows")
+        .expect("bundle.windows must be present in tauri.conf.json");
+    assert_eq!(
+        windows
+            .get("webviewInstallMode")
+            .and_then(|m| m.get("type"))
+            .and_then(|t| t.as_str()),
+        Some("embedBootstrapper"),
+        "bundle.windows.webviewInstallMode.type must be embedBootstrapper"
+    );
+    assert_eq!(
+        windows.get("minimumWebview2Version").and_then(|v| v.as_str()),
+        Some("120.0.2210.61"),
+        "bundle.windows.minimumWebview2Version must be pinned to 120.0.2210.61"
+    );
+
+    let nsis = windows
+        .get("nsis")
+        .expect("bundle.windows.nsis must be present in tauri.conf.json");
+    assert_eq!(
+        nsis.get("compression").and_then(|c| c.as_str()),
+        Some("lzma"),
+        "bundle.windows.nsis.compression must be lzma"
+    );
+    assert_eq!(
+        nsis.get("installerHooks").and_then(|h| h.as_str()),
+        Some("nsis/installer-hooks.nsh"),
+        "bundle.windows.nsis.installerHooks must point to nsis/installer-hooks.nsh"
+    );
+    assert_eq!(
+        nsis.get("displayLanguageSelector"),
+        Some(&Value::Bool(false)),
+        "bundle.windows.nsis.displayLanguageSelector must be false"
+    );
+
+    let updater = json
+        .get("plugins")
+        .and_then(|p| p.get("updater"))
+        .expect("plugins.updater must be present in tauri.conf.json");
+    let pubkey = updater
+        .get("pubkey")
+        .and_then(|v| v.as_str())
+        .expect("plugins.updater.pubkey must be a string");
+    assert!(
+        !pubkey.trim().is_empty(),
+        "plugins.updater.pubkey must be non-empty"
+    );
+    let endpoints: Vec<&str> = updater
+        .get("endpoints")
+        .and_then(|e| e.as_array())
+        .expect("plugins.updater.endpoints must be an array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        endpoints
+            .iter()
+            .any(|u| u.starts_with("https://github.com/Mo-H101/opensolen/")),
+        "plugins.updater.endpoints must point to https://github.com/Mo-H101/opensolen/... (got: {endpoints:?})"
+    );
+    assert_eq!(
+        updater
+            .get("windows")
+            .and_then(|w| w.get("installMode"))
+            .and_then(|m| m.as_str()),
+        Some("passive"),
+        "plugins.updater.windows.installMode must be passive"
+    );
+}
+
+#[test]
+fn nsis_installer_hooks_enforce_static_safety_invariants() {
+    let hooks_path = manifest_dir().join("nsis").join("installer-hooks.nsh");
+    let raw = fs::read_to_string(&hooks_path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", hooks_path.display()));
+    // Strip comment lines (`; ...`) so safety assertions inspect executable NSIS instructions.
+    let code_only: String = raw
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(';'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lower = code_only.to_ascii_lowercase();
+
+    assert!(
+        !lower.contains("wmic"),
+        "installer-hooks.nsh must never invoke deprecated wmic.exe"
+    );
+    assert!(
+        !lower.contains("taskkill /im python.exe") && !lower.contains("taskkill /f /im python.exe"),
+        "installer-hooks.nsh must never issue global taskkill /IM python.exe"
+    );
+    assert!(
+        !lower.contains("invoke-webrequest")
+            && !lower.contains("curl")
+            && !lower.contains("-encodedcommand"),
+        "installer-hooks.nsh must never perform network downloads or encoded PowerShell"
+    );
+    assert!(
+        code_only.contains("NSIS_HOOK_PREINSTALL")
+            && code_only.contains("NSIS_HOOK_POSTINSTALL")
+            && code_only.contains("NSIS_HOOK_POSTUNINSTALL"),
+        "installer-hooks.nsh must define PREINSTALL, POSTINSTALL, and POSTUNINSTALL hooks"
+    );
+    assert!(
+        code_only.contains("/UPDATE"),
+        "NSIS_HOOK_POSTUNINSTALL must guard app data deletion against /UPDATE"
+    );
+    assert!(
+        code_only.contains("$DeleteAppDataCheckboxState == 1"),
+        "NSIS_HOOK_POSTUNINSTALL must guard app data deletion behind $DeleteAppDataCheckboxState == 1"
+    );
+    assert!(
+        code_only.contains("runtime-manifest.json"),
+        "NSIS_HOOK_POSTINSTALL must verify runtime-manifest.json before swapping runtime"
+    );
+}

@@ -1,0 +1,311 @@
+/**
+ * Module-private desktop IPC bootstrap closure for OpenSolen v2.0 (Milestone 2.1).
+ *
+ * Security invariants:
+ * - On Tauri v2 desktop boot, calls `invoke("get_desktop_bootstrap")` ONCE.
+ * - Stores `{ apiBaseUrl, ipcToken, ipcHeader }` strictly inside this
+ *   module-private ES closure — NEVER on `window`, `globalThis`,
+ *   `localStorage`, or `sessionStorage`.
+ * - Performs one boot-time `POST /api/auth/desktop-exchange` with the ephemeral
+ *   IPC token header to mint the `HttpOnly; SameSite=Strict` desktop cookie so
+ *   `<img>` and media tags can load `/api/files/{id}/content` without exposing
+ *   `ipcToken` to DOM or URLs.
+ */
+
+export interface DesktopBootstrapPayload {
+  apiBaseUrl: string;
+  ipcToken: string;
+  ipcHeader: string;
+}
+
+interface TauriInvokeRuntime {
+  core?: {
+    invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+}
+
+interface TauriInternalsRuntime {
+  invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+// Strictly module-private state (never exported or attached to global objects)
+let _bootstrapState: DesktopBootstrapPayload | null = null;
+let _bootstrapPromise: Promise<DesktopBootstrapPayload | null> | null = null;
+let _exchangeDone = false;
+let _lastActiveWorkKey: string | null = null;
+
+function getTauriInvoke(): (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>) | null {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  const win = window as unknown as {
+    __TAURI__?: TauriInvokeRuntime;
+    __TAURI_INTERNALS__?: TauriInternalsRuntime;
+  };
+  if (typeof win.__TAURI__?.core?.invoke === 'function') {
+    return win.__TAURI__.core.invoke.bind(win.__TAURI__.core);
+  }
+  if (typeof win.__TAURI_INTERNALS__?.invoke === 'function') {
+    return win.__TAURI_INTERNALS__.invoke.bind(win.__TAURI_INTERNALS__);
+  }
+  return null;
+}
+
+export function isTauriDesktopRuntime(): boolean {
+  return getTauriInvoke() !== null;
+}
+
+async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Promise<void> {
+  if (_exchangeDone) return;
+  const base = state.apiBaseUrl.replace(/\/+$/, '');
+  const exchangeUrl = base ? `${base}/api/auth/desktop-exchange` : '/api/auth/desktop-exchange';
+  try {
+    const res = await fetch(exchangeUrl, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        [state.ipcHeader]: state.ipcToken,
+      },
+    });
+    if (res.ok) {
+      _exchangeDone = true;
+    }
+  } catch {
+    // Non-fatal: subsequent API requests still carry the module-private IPC header
+  }
+}
+
+/**
+ * Initialize desktop IPC bootstrap once (idempotent). Returns `true` if running
+ * in Tauri desktop mode with an active ephemeral IPC token, `false` otherwise.
+ * Never returns the raw `ipcToken` to callers outside this module.
+ */
+export async function initDesktopBootstrap(): Promise<boolean> {
+  if (_bootstrapState) {
+    return true;
+  }
+  if (_bootstrapPromise) {
+    const resolved = await _bootstrapPromise;
+    return resolved !== null;
+  }
+
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    return false;
+  }
+
+  _bootstrapPromise = (async () => {
+    try {
+      const payload = await invoke<DesktopBootstrapPayload>('get_desktop_bootstrap');
+      if (
+        !payload ||
+        typeof payload.ipcToken !== 'string' ||
+        !payload.ipcToken.trim() ||
+        typeof payload.ipcHeader !== 'string' ||
+        !payload.ipcHeader.trim()
+      ) {
+        return null;
+      }
+      const normalized: DesktopBootstrapPayload = {
+        apiBaseUrl: typeof payload.apiBaseUrl === 'string'
+          ? payload.apiBaseUrl.trim().replace(/\/+$/, '')
+          : '',
+        ipcToken: payload.ipcToken.trim(),
+        ipcHeader: payload.ipcHeader.trim(),
+      };
+      _bootstrapState = normalized;
+      await performDesktopCookieExchange(normalized);
+      return normalized;
+    } catch {
+      return null;
+    } finally {
+      _bootstrapPromise = null;
+    }
+  })();
+
+  const result = await _bootstrapPromise;
+  return result !== null;
+}
+
+export function getDesktopApiBaseUrl(): string | null {
+  return _bootstrapState?.apiBaseUrl || null;
+}
+
+export function applyDesktopIpcHeaders(headers: Headers): void {
+  if (_bootstrapState && !headers.has(_bootstrapState.ipcHeader)) {
+    headers.set(_bootstrapState.ipcHeader, _bootstrapState.ipcToken);
+  }
+}
+
+export function hasDesktopBootstrap(): boolean {
+  return _bootstrapState !== null;
+}
+
+/**
+ * Sync the native Win32/Tauri titlebar theme when running in desktop mode.
+ * Clean no-op in browser and unit-test environments.
+ */
+export async function syncDesktopWindowTheme(dark: boolean): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    return;
+  }
+  try {
+    await invoke<void>('set_window_theme', { dark });
+  } catch {
+    // Non-fatal: UI theme still updates even if native titlebar IPC fails
+  }
+}
+
+/**
+ * Report active SSE stream count and TTS playback state to the Tauri desktop
+ * power manager so WebView2 `TrySuspend()` never interrupts live streams or audio.
+ * Deduplicates identical consecutive transitions and is a safe no-op in browser mode.
+ */
+export async function syncDesktopActiveWork(
+  activeStreams: number,
+  ttsPlaying: boolean
+): Promise<void> {
+  const normalizedStreams = Math.max(
+    0,
+    Math.floor(Number.isFinite(activeStreams) ? activeStreams : 0)
+  );
+  const normalizedTts = Boolean(ttsPlaying);
+  const nextKey = `${normalizedStreams}:${normalizedTts ? 1 : 0}`;
+  if (_lastActiveWorkKey === nextKey) {
+    return;
+  }
+
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    return;
+  }
+
+  _lastActiveWorkKey = nextKey;
+  try {
+    await invoke<void>('set_desktop_active_work', {
+      activeStreams: normalizedStreams,
+      ttsPlaying: normalizedTts,
+    });
+  } catch {
+    // Reset cached key on failure so the next transition retries cleanly
+    _lastActiveWorkKey = null;
+  }
+}
+
+/**
+ * Request Tauri to restart background backend/router services off-thread.
+ * Returns `{ restarted: true, mode: 'desktop' }` in Tauri mode or
+ * `{ restarted: false, mode: 'browser', message }` in browser mode.
+ */
+export async function restartDesktopServices(): Promise<{
+  restarted: boolean;
+  mode: 'desktop' | 'browser';
+  message: string;
+}> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    return {
+      restarted: false,
+      mode: 'browser',
+      message: 'Restart services manually in browser mode to apply server-level changes.',
+    };
+  }
+  try {
+    await invoke<void>('restart_services');
+    return {
+      restarted: true,
+      mode: 'desktop',
+      message: 'OpenSolen services restarted cleanly.',
+    };
+  } catch (err) {
+    return {
+      restarted: false,
+      mode: 'desktop',
+      message: err instanceof Error ? err.message : 'Service restart failed.',
+    };
+  }
+}
+
+export interface DesktopPdfExportResult {
+  exported: boolean;
+  mode: 'desktop' | 'browser';
+  path: string | null;
+  message: string;
+}
+
+/**
+ * Export script-free print HTML to a native PDF via Tauri's hidden WebView2
+ * `export_pdf_from_html` command in desktop mode, or open the print-ready HTML
+ * document cleanly in browser mode.
+ */
+export async function exportHtmlToDesktopPdf(
+  html: string,
+  suggestedFilename: string,
+  a4Paper = true
+): Promise<DesktopPdfExportResult> {
+  const safeName = (suggestedFilename || 'opensolen-export.pdf').trim() || 'opensolen-export.pdf';
+  const invoke = getTauriInvoke();
+  if (invoke) {
+    try {
+      const savedPath = await invoke<string>('export_pdf_from_html', {
+        html,
+        suggestedFilename: safeName,
+        a4Paper,
+      });
+      return {
+        exported: true,
+        mode: 'desktop',
+        path: typeof savedPath === 'string' && savedPath.trim() ? savedPath : null,
+        message: savedPath ? `Saved PDF to ${savedPath}` : 'Saved PDF successfully.',
+      };
+    } catch (err) {
+      return {
+        exported: false,
+        mode: 'desktop',
+        path: null,
+        message: err instanceof Error ? err.message : 'Native PDF export failed.',
+      };
+    }
+  }
+
+  // Browser mode fallback: open print-ready HTML via Blob URL (or download if popup blocked)
+  if (typeof window !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const blobUrl = URL.createObjectURL(blob);
+    const opened = typeof window.open === 'function'
+      ? window.open(blobUrl, '_blank', 'noopener,noreferrer')
+      : null;
+    if (!opened && typeof document !== 'undefined') {
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = safeName.replace(/\.pdf$/i, '.html');
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }
+    window.setTimeout(() => {
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch {
+        // ignore
+      }
+    }, 60_000);
+  }
+
+  return {
+    exported: true,
+    mode: 'browser',
+    path: null,
+    message: 'Opened print-ready PDF view (use Print -> Save as PDF).',
+  };
+}
+
+/** Test-only reset helper for Vitest isolation. */
+export function resetDesktopBootstrapForTests(): void {
+  _bootstrapState = null;
+  _bootstrapPromise = null;
+  _exchangeDone = false;
+  _lastActiveWorkKey = null;
+}

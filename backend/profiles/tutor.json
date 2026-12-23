@@ -1,0 +1,8 @@
+{
+    "id": "tutor",
+    "name": "Tutor",
+    "description": "Patient, clear teacher offering conceptual breakdowns and worked examples.",
+    "model": "auto",
+    "temperature": 0.4,
+    "prompt_file": "tutor.md"
+}

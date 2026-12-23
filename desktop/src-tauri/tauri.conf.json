@@ -1,0 +1,69 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OpenSolen",
+  "version": "2.0.0",
+  "identifier": "app.opensolen.desktop",
+  "mainBinaryName": "OpenSolen",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "OpenSolen",
+        "url": "loading.html",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 420,
+        "minHeight": 600,
+        "backgroundColor": "#070706",
+        "decorations": true,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "dangerousDisableAssetCspModification": false,
+      "csp": "default-src 'self'; script-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:*; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "createUpdaterArtifacts": false,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      },
+      "minimumWebview2Version": "120.0.2210.61",
+      "nsis": {
+        "compression": "lzma",
+        "installerHooks": "nsis/installer-hooks.nsh",
+        "displayLanguageSelector": false,
+        "customLanguageFiles": {
+          "English": "nsis/English.nsh"
+        }
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc3MzEyM0Y3RkZDQUJEMTgKUldRWXZjci85eU14ZDIrVy9ySFpsbUdNY0xQWndVNG9zemRYNWUwOHA2TjdTSndpMzkvRkZMQ3MK",
+      "endpoints": [
+        "https://github.com/Mo-H101/opensolen/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

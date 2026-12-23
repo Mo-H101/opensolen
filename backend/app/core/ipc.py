@@ -1,0 +1,302 @@
+"""
+Ephemeral Loopback IPC, Health HMAC Proof, Desktop Media Cookie, and
+Windows SO_EXCLUSIVEADDRUSE direct port binding for OpenSolen v2.0 (Milestone 2.1).
+
+Security invariants:
+- Ephemeral `ipc_token` and `router_token` are ingested ONLY via stdin JSON
+  (`--ipc-stdin` / `OPENSOLEN_IPC_STDIN=1`), NEVER via CLI arguments.
+- Tokens live strictly in process-private memory and are NEVER logged or
+  returned by `/api/health` or config dumps.
+- On Windows, sockets are bound with `SO_EXCLUSIVEADDRUSE = 1` (never
+  `SO_REUSEADDR`), eliminating probe-close-bind TOCTOU races.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import secrets
+import socket
+import sys
+import threading
+import time
+from typing import Any, TextIO
+
+from app.brand import get_brand
+
+DEFAULT_DESKTOP_COOKIE_TTL_SECONDS = 900  # 15 minutes
+FALLBACK_PORTS: tuple[int, ...] = (18080, 28080, 0)
+
+
+def desktop_cookie_name() -> str:
+    return f"{get_brand().slug}_desktop_media"
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    padding = "=" * (-len(encoded) % 4)
+    return base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
+
+
+class EphemeralIPCState:
+    """Process-private storage for ephemeral per-launch IPC and router tokens."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ipc_token: str | None = None
+        self._router_token: str | None = None
+        self._bound_port: int | None = None
+        self._desktop_cookie_key: bytes = secrets.token_bytes(32)
+
+    def configure(
+        self,
+        *,
+        ipc_token: str | None = None,
+        router_token: str | None = None,
+        bound_port: int | None = None,
+    ) -> None:
+        from app.core.redaction import secret_redactor
+
+        with self._lock:
+            self._ipc_token = ipc_token.strip() if isinstance(ipc_token, str) and ipc_token.strip() else None
+            self._router_token = (
+                router_token.strip() if isinstance(router_token, str) and router_token.strip() else None
+            )
+            if bound_port is not None:
+                self._bound_port = int(bound_port)
+            # Rotate ephemeral cookie signing key whenever IPC state is (re)configured
+            self._desktop_cookie_key = secrets.token_bytes(32)
+            if self._ipc_token:
+                secret_redactor.register(self._ipc_token)
+            if self._router_token:
+                secret_redactor.register(self._router_token)
+
+    def set_bound_port(self, port: int | None) -> None:
+        with self._lock:
+            self._bound_port = int(port) if port is not None else None
+
+    @property
+    def bound_port(self) -> int | None:
+        with self._lock:
+            return self._bound_port
+
+    def is_ipc_mode_active(self) -> bool:
+        with self._lock:
+            return bool(self._ipc_token)
+
+    def get_router_token(self) -> str | None:
+        with self._lock:
+            return self._router_token
+
+    def verify_ipc_token(self, candidate: str | None) -> bool:
+        if not candidate:
+            return False
+        with self._lock:
+            active = self._ipc_token
+        if not active:
+            return False
+        return hmac.compare_digest(candidate.strip().encode("utf-8"), active.encode("utf-8"))
+
+    def compute_health_proof(self, challenge: str, port: int | None = None) -> str | None:
+        """Compute HMAC-SHA256(ipc_token, f'{challenge}:{effective_port}') as lowercase hex."""
+        cleaned_challenge = (challenge or "").strip()
+        if not cleaned_challenge:
+            return None
+        with self._lock:
+            active = self._ipc_token
+            effective_port = port if port is not None else self._bound_port
+        if not active:
+            return None
+        if effective_port is None:
+            from app.core.config import settings
+
+            effective_port = int(settings.opensolen_port)
+        msg = f"{cleaned_challenge}:{effective_port}".encode("utf-8")
+        return hmac.new(active.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+    def verify_health_proof(
+        self,
+        challenge: str,
+        proof: str | None,
+        port: int | None = None,
+    ) -> bool:
+        if not proof:
+            return False
+        expected = self.compute_health_proof(challenge, port=port)
+        if not expected:
+            return False
+        return hmac.compare_digest(proof.strip().lower().encode("ascii"), expected.encode("ascii"))
+
+    def mint_desktop_cookie(self, ttl_seconds: int = DEFAULT_DESKTOP_COOKIE_TTL_SECONDS) -> str:
+        """Mint a short-lived signed desktop cookie for WebView2 media requests."""
+        with self._lock:
+            if not self._ipc_token:
+                raise ValueError("Cannot mint desktop cookie when ephemeral IPC mode is inactive.")
+            key = self._desktop_cookie_key
+
+        ttl = max(60, int(ttl_seconds))
+        payload = {
+            "exp": int(time.time()) + ttl,
+            "nonce": secrets.token_urlsafe(12),
+            "kind": "desktop-media",
+        }
+        payload_b64 = _b64url_encode(
+            json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        )
+        sig = hmac.new(key, payload_b64.encode("ascii"), hashlib.sha256).digest()
+        return f"{payload_b64}.{_b64url_encode(sig)}"
+
+    def verify_desktop_cookie(self, cookie_value: str | None) -> bool:
+        if not cookie_value or "." not in cookie_value:
+            return False
+        with self._lock:
+            if not self._ipc_token:
+                return False
+            key = self._desktop_cookie_key
+
+        parts = cookie_value.split(".")
+        if len(parts) != 2:
+            return False
+        payload_b64, sig_b64 = parts
+        if not payload_b64 or not sig_b64:
+            return False
+
+        expected_sig = hmac.new(key, payload_b64.encode("ascii"), hashlib.sha256).digest()
+        expected_sig_b64 = _b64url_encode(expected_sig)
+        if not hmac.compare_digest(sig_b64.encode("ascii"), expected_sig_b64.encode("ascii")):
+            return False
+
+        try:
+            payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        except Exception:
+            return False
+
+        if not isinstance(payload, dict) or payload.get("kind") != "desktop-media":
+            return False
+        exp = payload.get("exp")
+        return isinstance(exp, (int, float)) and exp > time.time()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._ipc_token = None
+            self._router_token = None
+            self._bound_port = None
+            self._desktop_cookie_key = secrets.token_bytes(32)
+
+
+ipc_state = EphemeralIPCState()
+
+
+def ingest_ipc_from_stdin(stream: TextIO | None = None) -> dict[str, Any]:
+    """Read a single JSON line from stdin containing `ipc_token` and optional `router_token`.
+
+    Stores tokens in process-private `ipc_state` and returns non-secret metadata only.
+    """
+    src = stream if stream is not None else sys.stdin
+    line = src.readline()
+    if not line or not line.strip():
+        raise ValueError("Expected JSON IPC payload on stdin, but stdin was empty.")
+
+    try:
+        data = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Invalid JSON IPC payload on stdin.") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError("IPC stdin payload must be a JSON object.")
+
+    ipc_token = data.get("ipc_token")
+    router_token = data.get("router_token")
+    if not isinstance(ipc_token, str) or not ipc_token.strip():
+        raise ValueError("IPC stdin payload missing non-empty 'ipc_token'.")
+    if router_token is not None and not isinstance(router_token, str):
+        raise ValueError("IPC stdin payload 'router_token' must be a string when provided.")
+
+    ipc_state.configure(ipc_token=ipc_token, router_token=router_token)
+    return {
+        "ipc_active": True,
+        "router_token_present": bool(router_token and router_token.strip()),
+    }
+
+
+def is_loopback_bind_host(host: str) -> bool:
+    cleaned = (host or "").strip().lower().strip("[]")
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_bind_host_security(host: str) -> None:
+    """Refuse non-loopback bind (0.0.0.0 / LAN IP) unless remote authentication is configured."""
+    if is_loopback_bind_host(host):
+        return
+    from app.services.auth import is_remote_auth_configured
+
+    if not is_remote_auth_configured():
+        raise RuntimeError(
+            f"Refusing to bind non-loopback host '{host}' without remote authentication configured. "
+            "Set OPENSOLEN_ACCESS_PASSPHRASE_HASH (Argon2id) or OPENSOLEN_ACCESS_TOKEN first."
+        )
+
+
+def bind_exclusive_socket(
+    host: str = "127.0.0.1",
+    preferred_port: int = 8080,
+    fallback_ports: tuple[int, ...] = FALLBACK_PORTS,
+    *,
+    backlog: int = 128,
+) -> tuple[socket.socket, int]:
+    """Bind a TCP listening socket directly without probe-close-bind TOCTOU.
+
+    On Windows, enforces `SO_EXCLUSIVEADDRUSE = 1` and NEVER sets `SO_REUSEADDR`.
+    Tries `preferred_port`, then deterministic fallbacks (`18080`, `28080`, `0`).
+    """
+    validate_bind_host_security(host)
+
+    candidates: list[int] = []
+    for port in (int(preferred_port), *fallback_ports):
+        if port not in candidates:
+            candidates.append(port)
+
+    family = socket.AF_INET6 if ":" in host and not host.startswith("127.") else socket.AF_INET
+    last_err: OSError | None = None
+
+    for candidate_port in candidates:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            if sys.platform == "win32" or hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                exclusive_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                if exclusive_opt is not None:
+                    sock.setsockopt(socket.SOL_SOCKET, exclusive_opt, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+            sock.bind((host, candidate_port))
+            sock.listen(backlog)
+            sock.set_inheritable(False)
+            bound_port = int(sock.getsockname()[1])
+            ipc_state.set_bound_port(bound_port)
+            return sock, bound_port
+        except OSError as exc:
+            last_err = exc
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    raise OSError(f"Failed to bind socket on {host} across ports {candidates}: {last_err}")
+
+
+def format_ready_line(port: int, pid: int | None = None) -> str:
+    payload = {"port": int(port), "pid": int(pid if pid is not None else os.getpid())}
+    return f"READY {json.dumps(payload, separators=(',', ':'))}\n"

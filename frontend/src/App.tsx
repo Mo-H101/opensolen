@@ -1,0 +1,2136 @@
+import React, { Suspense, lazy, useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { BRAND } from './config/brand';
+import {
+  AssistantProfile,
+  AuthStatus,
+  ImageAttachment,
+  KnowledgeSource,
+  MemoryStatus,
+  ModelItem,
+  NotebookSummary,
+  PackItem,
+  PersonaItem,
+  TaskItem,
+  TerminalIsolationStatus,
+  ToolApprovalRequest,
+  ToolServerInfo,
+  cancelPack,
+  cancelTaskRun,
+  createNotebook,
+  createTask,
+  deleteConversation,
+  deleteKnowledgeSource,
+  deleteNotebook,
+  deleteTask,
+  fetchAssistants,
+  fetchAuthStatus,
+  fetchConversation,
+  fetchConversationExportHtml,
+  fetchConversationMessagesPage,
+  fetchConversations,
+  fetchKnowledgeSources,
+  fetchMemoryStatus,
+  fetchModels,
+  fetchNotebookExportHtml,
+  fetchNotebooks,
+  fetchRetentionStatus,
+  fetchTaskPendingApprovals,
+  fetchTasks,
+  fetchTerminalStatus,
+  fetchToolServers,
+  getConversationExportUrl,
+  getNotebookExportUrl,
+  getOnboardingStatus,
+  linkKnowledgeSourceToNotebook,
+  listPacks,
+  listPersonas,
+  logoutSession,
+  moveConversationToNotebook,
+  onAuthUnauthorized,
+  pausePack,
+  reconnectToolServer,
+  renameConversation,
+  respondToToolApproval,
+  resumePack,
+  runTaskNow,
+  saveResearchToNotebook,
+  selectConversationBranch,
+  toggleToolServer,
+  updateNotebook,
+  updateTask,
+  uploadImageFile,
+  uploadKnowledgeFile,
+  uploadNotebookKnowledgeFile,
+} from './api/opensolen';
+import { exportHtmlToDesktopPdf, syncDesktopActiveWork } from './api/desktopIpc';
+import type { ArtifactPayload } from './components/ArtifactPreviewPane';
+import { AuthLockScreen } from './components/AuthLockScreen';
+import { ChatHeader } from './components/ChatHeader';
+import { ChatTranscript } from './components/ChatTranscript';
+import { CommandPalette } from './components/CommandPalette';
+import { Composer } from './components/Composer';
+import { ConnectorsDrawer } from './components/ConnectorsDrawer';
+import { DashboardView } from './components/DashboardView';
+import {
+  GracefulDegradationBanner,
+  TerminalRecoveryCard,
+} from './components/GracefulDegradationBanner';
+import { KnowledgeDrawer } from './components/KnowledgeDrawer';
+import { LogoShowcaseModal } from './components/LogoShowcaseModal';
+import { MemoryDrawer } from './components/MemoryDrawer';
+import { MemoryExtractModal } from './components/MemoryExtractModal';
+import { NotebookModal } from './components/NotebookModal';
+import type { SettingsTabId } from './components/SettingsView';
+import { ShortcutsModal } from './components/ShortcutsModal';
+import { Sidebar } from './components/Sidebar';
+import { TasksDrawer } from './components/TasksDrawer';
+import { showAppToast } from './components/ui/Toast';
+import { OpenSolenLogo } from './components/OpenSolenLogo';
+import { useChatStream } from './hooks/useChatStream';
+import { useGlobalShortcuts } from './hooks/useGlobalShortcuts';
+import { useLocalTTS } from './hooks/useLocalTTS';
+import { useThemeManager } from './hooks/useThemeManager';
+import {
+  DEFAULT_ASSISTANTS,
+  UIConversation,
+  mapBackendMessages,
+  mapSummary,
+} from './types/chat';
+import {
+  canAutoFocusComposer,
+  clearDraftForConversation,
+  getDraftForConversation,
+  groupConversationsByDate,
+  loadStickyComposerPrefs,
+  saveDraftForConversation,
+  saveStickyComposerPrefs,
+} from './utils/chatHelpers';
+import { copyTextToClipboard } from './utils/clipboard';
+
+const ArtifactPreviewPane = lazy(() => import('./components/ArtifactPreviewPane'));
+const FirstRunWizard = lazy(() => import('./components/FirstRunWizard'));
+const SettingsView = lazy(() => import('./components/SettingsView'));
+
+const MAX_IMAGES_PER_MESSAGE = 4;
+const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+export default function App() {
+  const {
+    theme,
+    isDark,
+    palette,
+    density,
+    setTheme,
+    toggleTheme,
+    setPalette,
+    setDensity,
+  } = useThemeManager();
+
+  // v1.6 Auth Gate state
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authRevision, setAuthRevision] = useState(0);
+
+  // Core navigation & layout state
+  const [conversations, setConversations] = useState<UIConversation[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [logoModalOpen, setLogoModalOpen] = useState(false);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('general');
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [simplifyChatControls, setSimplifyChatControls] = useState(false);
+  const [developerMode, setDeveloperMode] = useState(false);
+  const [rtlMode, setRtlMode] = useState<'auto' | 'ltr' | 'rtl'>('auto');
+  const [packs, setPacks] = useState<PackItem[]>([]);
+  const [personas, setPersonas] = useState<PersonaItem[]>([]);
+  const [terminalStatus, setTerminalStatus] = useState<TerminalIsolationStatus | null>(null);
+  const [degradationBanner, setDegradationBanner] = useState<{
+    kind: 'pdf_direct_read' | 'tts_browser_fallback';
+    detail?: string;
+  } | null>(null);
+  const [dismissedTerminalRecovery, setDismissedTerminalRecovery] = useState(false);
+  const [politeAnnouncement, setPoliteAnnouncement] = useState('');
+  const [assertiveAnnouncement, setAssertiveAnnouncement] = useState('');
+
+  const [notebooksSectionOpen, setNotebooksSectionOpen] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('opensolen.sidebar.notebooksOpen');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [chatsSectionOpen, setChatsSectionOpen] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('opensolen.sidebar.chatsOpen');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+
+  const toggleNotebooksSection = useCallback(() => {
+    setNotebooksSectionOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('opensolen.sidebar.notebooksOpen', String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleChatsSection = useCallback(() => {
+    setChatsSectionOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('opensolen.sidebar.chatsOpen', String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  // Model, Mode, Agent & Escalate state (with sticky composer preferences)
+  const stickyPrefs = useMemo(() => loadStickyComposerPrefs(), []);
+  const [models, setModels] = useState<ModelItem[]>([{ id: 'auto', owned_by: 'freellmapi' }]);
+  const [selectedModelId, setSelectedModelId] = useState<string>(
+    stickyPrefs.selectedModelId || 'auto'
+  );
+  const [routerOnline, setRouterOnline] = useState<boolean>(true);
+  const [assistants, setAssistants] = useState<AssistantProfile[]>(DEFAULT_ASSISTANTS);
+  const [selectedAssistant, setSelectedAssistant] = useState<string>('auto');
+  const [agentMode, setAgentMode] = useState(false);
+  const [deepResearch, setDeepResearch] = useState<boolean>(Boolean(stickyPrefs.webSearch));
+  const [deepThink, setDeepThink] = useState(false);
+  const [escalate, setEscalate] = useState(false);
+  const [input, setInput] = useState<string>(() => getDraftForConversation(null));
+  const [showDashboard, setShowDashboard] = useState(false);
+  const [loadingMoreMessages, setLoadingMoreMessages] = useState(false);
+
+  // Drawers & Workspace state
+  const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
+  const [memoryStatus, setMemoryStatus] = useState<MemoryStatus | null>(null);
+
+  const [knowledgeDrawerOpen, setKnowledgeDrawerOpen] = useState(false);
+  const [knowledgeSources, setKnowledgeSources] = useState<KnowledgeSource[]>([]);
+  const [attachedSourceIds, setAttachedSourceIds] = useState<string[]>([]);
+  const [searchAllDocs, setSearchAllDocs] = useState(false);
+  const [uploadingKnowledge, setUploadingKnowledge] = useState(false);
+  const [ttlDays, setTtlDays] = useState<number>(7);
+
+  const [connectorsDrawerOpen, setConnectorsDrawerOpen] = useState(false);
+  const [toolServers, setToolServers] = useState<ToolServerInfo[]>([]);
+  const [loadingToolServers, setLoadingToolServers] = useState(false);
+
+  const [notebooks, setNotebooks] = useState<NotebookSummary[]>([]);
+  const [activeNotebookId, setActiveNotebookId] = useState<number | null>(null);
+  const [notebookModalOpen, setNotebookModalOpen] = useState(false);
+  const [editingNotebook, setEditingNotebook] = useState<NotebookSummary | null>(null);
+  const [uploadingNotebookFile, setUploadingNotebookFile] = useState(false);
+
+  const [tasksDrawerOpen, setTasksDrawerOpen] = useState(false);
+  const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [taskPendingApprovals, setTaskPendingApprovals] = useState<ToolApprovalRequest[]>([]);
+  const [loadingTasks, setLoadingTasks] = useState(false);
+
+  // Phase 9: Vision images, Live Artifact Preview, Local TTS, Memory Extract
+  const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([]);
+  const [uploadingImages, setUploadingImages] = useState(false);
+  const [activeArtifact, setActiveArtifact] = useState<ArtifactPayload | null>(null);
+  const [memoryExtractModalOpen, setMemoryExtractModalOpen] = useState(false);
+  const [memoryRefreshKey, setMemoryRefreshKey] = useState(0);
+  const {
+    isSupported: ttsSupported,
+    speakingMsgId,
+    loadingId: ttsLoadingMsgId,
+    activeEngine: ttsActiveEngine,
+    ttsProvider,
+    modelsReady: ttsModelsReady,
+    voice: ttsVoice,
+    setVoice: setTTSVoice,
+    rate: ttsRate,
+    setRate: setTTSRate,
+    voices: ttsVoices,
+    ensureVoicesLoaded,
+    toggleSpeak,
+    stop: stopSpeaking,
+  } = useLocalTTS();
+
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  const activeConversation = useMemo(
+    () => conversations.find((c) => c.id === activeConvId) || null,
+    [conversations, activeConvId]
+  );
+
+  const currentNotebookId = activeConversation?.notebookId ?? activeNotebookId;
+  const currentNotebook = useMemo(
+    () =>
+      currentNotebookId != null
+        ? notebooks.find((n) => n.id === currentNotebookId) || null
+        : null,
+    [notebooks, currentNotebookId]
+  );
+  const currentNotebookSources = useMemo(
+    () =>
+      currentNotebookId != null
+        ? knowledgeSources.filter((s) => s.notebook_id === currentNotebookId)
+        : [],
+    [knowledgeSources, currentNotebookId]
+  );
+
+  const showToast = useCallback((message: string) => {
+    showAppToast(message);
+  }, []);
+
+  const clearPendingImages = useCallback(() => {
+    setPendingImages([]);
+  }, []);
+
+  const handleUploadImages = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      const remainingSlots = MAX_IMAGES_PER_MESSAGE - pendingImages.length;
+      if (remainingSlots <= 0) {
+        showToast(`Maximum ${MAX_IMAGES_PER_MESSAGE} images per message`);
+        return;
+      }
+      const toProcess = files.slice(0, remainingSlots);
+      if (files.length > remainingSlots) {
+        showToast(`Only attaching the first ${remainingSlots} image(s) (max ${MAX_IMAGES_PER_MESSAGE})`);
+      }
+      setUploadingImages(true);
+      try {
+        for (const file of toProcess) {
+          if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+            showToast(`Unsupported image type (${file.name}). Use PNG, JPEG, WebP, or GIF.`);
+            continue;
+          }
+          if (file.size > MAX_IMAGE_SIZE_BYTES) {
+            showToast(`${file.name} exceeds the 5 MB image limit.`);
+            continue;
+          }
+          try {
+            const uploaded = await uploadImageFile(file);
+            setPendingImages((prev) => {
+              if (prev.length >= MAX_IMAGES_PER_MESSAGE) return prev;
+              if (prev.some((img) => img.file_id === uploaded.file_id)) return prev;
+              return [...prev, uploaded];
+            });
+          } catch (err) {
+            showToast(`Image upload failed: ${(err as Error).message}`);
+          }
+        }
+      } finally {
+        setUploadingImages(false);
+      }
+    },
+    [pendingImages.length, showToast]
+  );
+
+  const handleRemoveImage = useCallback((fileId: string) => {
+    setPendingImages((prev) => prev.filter((img) => img.file_id !== fileId));
+  }, []);
+
+  const handleMemoryExtractedSaved = useCallback(() => {
+    setMemoryRefreshKey((k) => k + 1);
+    fetchMemoryStatus().then(setMemoryStatus).catch(() => {});
+  }, []);
+
+  const handleSaveResearchToNotebook = useCallback(
+    async (payload: {
+      title: string;
+      content: string;
+      notebook_id?: number | null;
+      new_notebook_name?: string | null;
+    }) => {
+      try {
+        const res = await saveResearchToNotebook(payload);
+        showToast(`Saved report to Notebook '${res.notebook_name}'`);
+        fetchNotebooks().then(setNotebooks).catch(() => {});
+        fetchKnowledgeSources().then(setKnowledgeSources).catch(() => {});
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Failed to save report to Notebook'
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const {
+    isGenerating,
+    streamStatus,
+    streamingConvId,
+    pendingApproval,
+    editingMsgId,
+    editingMsgDraft,
+    setEditingMsgDraft,
+    handleStopGenerating,
+    handleToolApprovalDecision,
+    handleStartEditMessage,
+    handleCancelEditMessage,
+    handleSwitchBranch,
+    handleSendMessage,
+    handleRegenerate,
+    handleSubmitEditMessage,
+    handleResumeStream,
+  } = useChatStream({
+    activeConvId,
+    activeConversation,
+    activeNotebookId,
+    selectedModelId,
+    selectedAssistant,
+    deepThink,
+    agentMode,
+    deepResearch,
+    escalate,
+    attachedSourceIds,
+    searchAllDocs,
+    pendingImages,
+    clearPendingImages,
+    input,
+    setInput,
+    setConversations,
+    setActiveConvId,
+    setNotebooks,
+    setMemoryStatus,
+    showToast,
+  });
+
+  // Clean up timers on unmount
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
+
+  // Check authentication status on mount & listen for 401 session expiry
+  useEffect(() => {
+    let cancelled = false;
+    const checkAuth = async () => {
+      try {
+        const status = await fetchAuthStatus();
+        if (!cancelled) {
+          setAuthStatus(status);
+          setAuthChecked(true);
+        }
+      } catch {
+        if (!cancelled) {
+          setAuthStatus({
+            auth_enabled: false,
+            authenticated: true,
+            localhost_bypass: false,
+          });
+          setAuthChecked(true);
+        }
+      }
+    };
+    void checkAuth();
+
+    const unsubscribe = onAuthUnauthorized(() => {
+      setMobileDrawerOpen(false);
+      setAuthStatus({
+        auth_enabled: true,
+        authenticated: false,
+        localhost_bypass: false,
+      });
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  const isLocked = Boolean(authChecked && authStatus?.auth_enabled && !authStatus.authenticated);
+
+  const handleAuthUnlocked = useCallback(() => {
+    setAuthStatus({
+      auth_enabled: true,
+      authenticated: true,
+      localhost_bypass: false,
+    });
+    setAuthRevision((r) => r + 1);
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await logoutSession();
+    } catch {
+      // Proceed to lock UI even if network fails
+    }
+    setMobileDrawerOpen(false);
+    setConversations([]);
+    setActiveConvId(null);
+    setActiveArtifact(null);
+    setAuthStatus({
+      auth_enabled: true,
+      authenticated: false,
+      localhost_bypass: false,
+    });
+  }, []);
+
+  // Load initial data once authenticated
+  useEffect(() => {
+    if (!authChecked || isLocked) return;
+    let cancelled = false;
+    const loadInitial = async () => {
+      try {
+        const modelResp = await fetchModels();
+        if (!cancelled) {
+          setModels(
+            modelResp.models.length > 0
+              ? modelResp.models
+              : [{ id: 'auto', owned_by: 'freellmapi' }]
+          );
+          setSelectedModelId((prev) => {
+            if (prev && prev !== 'auto') return prev;
+            return modelResp.default || 'auto';
+          });
+          setRouterOnline(modelResp.online);
+        }
+      } catch {
+        if (!cancelled) setRouterOnline(false);
+      }
+
+      try {
+        const list = await fetchConversations();
+        if (!cancelled) setConversations(list.map(mapSummary));
+      } catch {
+        if (!cancelled) showToast(`Could not connect to ${BRAND.display_name} backend`);
+      }
+
+      fetchAssistants()
+        .then((loaded) => {
+          if (!cancelled && loaded.length > 0) setAssistants(loaded);
+        })
+        .catch(() => {});
+      fetchMemoryStatus()
+        .then((s) => {
+          if (!cancelled) setMemoryStatus(s);
+        })
+        .catch(() => {});
+      fetchKnowledgeSources()
+        .then((docs) => {
+          if (!cancelled) setKnowledgeSources(docs);
+        })
+        .catch(() => {});
+      fetchToolServers()
+        .then((servers) => {
+          if (!cancelled) setToolServers(servers);
+        })
+        .catch(() => {});
+      fetchNotebooks()
+        .then((nbs) => {
+          if (!cancelled) setNotebooks(nbs);
+        })
+        .catch(() => {});
+      fetchRetentionStatus()
+        .then((ret) => {
+          if (!cancelled && typeof ret.ttl_days === 'number') setTtlDays(ret.ttl_days);
+        })
+        .catch(() => {});
+      Promise.all([fetchTasks(), fetchTaskPendingApprovals()])
+        .then(([loadedTasks, loadedApprovals]) => {
+          if (!cancelled) {
+            setTasks(loadedTasks);
+            setTaskPendingApprovals(loadedApprovals);
+          }
+        })
+        .catch(() => {});
+
+      // M4.2: Check onboarding status, optional packs, personas & terminal isolation
+      getOnboardingStatus()
+        .then((ob) => {
+          if (!cancelled && ob && ob.completed === false) {
+            setWizardOpen(true);
+          }
+        })
+        .catch(() => {});
+      listPacks()
+        .then((res) => {
+          if (!cancelled && Array.isArray(res?.packs)) setPacks(res.packs);
+        })
+        .catch(() => {});
+      listPersonas()
+        .then((list) => {
+          if (!cancelled && Array.isArray(list)) setPersonas(list);
+        })
+        .catch(() => {});
+      fetchTerminalStatus()
+        .then((st) => {
+          if (!cancelled && st) setTerminalStatus(st);
+        })
+        .catch(() => {});
+    };
+    void loadInitial();
+    return () => {
+      cancelled = true;
+    };
+  }, [authChecked, isLocked, authRevision, showToast]);
+
+  // Poll packs only while 1+ pack has an active background download
+  const hasActivePackDownload = useMemo(
+    () =>
+      packs.some((p) =>
+        ['queued', 'downloading', 'verifying', 'extracting'].includes(p.status)
+      ),
+    [packs]
+  );
+
+  useEffect(() => {
+    if (!hasActivePackDownload) return;
+    const timer = window.setInterval(() => {
+      listPacks()
+        .then((res) => {
+          if (Array.isArray(res?.packs)) setPacks(res.packs);
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasActivePackDownload]);
+
+  // Sync explicit RTL/LTR preference to document root
+  useEffect(() => {
+    if (rtlMode === 'ltr' || rtlMode === 'rtl') {
+      document.documentElement.dir = rtlMode;
+    } else {
+      document.documentElement.removeAttribute('dir');
+    }
+  }, [rtlMode]);
+
+  // Show soft fallback banner if TTS falls back to browser speechSynthesis
+  useEffect(() => {
+    if (ttsActiveEngine === 'browser' && speakingMsgId) {
+      setDegradationBanner({ kind: 'tts_browser_fallback' });
+    }
+  }, [ttsActiveEngine, speakingMsgId]);
+
+  // Report active SSE stream & TTS playback transitions to Tauri power manager
+  // so WebView2 TrySuspend() never interrupts live streams or spoken audio.
+  useEffect(() => {
+    void syncDesktopActiveWork(isGenerating ? 1 : 0, Boolean(speakingMsgId || ttsLoadingMsgId));
+  }, [isGenerating, speakingMsgId, ttsLoadingMsgId]);
+
+  // Decoupled streaming screen-reader milestone announcements (SPEC_03 §4)
+  const prevGeneratingRef = useRef(false);
+  const prevApprovalIdRef = useRef<string | null>(null);
+  const prevRunningToolRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const wasGenerating = prevGeneratingRef.current;
+    if (!wasGenerating && isGenerating) {
+      setPoliteAnnouncement('Generating response…');
+    } else if (wasGenerating && !isGenerating) {
+      setPoliteAnnouncement('Response complete. Press Alt+L to jump to the latest reply.');
+    }
+    prevGeneratingRef.current = isGenerating;
+  }, [isGenerating]);
+
+  useEffect(() => {
+    const currentId = pendingApproval?.approval_id ?? null;
+    if (currentId && currentId !== prevApprovalIdRef.current) {
+      setAssertiveAnnouncement('Action approval required. Press Alt+A to review.');
+    } else if (!currentId && prevApprovalIdRef.current) {
+      setAssertiveAnnouncement('');
+    }
+    prevApprovalIdRef.current = currentId;
+  }, [pendingApproval]);
+
+  useEffect(() => {
+    const msgs = activeConversation?.messages ?? [];
+    const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+    const runningTool = lastMsg?.toolActivities?.find((t) => t.status === 'running');
+    const toolKey = runningTool ? `${runningTool.id}:${runningTool.name}` : null;
+    if (toolKey && toolKey !== prevRunningToolRef.current) {
+      setPoliteAnnouncement(`Running tool: ${runningTool?.name ?? 'tool'}…`);
+    }
+    prevRunningToolRef.current = toolKey;
+  }, [activeConversation]);
+
+  // Persist sticky composer preferences
+  const handleSelectModel = useCallback((modelId: string) => {
+    setSelectedModelId(modelId);
+    saveStickyComposerPrefs({ selectedModelId: modelId });
+  }, []);
+
+  const handleToggleDeepResearch = useCallback(() => {
+    setDeepResearch((prev) => {
+      const next = !prev;
+      saveStickyComposerPrefs({ webSearch: next });
+      return next;
+    });
+  }, []);
+
+  // Persist unsent composer drafts per conversation ID
+  const handleInputChange = useCallback(
+    (nextVal: string) => {
+      setInput(nextVal);
+      saveDraftForConversation(activeConvId, nextVal);
+    },
+    [activeConvId]
+  );
+
+  // Safe universal composer auto-focus on New Chat & conversation switch
+  const hasOpenOverlay =
+    wizardOpen ||
+    settingsOpen ||
+    shortcutsModalOpen ||
+    commandPaletteOpen ||
+    logoModalOpen ||
+    memoryExtractModalOpen ||
+    memoryDrawerOpen ||
+    knowledgeDrawerOpen ||
+    connectorsDrawerOpen ||
+    tasksDrawerOpen ||
+    notebookModalOpen ||
+    mobileDrawerOpen;
+
+  const focusComposerIfSafe = useCallback(() => {
+    if (
+      canAutoFocusComposer({
+        hasOpenOverlay,
+        hasPendingApproval: Boolean(pendingApproval),
+        composerElement: textareaRef.current,
+      })
+    ) {
+      textareaRef.current?.focus();
+    }
+  }, [hasOpenOverlay, pendingApproval]);
+
+  useEffect(() => {
+    if (!authChecked || isLocked || showDashboard) return;
+    const timer = window.setTimeout(() => focusComposerIfSafe(), 40);
+    return () => window.clearTimeout(timer);
+  }, [activeConvId, authChecked, isLocked, showDashboard, focusComposerIfSafe]);
+
+  // Auto-resize composer textarea
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  }, [input]);
+
+  const handleSelectConversation = useCallback(
+    async (convId: string, targetMessageId?: number) => {
+      stopSpeaking();
+      setShowDashboard(false);
+      setActiveConvId(convId);
+      setInput(getDraftForConversation(convId));
+      setMobileDrawerOpen(false);
+
+      const existing = conversations.find((c) => c.id === convId);
+      if (existing?.assistant) {
+        setSelectedAssistant(existing.assistant);
+      }
+      if (existing?.notebookId !== undefined) {
+        setActiveNotebookId(existing.notebookId ?? null);
+      }
+      const isTaskConv = Boolean(existing?.title?.startsWith('[Task]'));
+      if (existing?.loaded && !isTaskConv && targetMessageId == null) {
+        void handleResumeStream(convId);
+        return;
+      }
+
+      try {
+        if (targetMessageId != null) {
+          await selectConversationBranch(convId, targetMessageId).catch(() => {});
+        }
+        const detail = await fetchConversation(
+          convId,
+          targetMessageId != null ? undefined : { limit: 50 }
+        );
+        if (detail.assistant) setSelectedAssistant(detail.assistant);
+        setActiveNotebookId(detail.notebook_id ?? null);
+        setConversations((prev) => {
+          const has = prev.some((c) => c.id === convId);
+          if (!has) {
+            return [
+              {
+                ...mapSummary(detail),
+                messages: mapBackendMessages(detail.messages || []),
+                loaded: true,
+                hasMoreMessages: Boolean(detail.has_more),
+                nextBeforeId: detail.next_before_id ?? null,
+              },
+              ...prev,
+            ];
+          }
+          return prev.map((c) =>
+            c.id === convId
+              ? {
+                  ...c,
+                  title: detail.title || c.title,
+                  assistant: detail.assistant || c.assistant,
+                  notebookId: detail.notebook_id ?? c.notebookId,
+                  messages: mapBackendMessages(detail.messages || []),
+                  loaded: true,
+                  hasMoreMessages: Boolean(detail.has_more),
+                  nextBeforeId: detail.next_before_id ?? null,
+                }
+              : c
+          );
+        });
+        void handleResumeStream(convId);
+      } catch {
+        showToast('Failed to load conversation history');
+      }
+    },
+    [conversations, handleResumeStream, showToast, stopSpeaking]
+  );
+
+  const handleLoadEarlierMessages = useCallback(async () => {
+    if (
+      !activeConversation ||
+      !activeConversation.hasMoreMessages ||
+      activeConversation.nextBeforeId == null ||
+      loadingMoreMessages
+    ) {
+      return;
+    }
+    setLoadingMoreMessages(true);
+    try {
+      const page = await fetchConversationMessagesPage(activeConversation.id, {
+        beforeId: activeConversation.nextBeforeId,
+        limit: 50,
+      });
+      const older = mapBackendMessages(page.messages || []);
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === activeConversation.id
+            ? {
+                ...c,
+                messages: [...older, ...c.messages],
+                hasMoreMessages: Boolean(page.has_more),
+                nextBeforeId: page.next_before_id ?? null,
+              }
+            : c
+        )
+      );
+    } catch {
+      showToast('Failed to load earlier messages');
+    } finally {
+      setLoadingMoreMessages(false);
+    }
+  }, [activeConversation, loadingMoreMessages, showToast]);
+
+  const handleNewChat = useCallback(() => {
+    if (isGenerating) void handleStopGenerating();
+    stopSpeaking();
+    setShowDashboard(false);
+    setActiveConvId(null);
+    setInput(getDraftForConversation(null));
+    setAttachedSourceIds([]);
+    setPendingImages([]);
+    setMobileDrawerOpen(false);
+    window.setTimeout(() => focusComposerIfSafe(), 50);
+  }, [focusComposerIfSafe, handleStopGenerating, isGenerating, stopSpeaking]);
+
+  const handleOpenDashboard = useCallback(() => {
+    if (isGenerating) void handleStopGenerating();
+    stopSpeaking();
+    setShowDashboard(true);
+    setActiveConvId(null);
+    setActiveNotebookId(null);
+    setMobileDrawerOpen(false);
+  }, [handleStopGenerating, isGenerating, stopSpeaking]);
+
+  const handleStartAgentMode = useCallback(() => {
+    setAgentMode(true);
+    setDeepResearch(false);
+    setTimeout(() => textareaRef.current?.focus(), 50);
+  }, []);
+
+  const handleStartDeepResearch = useCallback(() => {
+    setDeepResearch(true);
+    setAgentMode(false);
+    setTimeout(() => textareaRef.current?.focus(), 50);
+  }, []);
+
+  const handleDeleteChat = useCallback(
+    async (e: React.MouseEvent, convId: string) => {
+      e.stopPropagation();
+      if (isGenerating && streamingConvId === convId) {
+        await handleStopGenerating();
+      }
+      try {
+        await deleteConversation(convId);
+        setConversations((prev) => prev.filter((c) => c.id !== convId));
+        if (activeConvId === convId) setActiveConvId(null);
+        showToast('Conversation deleted');
+      } catch {
+        showToast('Failed to delete conversation');
+      }
+    },
+    [activeConvId, handleStopGenerating, isGenerating, showToast, streamingConvId]
+  );
+
+  const handleRenameConversation = useCallback(
+    async (convId: string, trimmed: string) => {
+      try {
+        const updated = await renameConversation(convId, trimmed);
+        setConversations((prev) =>
+          prev.map((c) => (c.id === convId ? { ...c, title: updated.title } : c))
+        );
+        showToast('Conversation renamed');
+      } catch {
+        showToast('Failed to rename conversation');
+      }
+    },
+    [showToast]
+  );
+
+  const triggerBackendDownload = useCallback(
+    (url: string, label: string) => {
+      const a = document.createElement('a');
+      a.href = url;
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      showToast(label);
+    },
+    [showToast]
+  );
+
+  const handleExportChat = useCallback(
+    (format: 'md' | 'pdf') => {
+      if (!activeConversation || activeConversation.id.startsWith('temp-')) {
+        showToast('Start a conversation to export');
+        return;
+      }
+      if (format === 'pdf') {
+        showToast('Preparing PDF export...');
+        void (async () => {
+          try {
+            const { html, filename } = await fetchConversationExportHtml(activeConversation.id);
+            const res = await exportHtmlToDesktopPdf(html, filename);
+            showToast(res.message);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'PDF export failed');
+          }
+        })();
+        return;
+      }
+      triggerBackendDownload(
+        getConversationExportUrl(activeConversation.id, format),
+        `Exporting chat as ${format.toUpperCase()}...`
+      );
+    },
+    [activeConversation, showToast, triggerBackendDownload]
+  );
+
+  const handleExportNotebook = useCallback(
+    (notebookId: number, format: 'md' | 'pdf') => {
+      if (format === 'pdf') {
+        showToast('Preparing notebook PDF export...');
+        void (async () => {
+          try {
+            const { html, filename } = await fetchNotebookExportHtml(notebookId);
+            const res = await exportHtmlToDesktopPdf(html, filename);
+            showToast(res.message);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Notebook PDF export failed');
+          }
+        })();
+        return;
+      }
+      triggerBackendDownload(
+        getNotebookExportUrl(notebookId, format),
+        `Exporting notebook as ${format.toUpperCase()}...`
+      );
+    },
+    [showToast, triggerBackendDownload]
+  );
+
+  const handleFeedback = useCallback(
+    (msgId: string, type: 'up' | 'down') => {
+      if (!activeConvId) return;
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === activeConvId
+            ? {
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === msgId
+                    ? { ...m, feedback: m.feedback === type ? null : type }
+                    : m
+                ),
+              }
+            : c
+        )
+      );
+    },
+    [activeConvId]
+  );
+
+  const handleCopyMessage = useCallback(
+    (msgId: string, content: string) => {
+      void (async () => {
+        const ok = await copyTextToClipboard(content);
+        if (!ok) {
+          showToast('Copy failed');
+          return;
+        }
+        setCopiedMsgId(msgId);
+        if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = window.setTimeout(() => {
+          setCopiedMsgId(null);
+          copiedTimerRef.current = null;
+        }, 1800);
+        showToast('Copied to clipboard');
+      })();
+    },
+    [showToast]
+  );
+
+  // Refresh & Drawer handlers
+  const refreshKnowledgeSources = useCallback(async () => {
+    try {
+      setKnowledgeSources(await fetchKnowledgeSources());
+    } catch {
+      // Non-blocking
+    }
+  }, []);
+
+  const refreshNotebooks = useCallback(async () => {
+    try {
+      setNotebooks(await fetchNotebooks());
+    } catch {
+      // Non-blocking
+    }
+  }, []);
+
+  const refreshToolServers = useCallback(async () => {
+    setLoadingToolServers(true);
+    try {
+      const servers = await fetchToolServers();
+      setToolServers(servers);
+      if (servers.some((s) => s.id === 'memory')) {
+        fetchMemoryStatus().then(setMemoryStatus).catch(() => {});
+      }
+    } catch {
+      // Non-blocking
+    } finally {
+      setLoadingToolServers(false);
+    }
+  }, []);
+
+  const handleToggleToolServer = useCallback(
+    async (serverId: string, enabled: boolean) => {
+      try {
+        const updated = await toggleToolServer(serverId, enabled);
+        setToolServers((prev) => prev.map((s) => (s.id === serverId ? updated : s)));
+        if (serverId === 'memory') {
+          fetchMemoryStatus().then(setMemoryStatus).catch(() => {});
+        }
+        showToast(
+          enabled
+            ? updated.connected
+              ? `${updated.label || serverId} connected`
+              : `${updated.label || serverId} enabled (offline)`
+            : `${updated.label || serverId} disabled`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to toggle connector');
+      }
+    },
+    [showToast]
+  );
+
+  const handleReconnectToolServer = useCallback(
+    async (serverId: string) => {
+      try {
+        const updated = await reconnectToolServer(serverId);
+        setToolServers((prev) => prev.map((s) => (s.id === serverId ? updated : s)));
+        if (serverId === 'memory') {
+          fetchMemoryStatus().then(setMemoryStatus).catch(() => {});
+        }
+        showToast(
+          updated.connected
+            ? `${updated.label || serverId} reconnected`
+            : `${updated.label || serverId} still offline`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to reconnect server');
+      }
+    },
+    [showToast]
+  );
+
+  const refreshTasks = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoadingTasks(true);
+      try {
+        const [loadedTasks, loadedApprovals] = await Promise.all([
+          fetchTasks(),
+          fetchTaskPendingApprovals(),
+        ]);
+        setTasks(loadedTasks);
+        setTaskPendingApprovals(loadedApprovals);
+        if (activeConvId && !isGenerating) {
+          const matchingTask = loadedTasks.find(
+            (t) => t.latest_run?.conversation_id === activeConvId
+          );
+          if (matchingTask) {
+            fetchConversation(activeConvId)
+              .then((detail) => {
+                const mapped = mapBackendMessages(detail.messages || []);
+                setConversations((prev) =>
+                  prev.map((c) =>
+                    c.id === activeConvId ? { ...c, messages: mapped, loaded: true } : c
+                  )
+                );
+              })
+              .catch(() => {});
+          }
+        }
+      } catch {
+        // Non-blocking
+      } finally {
+        if (!silent) setLoadingTasks(false);
+      }
+    },
+    [activeConvId, isGenerating]
+  );
+
+  const hasActiveBackgroundTasks = useMemo(
+    () =>
+      tasks.some((t) => t.status === 'running' || t.status === 'waiting_approval') ||
+      taskPendingApprovals.length > 0,
+    [tasks, taskPendingApprovals]
+  );
+
+  useEffect(() => {
+    if (!tasksDrawerOpen && !hasActiveBackgroundTasks) return;
+    const timer = window.setInterval(() => {
+      void refreshTasks(true);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [tasksDrawerOpen, hasActiveBackgroundTasks, refreshTasks]);
+
+  const handleCreateTask = useCallback(
+    async (payload: {
+      title: string;
+      prompt: string;
+      notebook_id?: number | null;
+      model?: string;
+      agent_mode: boolean;
+      schedule_type: 'once' | 'interval' | 'cron';
+      schedule_expr?: string | null;
+      run_immediately?: boolean;
+    }) => {
+      await createTask(payload);
+      await refreshTasks(true);
+      showToast(
+        payload.schedule_type === 'once'
+          ? `Launched task: ${payload.title}`
+          : `Scheduled task: ${payload.title}`
+      );
+    },
+    [refreshTasks, showToast]
+  );
+
+  const handleToggleTaskEnabled = useCallback(
+    async (task: TaskItem) => {
+      const nextEnabled = !task.enabled;
+      await updateTask(task.id, { enabled: nextEnabled });
+      await refreshTasks(true);
+      showToast(nextEnabled ? `Resumed ${task.title}` : `Paused ${task.title}`);
+    },
+    [refreshTasks, showToast]
+  );
+
+  const handleRunTaskNow = useCallback(
+    async (taskId: string) => {
+      try {
+        await runTaskNow(taskId);
+        await refreshTasks(true);
+        showToast('Task started in background');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not start task');
+      }
+    },
+    [refreshTasks, showToast]
+  );
+
+  const handleCancelTaskRun = useCallback(
+    async (taskId: string) => {
+      try {
+        await cancelTaskRun(taskId);
+        await refreshTasks(true);
+        showToast('Task cancelled');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not cancel task');
+      }
+    },
+    [refreshTasks, showToast]
+  );
+
+  const handleDeleteTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await deleteTask(taskId);
+        await refreshTasks(true);
+        showToast('Task deleted');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not delete task');
+      }
+    },
+    [refreshTasks, showToast]
+  );
+
+  const handleTaskApprovalDecision = useCallback(
+    async (approvalId: string, approved: boolean) => {
+      try {
+        await respondToToolApproval(approvalId, approved);
+        setTaskPendingApprovals((prev) =>
+          prev.filter((a) => a.approval_id !== approvalId)
+        );
+        await refreshTasks(true);
+        showToast(approved ? 'Tool call approved' : 'Tool call denied');
+      } catch (err) {
+        setTaskPendingApprovals((prev) =>
+          prev.filter((a) => a.approval_id !== approvalId)
+        );
+        showToast(err instanceof Error ? err.message : 'Approval request expired');
+      }
+    },
+    [refreshTasks, showToast]
+  );
+
+  const handleOpenTaskConversation = useCallback(
+    async (conversationId: string, notebookId?: number | null) => {
+      setTasksDrawerOpen(false);
+      setMobileDrawerOpen(false);
+      setActiveNotebookId(notebookId ?? null);
+      await handleSelectConversation(conversationId);
+    },
+    [handleSelectConversation]
+  );
+
+  // Notebook & Knowledge handlers
+  const handleSaveNotebook = useCallback(
+    async (payload: { name: string; description: string; instructions: string }) => {
+      if (editingNotebook) {
+        await updateNotebook(editingNotebook.id, payload);
+        showToast(`Updated Notebook: ${payload.name}`);
+      } else {
+        const created = await createNotebook(payload);
+        setActiveNotebookId(created.id);
+        setActiveConvId(null);
+        showToast(`Created Notebook: ${created.name}`);
+      }
+      await refreshNotebooks();
+    },
+    [editingNotebook, refreshNotebooks, showToast]
+  );
+
+  const handleDeleteNotebook = useCallback(
+    async (notebookId: number) => {
+      await deleteNotebook(notebookId, false);
+      if (activeNotebookId === notebookId) setActiveNotebookId(null);
+      setConversations((prev) =>
+        prev.map((c) => (c.notebookId === notebookId ? { ...c, notebookId: null } : c))
+      );
+      await Promise.all([refreshNotebooks(), refreshKnowledgeSources()]);
+      showToast('Notebook deleted (chats moved to standalone)');
+    },
+    [activeNotebookId, refreshKnowledgeSources, refreshNotebooks, showToast]
+  );
+
+  const handleNewChatInNotebook = useCallback(
+    (notebookId: number) => {
+      if (isGenerating) void handleStopGenerating();
+      setActiveNotebookId(notebookId);
+      setActiveConvId(null);
+      setInput('');
+      setAttachedSourceIds([]);
+      setMobileDrawerOpen(false);
+      setTimeout(() => textareaRef.current?.focus(), 50);
+    },
+    [handleStopGenerating, isGenerating]
+  );
+
+  const handleMoveConversation = useCallback(
+    async (convId: string, notebookId: number | null) => {
+      try {
+        await moveConversationToNotebook(convId, notebookId);
+        setConversations((prev) =>
+          prev.map((c) => (c.id === convId ? { ...c, notebookId } : c))
+        );
+        await refreshNotebooks();
+        const targetName =
+          notebookId != null
+            ? notebooks.find((n) => n.id === notebookId)?.name || 'Notebook'
+            : 'Standalone Chats';
+        showToast(`Moved chat to ${targetName}`);
+      } catch (err) {
+        showToast(`Move failed: ${(err as Error).message}`);
+      }
+    },
+    [notebooks, refreshNotebooks, showToast]
+  );
+
+  const handleUploadNotebookFiles = useCallback(
+    async (notebookId: number, fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+      setUploadingNotebookFile(true);
+      let uploadedCount = 0;
+      try {
+        for (const file of files) {
+          try {
+            const res = await uploadNotebookKnowledgeFile(notebookId, file);
+            uploadedCount += 1;
+            showToast(
+              res.deduplicated
+                ? `Already in Notebook: ${res.display_name}`
+                : `Added permanent doc: ${res.display_name}`
+            );
+          } catch (err) {
+            showToast(`Upload failed (${file.name}): ${(err as Error).message}`);
+          }
+        }
+        if (uploadedCount > 0) {
+          await Promise.all([refreshKnowledgeSources(), refreshNotebooks()]);
+        }
+      } finally {
+        setUploadingNotebookFile(false);
+      }
+    },
+    [refreshKnowledgeSources, refreshNotebooks, showToast]
+  );
+
+  const handleUploadKnowledgeFiles = useCallback(
+    async (fileList: FileList | File[], forcePermanent = false) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+      setUploadingKnowledge(true);
+      let uploadedCount = 0;
+      const targetNbId = currentNotebookId;
+      try {
+        for (const file of files) {
+          try {
+            const res =
+              targetNbId != null
+                ? await uploadNotebookKnowledgeFile(targetNbId, file)
+                : await uploadKnowledgeFile(file, {
+                    conversation_id:
+                      !forcePermanent && activeConvId && !activeConvId.startsWith('temp-')
+                        ? activeConvId
+                        : null,
+                    retention_policy: forcePermanent ? 'permanent' : 'ephemeral',
+                  });
+            uploadedCount += 1;
+            if (targetNbId == null) {
+              setAttachedSourceIds((prev) =>
+                prev.includes(res.source_id) ? prev : [...prev, res.source_id]
+              );
+            }
+            if (res.mode === 'direct_read_fallback') {
+              setDegradationBanner({
+                kind: 'pdf_direct_read',
+                detail: `${res.display_name} is being read directly in context (<= 12k tokens). Install the optional RAG pack for multi-document semantic search.`,
+              });
+            }
+            showToast(
+              res.deduplicated
+                ? `Attached existing document: ${res.display_name}`
+                : targetNbId != null
+                ? `Added permanent Notebook doc: ${res.display_name}`
+                : `Indexed ${res.display_name} (${res.chunk_count} chunks)`
+            );
+          } catch (err) {
+            showToast(`Upload failed (${file.name}): ${(err as Error).message}`);
+          }
+        }
+        if (uploadedCount > 0) {
+          await Promise.all([refreshKnowledgeSources(), refreshNotebooks()]);
+        }
+      } finally {
+        setUploadingKnowledge(false);
+      }
+    },
+    [activeConvId, currentNotebookId, refreshKnowledgeSources, refreshNotebooks, showToast]
+  );
+
+  const handleLinkSourceToNotebook = useCallback(
+    async (notebookId: number, sourceId: string) => {
+      try {
+        await linkKnowledgeSourceToNotebook(notebookId, sourceId);
+        await Promise.all([refreshKnowledgeSources(), refreshNotebooks()]);
+        const docName =
+          knowledgeSources.find((s) => s.id === sourceId)?.display_name || 'Document';
+        const nbName = notebooks.find((n) => n.id === notebookId)?.name || 'Notebook';
+        showToast(`Linked ${docName} to ${nbName} (permanent)`);
+      } catch (err) {
+        showToast(`Link failed: ${(err as Error).message}`);
+      }
+    },
+    [knowledgeSources, notebooks, refreshKnowledgeSources, refreshNotebooks, showToast]
+  );
+
+  const handleToggleAttachSource = useCallback(
+    (sourceId: string) => {
+      const doc = knowledgeSources.find((s) => s.id === sourceId);
+      if (currentNotebook && doc && doc.notebook_id == null) {
+        void handleLinkSourceToNotebook(currentNotebook.id, sourceId);
+        return;
+      }
+      setAttachedSourceIds((prev) =>
+        prev.includes(sourceId) ? prev.filter((id) => id !== sourceId) : [...prev, sourceId]
+      );
+    },
+    [currentNotebook, handleLinkSourceToNotebook, knowledgeSources]
+  );
+
+  const handleDeleteKnowledgeSource = useCallback(
+    async (sourceId: string) => {
+      try {
+        await deleteKnowledgeSource(sourceId);
+        setKnowledgeSources((prev) => prev.filter((s) => s.id !== sourceId));
+        setAttachedSourceIds((prev) => prev.filter((id) => id !== sourceId));
+        await refreshNotebooks();
+        showToast('Document removed from knowledge vault');
+      } catch (err) {
+        showToast(`Delete failed: ${(err as Error).message}`);
+      }
+    },
+    [refreshNotebooks, showToast]
+  );
+
+  const filteredConvs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return conversations.filter((c) => {
+      if (activeNotebookId != null) {
+        if (c.notebookId !== activeNotebookId) return false;
+      } else {
+        if (c.notebookId != null) return false;
+      }
+      return q ? c.title.toLowerCase().includes(q) : true;
+    });
+  }, [conversations, searchQuery, activeNotebookId]);
+
+  const groupedConvs = useMemo(
+    () => groupConversationsByDate(filteredConvs),
+    [filteredConvs]
+  );
+
+  const openMemoryDrawer = useCallback(() => {
+    setMemoryDrawerOpen(true);
+    setMobileDrawerOpen(false);
+    fetchMemoryStatus().then(setMemoryStatus).catch(() => {});
+  }, []);
+
+  const openKnowledgeDrawer = useCallback(() => {
+    setKnowledgeDrawerOpen(true);
+    setMobileDrawerOpen(false);
+    void refreshKnowledgeSources();
+  }, [refreshKnowledgeSources]);
+
+  const openConnectorsDrawer = useCallback(() => {
+    setConnectorsDrawerOpen(true);
+    setMobileDrawerOpen(false);
+    void refreshToolServers();
+  }, [refreshToolServers]);
+
+  const openTasksDrawer = useCallback(() => {
+    setTasksDrawerOpen(true);
+    setMobileDrawerOpen(false);
+    void refreshTasks();
+  }, [refreshTasks]);
+
+  const openSettingsAtTab = useCallback((tab: SettingsTabId = 'general') => {
+    setSettingsInitialTab(tab);
+    setSettingsOpen(true);
+    setMobileDrawerOpen(false);
+  }, []);
+
+  const handlePausePack = useCallback(async (packId: string) => {
+    try {
+      await pausePack(packId);
+      const res = await listPacks();
+      setPacks(res.packs || []);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  const handleResumePack = useCallback(async (packId: string) => {
+    try {
+      await resumePack(packId);
+      const res = await listPacks();
+      setPacks(res.packs || []);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  const handleCancelPack = useCallback(async (packId: string) => {
+    try {
+      await cancelPack(packId);
+      const res = await listPacks();
+      setPacks(res.packs || []);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  const closeTopModalOrDrawer = useCallback(() => {
+    if (wizardOpen) {
+      setWizardOpen(false);
+      return;
+    }
+    if (settingsOpen) {
+      setSettingsOpen(false);
+      return;
+    }
+    if (shortcutsModalOpen) {
+      setShortcutsModalOpen(false);
+      return;
+    }
+    if (commandPaletteOpen) {
+      setCommandPaletteOpen(false);
+      return;
+    }
+    if (notebookModalOpen) {
+      setNotebookModalOpen(false);
+      return;
+    }
+    if (memoryExtractModalOpen) {
+      setMemoryExtractModalOpen(false);
+      return;
+    }
+    if (logoModalOpen) {
+      setLogoModalOpen(false);
+      return;
+    }
+    if (tasksDrawerOpen) {
+      setTasksDrawerOpen(false);
+      return;
+    }
+    if (connectorsDrawerOpen) {
+      setConnectorsDrawerOpen(false);
+      return;
+    }
+    if (knowledgeDrawerOpen) {
+      setKnowledgeDrawerOpen(false);
+      return;
+    }
+    if (memoryDrawerOpen) {
+      setMemoryDrawerOpen(false);
+      return;
+    }
+    if (mobileDrawerOpen) {
+      setMobileDrawerOpen(false);
+    }
+  }, [
+    wizardOpen,
+    settingsOpen,
+    shortcutsModalOpen,
+    commandPaletteOpen,
+    notebookModalOpen,
+    memoryExtractModalOpen,
+    logoModalOpen,
+    tasksDrawerOpen,
+    connectorsDrawerOpen,
+    knowledgeDrawerOpen,
+    memoryDrawerOpen,
+    mobileDrawerOpen,
+  ]);
+
+  useGlobalShortcuts({
+    enabled: authChecked && !isLocked,
+    hasOpenModalOrDrawer: hasOpenOverlay,
+    hasOpenArtifact: Boolean(activeArtifact),
+    isGenerating,
+    onToggleCommandPalette: () => setCommandPaletteOpen((prev) => !prev),
+    onOpenSettings: () => openSettingsAtTab('general'),
+    onToggleShortcutsModal: () => setShortcutsModalOpen((prev) => !prev),
+    onNewChat: handleNewChat,
+    onFocusComposer: () => textareaRef.current?.focus(),
+    onCloseTopModalOrDrawer: closeTopModalOrDrawer,
+    onCloseArtifact: () => setActiveArtifact(null),
+    onStopGenerating: () => void handleStopGenerating(),
+  });
+
+  if (!authChecked) {
+    return (
+      <div
+        className={`h-dvh w-full flex items-center justify-center font-sans ${
+          isDark ? 'bg-[#09090B] text-zinc-100' : 'bg-[#FAF9F7] text-slate-900'
+        }`}
+      >
+        <OpenSolenLogo size={40} variant="color" isThinking idPrefix="auth-boot" />
+      </div>
+    );
+  }
+
+  if (isLocked) {
+    return <AuthLockScreen isDark={isDark} onUnlocked={handleAuthUnlocked} />;
+  }
+
+  return (
+    <div className="h-dvh w-full flex overflow-hidden font-sans transition-colors duration-300 bg-[var(--bg-l0)] text-[var(--text-primary)]">
+      {/* Persistent decoupled screen-reader live regions (mounted empty at boot) */}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="opensolen-live-status"
+        className="sr-only"
+      >
+        {politeAnnouncement}
+      </div>
+      <div
+        role="alert"
+        aria-live="assertive"
+        data-testid="opensolen-live-alert"
+        className="sr-only"
+      >
+        {assertiveAnnouncement}
+      </div>
+
+      <Sidebar
+        isDark={isDark}
+        sidebarOpen={sidebarOpen}
+        mobileDrawerOpen={mobileDrawerOpen}
+        onOpenSidebar={() => setSidebarOpen(true)}
+        onCloseSidebar={() => setSidebarOpen(false)}
+        onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
+        isGenerating={isGenerating}
+        routerOnline={routerOnline}
+        onOpenLogoModal={() => setLogoModalOpen(true)}
+        onOpenDashboard={handleOpenDashboard}
+        onToggleTheme={toggleTheme}
+        onNewChat={handleNewChat}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        memoryStatus={memoryStatus}
+        onOpenMemoryDrawer={openMemoryDrawer}
+        knowledgeSources={knowledgeSources}
+        attachedSourceIds={attachedSourceIds}
+        searchAllDocs={searchAllDocs}
+        onOpenKnowledgeDrawer={openKnowledgeDrawer}
+        toolServers={toolServers}
+        onOpenConnectorsDrawer={openConnectorsDrawer}
+        tasks={tasks}
+        taskPendingApprovals={taskPendingApprovals}
+        hasActiveBackgroundTasks={hasActiveBackgroundTasks}
+        onOpenTasksDrawer={openTasksDrawer}
+        searchQuery={searchQuery}
+        onSearchQueryChange={setSearchQuery}
+        notebooksSectionOpen={notebooksSectionOpen}
+        onToggleNotebooksSection={toggleNotebooksSection}
+        chatsSectionOpen={chatsSectionOpen}
+        onToggleChatsSection={toggleChatsSection}
+        notebooks={notebooks}
+        activeNotebookId={activeNotebookId}
+        currentNotebook={currentNotebook}
+        currentNotebookSources={currentNotebookSources}
+        onSelectNotebook={(id) => {
+          setActiveNotebookId(id);
+          setActiveConvId(null);
+          setMobileDrawerOpen(false);
+        }}
+        onCreateNotebook={() => {
+          setEditingNotebook(null);
+          setNotebookModalOpen(true);
+        }}
+        onEditNotebook={(nb) => {
+          setEditingNotebook(nb);
+          setNotebookModalOpen(true);
+        }}
+        onNewChatInNotebook={handleNewChatInNotebook}
+        onExportNotebook={handleExportNotebook}
+        uploadingNotebookFile={uploadingNotebookFile}
+        onUploadNotebookFiles={(nbId, files) => void handleUploadNotebookFiles(nbId, files)}
+        onLinkSourceToNotebook={(nbId, srcId) => void handleLinkSourceToNotebook(nbId, srcId)}
+        onDeleteKnowledgeSource={(srcId) => void handleDeleteKnowledgeSource(srcId)}
+        activeConvId={activeConvId}
+        filteredConvs={filteredConvs}
+        groupedConvs={groupedConvs}
+        onSelectConversation={(id) => void handleSelectConversation(id)}
+        onRenameConversation={handleRenameConversation}
+        onDeleteConversation={(e, id) => void handleDeleteChat(e, id)}
+        onMoveConversation={(convId, nbId) => void handleMoveConversation(convId, nbId)}
+        showLogout={Boolean(authStatus?.auth_enabled && !authStatus.localhost_bypass)}
+        onLogout={() => void handleLogout()}
+        onOpenSettings={() => openSettingsAtTab('general')}
+        packs={packs}
+        onPausePack={handlePausePack}
+        onResumePack={handleResumePack}
+        onCancelPack={handleCancelPack}
+        onOpenPacksSettings={() => openSettingsAtTab('packs')}
+        onAnnounce={setPoliteAnnouncement}
+      />
+
+      {/* Main Chat Workspace + Optional Split-Pane Artifact Preview */}
+      <div className="flex-1 flex min-w-0 h-full overflow-hidden">
+      <main className="relative flex-1 flex flex-col min-w-0 h-full">
+        {isDark && (
+          <div className="pointer-events-none absolute top-0 start-1/2 -translate-x-1/2 rtl:translate-x-1/2 w-[680px] h-[340px] bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.12),rgba(56,189,248,0.04)_45%,transparent_75%)]" />
+        )}
+
+        <ChatHeader
+          isDark={isDark}
+          sidebarOpen={sidebarOpen}
+          onOpenSidebar={() => setSidebarOpen(true)}
+          onOpenMobileDrawer={() => setMobileDrawerOpen(true)}
+          models={models}
+          selectedModelId={selectedModelId}
+          onSelectModel={handleSelectModel}
+          escalate={escalate}
+          onToggleEscalate={() => setEscalate((prev) => !prev)}
+          activeConversation={activeConversation}
+          currentNotebook={currentNotebook}
+          onEditNotebook={(nb) => {
+            setEditingNotebook(nb);
+            setNotebookModalOpen(true);
+          }}
+          onExportChat={handleExportChat}
+          onExportNotebook={handleExportNotebook}
+          onExtractMemory={() => setMemoryExtractModalOpen(true)}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          onNewChat={handleNewChat}
+          ttsVoice={ttsVoice}
+          ttsRate={ttsRate}
+          ttsVoices={ttsVoices}
+          ttsProvider={ttsProvider}
+          ttsModelsReady={ttsModelsReady}
+          ttsActiveEngine={ttsActiveEngine}
+          onSelectTTSVoice={setTTSVoice}
+          onSelectTTSRate={setTTSRate}
+          onOpenTTSMenu={() => void ensureVoicesLoaded()}
+        />
+
+        {/* M4.2 Graceful Degradation Inline Banners & Fail-Closed Terminal Recovery Card */}
+        {degradationBanner && (
+          <GracefulDegradationBanner
+            kind={degradationBanner.kind}
+            detail={degradationBanner.detail}
+            onInstallPack={() => openSettingsAtTab('packs')}
+            onDismiss={() => setDegradationBanner(null)}
+          />
+        )}
+        {terminalStatus?.recovery_required && !dismissedTerminalRecovery && (
+          <TerminalRecoveryCard
+            configuredMode={terminalStatus.configured_mode}
+            reason={terminalStatus.reason}
+            onOpenConnectorsSettings={() => openSettingsAtTab('connectors')}
+            onDismiss={() => setDismissedTerminalRecovery(true)}
+          />
+        )}
+
+        {/* Calm Dual-State OpenChat Canvas vs Active Virtualized Transcript */}
+        {!activeConversation || activeConversation.messages.length === 0 ? (
+          showDashboard ? (
+            <div className="flex-1 overflow-y-auto opensolen-scrollbar">
+              <DashboardView
+                isDark={isDark}
+                refreshTrigger={
+                  conversations.length +
+                  notebooks.length +
+                  knowledgeSources.length +
+                  tasks.length +
+                  taskPendingApprovals.length +
+                  memoryRefreshKey
+                }
+                fallbackRouterOnline={routerOnline}
+                onOpenLogoModal={() => setLogoModalOpen(true)}
+                onStartAgentMode={() => {
+                  setShowDashboard(false);
+                  handleStartAgentMode();
+                }}
+                onStartDeepResearch={() => {
+                  setShowDashboard(false);
+                  handleStartDeepResearch();
+                }}
+                onCreateNotebook={() => {
+                  setEditingNotebook(null);
+                  setNotebookModalOpen(true);
+                }}
+                onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+                onOpenMemoryDrawer={openMemoryDrawer}
+                onOpenKnowledgeDrawer={openKnowledgeDrawer}
+                onOpenConnectorsDrawer={openConnectorsDrawer}
+                onOpenTasksDrawer={openTasksDrawer}
+                onSelectNotebook={(nbId) => {
+                  setShowDashboard(false);
+                  setActiveNotebookId(nbId);
+                  setActiveConvId(null);
+                }}
+                onSelectConversation={(convId) => void handleSelectConversation(convId)}
+              />
+            </div>
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center px-4 pb-12 overflow-y-auto opensolen-scrollbar">
+              <div className="w-full max-w-[740px] flex flex-col items-center gap-6">
+                <div className="flex flex-col items-center gap-3 text-center">
+                  <OpenSolenLogo size={38} variant="color" idPrefix="empty-canvas" />
+                  <h1 className="text-2xl sm:text-3xl font-medium tracking-tight text-[var(--text-primary)]">
+                    {currentNotebook
+                      ? currentNotebook.name
+                      : 'What are we working on today?'}
+                  </h1>
+                  {currentNotebook?.description && (
+                    <p className="text-sm text-[var(--text-secondary)] max-w-md">
+                      {currentNotebook.description}
+                    </p>
+                  )}
+                </div>
+
+                <Composer
+                  centered
+                  isDark={isDark}
+                  input={input}
+                  onInputChange={handleInputChange}
+                  textareaRef={textareaRef}
+                  isGenerating={isGenerating}
+                  uploadingKnowledge={uploadingKnowledge}
+                  agentMode={agentMode}
+                  onToggleAgentMode={() => setAgentMode((prev) => !prev)}
+                  deepResearch={deepResearch}
+                  onToggleDeepResearch={handleToggleDeepResearch}
+                  deepThink={deepThink}
+                  onToggleDeepThink={() => setDeepThink((prev) => !prev)}
+                  escalate={escalate}
+                  onToggleEscalate={() => setEscalate((prev) => !prev)}
+                  searchAllDocs={searchAllDocs}
+                  onToggleSearchAllDocs={() => setSearchAllDocs((prev) => !prev)}
+                  attachedSourceIds={attachedSourceIds}
+                  knowledgeSources={knowledgeSources}
+                  currentNotebook={currentNotebook}
+                  currentNotebookSources={currentNotebookSources}
+                  ttlDays={ttlDays}
+                  assistants={assistants}
+                  selectedAssistant={selectedAssistant}
+                  onSelectAssistant={setSelectedAssistant}
+                  onToggleAttachSource={handleToggleAttachSource}
+                  onUploadKnowledgeFiles={(files) => void handleUploadKnowledgeFiles(files, false)}
+                  onRefreshKnowledgeSources={() => void refreshKnowledgeSources()}
+                  onOpenKnowledgeDrawer={openKnowledgeDrawer}
+                  pendingImages={pendingImages}
+                  uploadingImages={uploadingImages}
+                  onUploadImages={(files) => void handleUploadImages(files)}
+                  onRemoveImage={handleRemoveImage}
+                  models={models}
+                  selectedModelId={selectedModelId}
+                  onSelectModel={handleSelectModel}
+                  personas={personas}
+                  onOpenPersonasSettings={() => openSettingsAtTab('general')}
+                  simplifyChatControls={simplifyChatControls}
+                  onSend={() => {
+                    clearDraftForConversation(activeConvId);
+                    void handleSendMessage();
+                  }}
+                  onStop={() => void handleStopGenerating()}
+                />
+              </div>
+            </div>
+          )
+        ) : (
+          <>
+            <ChatTranscript
+              messages={activeConversation.messages}
+              isDark={isDark}
+              isGenerating={isGenerating}
+              streamStatus={streamStatus}
+              agentMode={agentMode}
+              deepThink={deepThink}
+              pendingApproval={pendingApproval}
+              copiedMsgId={copiedMsgId}
+              editingMsgId={editingMsgId}
+              editingMsgDraft={editingMsgDraft}
+              onEditingDraftChange={setEditingMsgDraft}
+              onStartEdit={handleStartEditMessage}
+              onCancelEdit={handleCancelEditMessage}
+              onSubmitEdit={(i) => void handleSubmitEditMessage(i)}
+              onCopy={handleCopyMessage}
+              onRegenerate={(i) => void handleRegenerate(i)}
+              onFeedback={handleFeedback}
+              onApprovalDecision={handleToolApprovalDecision}
+              onPreviewArtifact={setActiveArtifact}
+              ttsSupported={ttsSupported}
+              speakingMsgId={speakingMsgId}
+              ttsLoadingMsgId={ttsLoadingMsgId}
+              onToggleSpeak={toggleSpeak}
+              onSwitchBranch={(messageId) => void handleSwitchBranch(messageId)}
+              notebooks={notebooks}
+              onSaveResearchToNotebook={handleSaveResearchToNotebook}
+              artifactOpen={Boolean(activeArtifact)}
+              hasMoreMessages={Boolean(activeConversation.hasMoreMessages)}
+              loadingMoreMessages={loadingMoreMessages}
+              onLoadEarlierMessages={() => void handleLoadEarlierMessages()}
+            />
+
+            <Composer
+              isDark={isDark}
+              input={input}
+              onInputChange={handleInputChange}
+              textareaRef={textareaRef}
+              isGenerating={isGenerating}
+              uploadingKnowledge={uploadingKnowledge}
+              agentMode={agentMode}
+              onToggleAgentMode={() => setAgentMode((prev) => !prev)}
+              deepResearch={deepResearch}
+              onToggleDeepResearch={handleToggleDeepResearch}
+              deepThink={deepThink}
+              onToggleDeepThink={() => setDeepThink((prev) => !prev)}
+              escalate={escalate}
+              onToggleEscalate={() => setEscalate((prev) => !prev)}
+              searchAllDocs={searchAllDocs}
+              onToggleSearchAllDocs={() => setSearchAllDocs((prev) => !prev)}
+              attachedSourceIds={attachedSourceIds}
+              knowledgeSources={knowledgeSources}
+              currentNotebook={currentNotebook}
+              currentNotebookSources={currentNotebookSources}
+              ttlDays={ttlDays}
+              assistants={assistants}
+              selectedAssistant={selectedAssistant}
+              onSelectAssistant={setSelectedAssistant}
+              onToggleAttachSource={handleToggleAttachSource}
+              onUploadKnowledgeFiles={(files) => void handleUploadKnowledgeFiles(files, false)}
+              onRefreshKnowledgeSources={() => void refreshKnowledgeSources()}
+              onOpenKnowledgeDrawer={openKnowledgeDrawer}
+              pendingImages={pendingImages}
+              uploadingImages={uploadingImages}
+              onUploadImages={(files) => void handleUploadImages(files)}
+              onRemoveImage={handleRemoveImage}
+              models={models}
+              selectedModelId={selectedModelId}
+              onSelectModel={handleSelectModel}
+              personas={personas}
+              onOpenPersonasSettings={() => openSettingsAtTab('general')}
+              simplifyChatControls={simplifyChatControls}
+              contextFillPct={Math.min(100, Math.round((activeConversation.messages.length / 40) * 100))}
+              onSend={() => {
+                clearDraftForConversation(activeConvId);
+                void handleSendMessage();
+              }}
+              onStop={() => void handleStopGenerating()}
+            />
+          </>
+        )}
+      </main>
+
+      {activeArtifact && (
+        <Suspense
+          fallback={
+            <aside
+              className={`w-full lg:w-[46%] xl:w-[48%] shrink-0 border-s flex items-center justify-center text-xs ${
+                isDark
+                  ? 'bg-[#0C0C10] border-white/[0.08] text-zinc-400'
+                  : 'bg-white border-slate-200 text-slate-500'
+              }`}
+            >
+              Loading preview...
+            </aside>
+          }
+        >
+          <ArtifactPreviewPane
+            artifact={activeArtifact}
+            isDark={isDark}
+            onClose={() => setActiveArtifact(null)}
+          />
+        </Suspense>
+      )}
+      </div>
+
+      <CommandPalette
+        isOpen={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        isDark={isDark}
+        conversations={conversations}
+        notebooks={notebooks}
+        activeConversation={activeConversation}
+        agentMode={agentMode}
+        deepResearch={deepResearch}
+        escalate={escalate}
+        onNewChat={handleNewChat}
+        onOpenDashboard={handleOpenDashboard}
+        onToggleTheme={toggleTheme}
+        onToggleAgentMode={() => setAgentMode((prev) => !prev)}
+        onToggleDeepResearch={() => setDeepResearch((prev) => !prev)}
+        onToggleEscalate={() => setEscalate((prev) => !prev)}
+        onExportChat={handleExportChat}
+        onExtractMemory={() => setMemoryExtractModalOpen(true)}
+        onSelectConversation={(id, msgId) => void handleSelectConversation(id, msgId)}
+        onSelectNotebook={(nbId) => {
+          setActiveNotebookId(nbId);
+          setActiveConvId(null);
+        }}
+        onOpenMemoryDrawer={openMemoryDrawer}
+        onOpenKnowledgeDrawer={openKnowledgeDrawer}
+        onOpenConnectorsDrawer={openConnectorsDrawer}
+        onOpenTasksDrawer={openTasksDrawer}
+      />
+
+      <LogoShowcaseModal
+        isOpen={logoModalOpen}
+        onClose={() => setLogoModalOpen(false)}
+        isDark={isDark}
+      />
+
+      <MemoryExtractModal
+        isOpen={memoryExtractModalOpen}
+        onClose={() => setMemoryExtractModalOpen(false)}
+        isDark={isDark}
+        conversationId={
+          activeConversation && !activeConversation.id.startsWith('temp-')
+            ? activeConversation.id
+            : null
+        }
+        conversationTitle={activeConversation?.title}
+        onSaved={handleMemoryExtractedSaved}
+        onToast={showToast}
+      />
+
+      <MemoryDrawer
+        isOpen={memoryDrawerOpen}
+        onClose={() => setMemoryDrawerOpen(false)}
+        isDark={isDark}
+        memoryStatus={memoryStatus}
+        onStatusChange={setMemoryStatus}
+        onToast={showToast}
+        refreshTrigger={memoryRefreshKey}
+      />
+
+      <KnowledgeDrawer
+        isOpen={knowledgeDrawerOpen}
+        onClose={() => setKnowledgeDrawerOpen(false)}
+        isDark={isDark}
+        sources={knowledgeSources}
+        notebooks={notebooks}
+        ttlDays={ttlDays}
+        attachedIds={attachedSourceIds}
+        searchAllDocs={searchAllDocs}
+        uploading={uploadingKnowledge}
+        onToggleSearchAll={() => setSearchAllDocs((prev) => !prev)}
+        onToggleAttach={handleToggleAttachSource}
+        onUploadFiles={(files) => handleUploadKnowledgeFiles(files, true)}
+        onDeleteSource={handleDeleteKnowledgeSource}
+      />
+
+      <ConnectorsDrawer
+        isOpen={connectorsDrawerOpen}
+        onClose={() => setConnectorsDrawerOpen(false)}
+        isDark={isDark}
+        servers={toolServers}
+        loading={loadingToolServers}
+        onToggleServer={handleToggleToolServer}
+        onReconnectServer={handleReconnectToolServer}
+        onRefresh={refreshToolServers}
+      />
+
+      <TasksDrawer
+        isOpen={tasksDrawerOpen}
+        onClose={() => setTasksDrawerOpen(false)}
+        isDark={isDark}
+        tasks={tasks}
+        pendingApprovals={taskPendingApprovals}
+        notebooks={notebooks}
+        selectedModel={selectedModelId}
+        loading={loadingTasks}
+        onRefresh={() => refreshTasks(false)}
+        onCreateTask={handleCreateTask}
+        onToggleEnabled={handleToggleTaskEnabled}
+        onRunNow={handleRunTaskNow}
+        onCancelRun={handleCancelTaskRun}
+        onDeleteTask={handleDeleteTask}
+        onApprovalDecision={handleTaskApprovalDecision}
+        onOpenConversation={handleOpenTaskConversation}
+      />
+
+      <NotebookModal
+        isOpen={notebookModalOpen}
+        onClose={() => setNotebookModalOpen(false)}
+        isDark={isDark}
+        editingNotebook={editingNotebook}
+        onSave={handleSaveNotebook}
+        onDelete={handleDeleteNotebook}
+      />
+
+      <ShortcutsModal
+        isOpen={shortcutsModalOpen}
+        onClose={() => setShortcutsModalOpen(false)}
+      />
+
+      {/* Lazy-Loaded 3-Step First-Run Setup Wizard (M4.2) */}
+      {wizardOpen && (
+        <Suspense fallback={null}>
+          <FirstRunWizard
+            isOpen={wizardOpen}
+            onClose={() => setWizardOpen(false)}
+            onCompleted={(res, selectedPackIds) => {
+              if (res.default_model) {
+                setSelectedModelId(res.default_model);
+              }
+              if (selectedPackIds.length > 0) {
+                listPacks()
+                  .then((p) => setPacks(p.packs || []))
+                  .catch(() => {});
+              }
+              showToast(
+                res.skipped_demo
+                  ? 'Entered Demo / Offline Mode.'
+                  : `Setup complete — active model: ${res.default_model}`
+              );
+            }}
+            theme={theme}
+            palette={palette}
+            onSetTheme={setTheme}
+            onSetPalette={setPalette}
+          />
+        </Suspense>
+      )}
+
+      {/* Lazy-Loaded 8-Tab Settings View (Ctrl+,) (M4.2) */}
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsView
+            isOpen={settingsOpen}
+            initialTab={settingsInitialTab}
+            onClose={() => setSettingsOpen(false)}
+            theme={theme}
+            palette={palette}
+            density={density}
+            onSetTheme={setTheme}
+            onSetPalette={setPalette}
+            onSetDensity={setDensity}
+            simplifyChatControls={simplifyChatControls}
+            onSetSimplifyChatControls={setSimplifyChatControls}
+            developerMode={developerMode}
+            onSetDeveloperMode={setDeveloperMode}
+            rtlMode={rtlMode}
+            onSetRtlMode={setRtlMode}
+            models={models}
+            selectedModelId={selectedModelId}
+            onSelectModel={handleSelectModel}
+            toolServers={toolServers}
+            onToggleToolServer={handleToggleToolServer}
+            onReconnectToolServer={handleReconnectToolServer}
+            ttsRate={ttsRate}
+            onSetTTSRate={setTTSRate}
+            onPersonasChanged={setPersonas}
+            onPacksChanged={setPacks}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
+    </div>
+  );
+}

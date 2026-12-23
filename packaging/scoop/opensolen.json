@@ -1,0 +1,38 @@
+{
+  "version": "2.0.0",
+  "description": "Local-first Apache-2.0 Windows AI desktop workbench with native Markdown memory, multi-provider routing, and zero telemetry.",
+  "homepage": "https://github.com/Mo-H101/opensolen",
+  "license": "Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/Mo-H101/opensolen/releases/download/v2.0.0/OpenSolen-v2.0.0-Portable.zip",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "bin": "OpenSolen.exe",
+  "shortcuts": [
+    [
+      "OpenSolen.exe",
+      "OpenSolen"
+    ]
+  ],
+  "persist": [
+    "portable-data"
+  ],
+  "post_install": [
+    "New-Item -ItemType File -Path \"$dir\\.managed-by-scoop\" -Force | Out-Null"
+  ],
+  "checkver": {
+    "github": "https://github.com/Mo-H101/opensolen"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/Mo-H101/opensolen/releases/download/v$version/OpenSolen-v$version-Portable.zip"
+      }
+    },
+    "hash": {
+      "url": "https://github.com/Mo-H101/opensolen/releases/download/v$version/SHA256SUMS.txt"
+    }
+  }
+}

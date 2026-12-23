@@ -1,0 +1,691 @@
+//! OpenSolen Desktop (Tauri v2) — thin native Windows shell, system tray,
+//! single-instance guard, close-to-tray, silent service supervisor,
+//! scoped `get_desktop_bootstrap` IPC command, and `Ctrl+Shift+V` global hotkey.
+
+#[allow(dead_code)]
+pub mod brand;
+mod job_object;
+mod pdf_export;
+mod power_manager;
+#[cfg(test)]
+mod security_tests;
+mod services;
+mod updater;
+
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tauri::image::Image;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Url, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+use crate::power_manager::{
+    register_suspend_resume_notification, validate_active_work_caller, PowerManager,
+    SuspendResumeHandle,
+};
+use crate::services::{
+    append_desktop_log, resolve_opensolen_root, DesktopBootstrap, ServiceSupervisor, StartupSnapshot,
+};
+use crate::updater::{current_update_capabilities, validate_updater_caller, UpdateCapabilities};
+
+const TRAY_ID: &str = "opensolen-tray";
+const EVENT_STARTUP_STATUS: &str = "opensolen-startup-status";
+const MENU_TOGGLE: &str = "toggle";
+const MENU_OPEN_BROWSER: &str = "open_browser";
+const MENU_RESTART: &str = "restart_services";
+const MENU_AUTOSTART: &str = "autostart";
+const MENU_OPEN_LOGS: &str = "open_logs";
+const MENU_QUIT: &str = "quit";
+
+/// Validates that `get_desktop_bootstrap` is invoked ONLY by the `main` window
+/// from a bundled Tauri origin or the verified loopback backend origin.
+pub fn validate_bootstrap_window_and_origin(
+    window_label: &str,
+    window_url: Option<&str>,
+    backend_port: u16,
+) -> Result<(), String> {
+    if window_label != "main" {
+        return Err(format!(
+            "Forbidden: get_desktop_bootstrap denied for window '{}'",
+            window_label
+        ));
+    }
+
+    let raw_url = window_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Forbidden: missing window origin".to_string())?;
+
+    let parsed = Url::parse(raw_url)
+        .map_err(|_| "Forbidden: invalid window URL".to_string())?;
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or("");
+    let port = parsed.port();
+
+    let is_bundled_tauri = matches!(scheme, "http" | "https" | "tauri")
+        && host.eq_ignore_ascii_case("tauri.localhost")
+        && port.is_none();
+
+    let is_verified_loopback = scheme == "http"
+        && (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
+        && port == Some(backend_port);
+
+    if is_bundled_tauri || is_verified_loopback {
+        Ok(())
+    } else {
+        Err("Forbidden: untrusted window origin".to_string())
+    }
+}
+
+/// Validates that `set_window_theme` is invoked ONLY by the `main` window.
+pub fn validate_window_theme_caller(window_label: &str) -> Result<(), String> {
+    if window_label == "main" {
+        Ok(())
+    } else {
+        Err(format!(
+            "Forbidden: set_window_theme denied for window '{}'",
+            window_label
+        ))
+    }
+}
+
+/// Applies Tauri window theme and native Win32 DWM immersive dark/light titlebar.
+fn apply_native_titlebar_theme(window: &tauri::WebviewWindow, dark: bool) {
+    let tauri_theme = if dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    };
+    let _ = window.set_theme(Some(tauri_theme));
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        };
+
+        if let Ok(hwnd) = window.hwnd() {
+            let use_dark: i32 = if dark { 1 } else { 0 };
+            unsafe {
+                let hr = DwmSetWindowAttribute(
+                    hwnd.0 as _,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                    &use_dark as *const i32 as *const c_void,
+                    size_of::<i32>() as u32,
+                );
+                // Fallback for older Windows 10 builds (pre-20H1) that used attribute 19
+                if hr != 0 {
+                    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd.0 as _,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                        &use_dark as *const i32 as *const c_void,
+                        size_of::<i32>() as u32,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn reveal_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        if let Some(power) = app.try_state::<Arc<PowerManager>>() {
+            power.on_restored_from_tray(&win);
+        }
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn toggle_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let visible = win.is_visible().unwrap_or(false);
+        let minimized = win.is_minimized().unwrap_or(false);
+        let focused = win.is_focused().unwrap_or(false);
+        if visible && !minimized && focused {
+            let _ = win.hide();
+            if let Some(power) = app.try_state::<Arc<PowerManager>>() {
+                power.on_hidden_to_tray(&win);
+            }
+        } else {
+            if let Some(power) = app.try_state::<Arc<PowerManager>>() {
+                power.on_restored_from_tray(&win);
+            }
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+fn open_in_default_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(services::CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn open_folder_in_explorer(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(windows)]
+    {
+        let _ = Command::new("explorer.exe").arg(dir).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+fn navigate_main_to_backend(app: &AppHandle, backend_url: &str) {
+    if let Some(win) = app.get_webview_window("main") {
+        if let Ok(url) = Url::parse(backend_url) {
+            let _ = win.navigate(url);
+        }
+    }
+}
+
+static HEALTH_WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn spawn_health_watcher(app: AppHandle, supervisor: Arc<ServiceSupervisor>) {
+    if HEALTH_WATCHER_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            let snap = supervisor.snapshot();
+            let _ = app.emit(EVENT_STARTUP_STATUS, &snap);
+
+            if snap.backend_ready {
+                let backend_url = supervisor.backend_url();
+                append_desktop_log(
+                    &supervisor.opensolen_root(),
+                    &format!(
+                        "Backend /api/health HMAC proof verified; navigating main window to {backend_url}"
+                    ),
+                );
+                navigate_main_to_backend(&app, &backend_url);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        HEALTH_WATCHER_ACTIVE.store(false, Ordering::SeqCst);
+    });
+}
+
+#[tauri::command]
+fn get_desktop_bootstrap(
+    window: tauri::WebviewWindow,
+    supervisor: State<'_, Arc<ServiceSupervisor>>,
+) -> Result<DesktopBootstrap, String> {
+    let current_url = window.url().ok().map(|u| u.to_string());
+    validate_bootstrap_window_and_origin(
+        window.label(),
+        current_url.as_deref(),
+        supervisor.backend_port(),
+    )?;
+    Ok(supervisor.desktop_bootstrap())
+}
+
+#[tauri::command]
+async fn get_startup_status(
+    supervisor: State<'_, Arc<ServiceSupervisor>>,
+) -> Result<StartupSnapshot, String> {
+    let sup = Arc::clone(supervisor.inner());
+    tauri::async_runtime::spawn_blocking(move || sup.snapshot())
+        .await
+        .map_err(|err| format!("Failed to capture startup status: {err}"))
+}
+
+#[tauri::command]
+fn retry_services(app: AppHandle, supervisor: State<'_, Arc<ServiceSupervisor>>) {
+    let sup = Arc::clone(supervisor.inner());
+    if !sup.try_begin_restart() {
+        return;
+    }
+    std::thread::spawn(move || {
+        sup.restart_all();
+        spawn_health_watcher(app, Arc::clone(&sup));
+        sup.finish_restart();
+    });
+}
+
+#[tauri::command]
+fn open_logs_folder(supervisor: State<'_, Arc<ServiceSupervisor>>) {
+    open_folder_in_explorer(&supervisor.logs_dir());
+}
+
+#[tauri::command]
+fn set_window_theme(window: tauri::WebviewWindow, dark: bool) -> Result<(), String> {
+    validate_window_theme_caller(window.label())?;
+    apply_native_titlebar_theme(&window, dark);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_desktop_active_work(
+    window: tauri::WebviewWindow,
+    power: State<'_, Arc<PowerManager>>,
+    active_streams: u32,
+    tts_playing: bool,
+) -> Result<(), String> {
+    validate_active_work_caller(window.label())?;
+    power.set_active_work(&window, active_streams, tts_playing);
+    Ok(())
+}
+
+#[tauri::command]
+async fn export_pdf_from_html(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    supervisor: State<'_, Arc<ServiceSupervisor>>,
+    html: String,
+    suggested_filename: String,
+    output_path: Option<String>,
+    a4_paper: Option<bool>,
+) -> Result<String, String> {
+    pdf_export::validate_pdf_export_caller(window.label())?;
+    let target_path =
+        pdf_export::resolve_pdf_output_path(&suggested_filename, output_path.as_deref())?;
+    let saved = pdf_export::export_html_to_pdf(
+        &app,
+        &supervisor.opensolen_root(),
+        &html,
+        &target_path,
+        a4_paper.unwrap_or(true),
+    )
+    .await?;
+    Ok(saved.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn get_update_capabilities(window: tauri::WebviewWindow) -> Result<UpdateCapabilities, String> {
+    validate_updater_caller(window.label())?;
+    Ok(current_update_capabilities())
+}
+
+/// Formats the native error dialog message shown when the Microsoft Edge WebView2
+/// Evergreen Runtime is missing or corrupted on Windows.
+pub fn format_webview2_repair_message(error_detail: &str) -> String {
+    let app_name = &crate::brand::brand().display_name;
+    format!(
+        "{app_name} requires the Microsoft Edge WebView2 Runtime, which appears to be missing or corrupted.\n\n\
+To fix this, open Windows Settings -> Installed Apps -> Microsoft Edge WebView2 Runtime -> Modify -> Repair, then relaunch {app_name}.\n\n\
+Technical detail: {error_detail}"
+    )
+}
+
+/// Preflight check verifying Microsoft Edge WebView2 Evergreen Runtime is installed and readable
+/// before creating the Tauri window on Windows.
+#[cfg(windows)]
+pub fn check_webview2_evergreen_preflight() -> Result<String, String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
+    use windows_core::{PCWSTR, PWSTR};
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+
+    let mut version_ptr = PWSTR::null();
+    let hr = unsafe {
+        GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version_ptr)
+    };
+    if let Err(err) = hr {
+        return Err(format!(
+            "GetAvailableCoreWebView2BrowserVersionString failed: {err} (0x{:08X})",
+            err.code().0 as u32
+        ));
+    }
+    if version_ptr.is_null() {
+        return Err("WebView2 runtime returned a null version string.".to_string());
+    }
+    let version = unsafe {
+        let text = version_ptr
+            .to_string()
+            .unwrap_or_else(|_| String::new());
+        CoTaskMemFree(version_ptr.0 as *const std::ffi::c_void);
+        text
+    };
+    if version.trim().is_empty() {
+        return Err("WebView2 runtime returned an empty version string.".to_string());
+    }
+    Ok(version)
+}
+
+#[cfg(not(windows))]
+pub fn check_webview2_evergreen_preflight() -> Result<String, String> {
+    Ok("non-windows".to_string())
+}
+
+#[cfg(windows)]
+fn show_native_error_dialog(title: &str, message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let wide_title: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+    let wide_msg: Vec<u16> = OsStr::new(message).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide_msg.as_ptr(),
+            wide_title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_native_error_dialog(_title: &str, _message: &str) {}
+
+fn ensure_webview2_evergreen_or_exit(opensolen_root: &std::path::Path) {
+    match check_webview2_evergreen_preflight() {
+        Ok(version) => {
+            append_desktop_log(
+                opensolen_root,
+                &format!("WebView2 Evergreen preflight passed (version={version})."),
+            );
+        }
+        Err(err) => {
+            let message = format_webview2_repair_message(&err);
+            append_desktop_log(
+                opensolen_root,
+                &format!("FATAL: WebView2 Evergreen preflight failed: {err}"),
+            );
+            let title = format!("{} — WebView2 Runtime Required", crate::brand::brand().display_name);
+            show_native_error_dialog(&title, &message);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Result<()> {
+    let app_name = &crate::brand::brand().display_name;
+    let toggle_label = format!("Show / Hide {app_name} (Ctrl+Shift+V)");
+    let toggle_item = MenuItem::with_id(
+        app,
+        MENU_TOGGLE,
+        &toggle_label,
+        true,
+        None::<&str>,
+    )?;
+    let open_browser_item =
+        MenuItem::with_id(app, MENU_OPEN_BROWSER, "Open in Browser", true, None::<&str>)?;
+    let restart_item =
+        MenuItem::with_id(app, MENU_RESTART, "Restart Services", true, None::<&str>)?;
+
+    let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+    let autostart_item = CheckMenuItem::with_id(
+        app,
+        MENU_AUTOSTART,
+        "Start with Windows",
+        true,
+        autostart_enabled,
+        None::<&str>,
+    )?;
+    let logs_item =
+        MenuItem::with_id(app, MENU_OPEN_LOGS, "Open Logs Folder", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_label = format!("Quit {app_name}");
+    let quit_item = MenuItem::with_id(app, MENU_QUIT, &quit_label, true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &toggle_item,
+            &open_browser_item,
+            &restart_item,
+            &autostart_item,
+            &logs_item,
+            &separator,
+            &quit_item,
+        ],
+    )?;
+
+    let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
+    let autostart_item_handle = autostart_item.clone();
+
+    let tooltip = format!("{app_name} — Local AI Assistant (Ctrl+Shift+V)");
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon(icon)
+        .tooltip(&tooltip)
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_main_window(tray.app_handle());
+            }
+        })
+        .on_menu_event(move |app_handle, event| match event.id().as_ref() {
+            MENU_TOGGLE => toggle_main_window(app_handle),
+            MENU_OPEN_BROWSER => open_in_default_browser(&supervisor.backend_url()),
+            MENU_RESTART => {
+                let sup = Arc::clone(&supervisor);
+                if !sup.try_begin_restart() {
+                    return;
+                }
+                let handle = app_handle.clone();
+                std::thread::spawn(move || {
+                    sup.restart_all();
+                    // Wait for backend HMAC health proof to succeed, then reload main window cleanly.
+                    for _ in 0..60 {
+                        if sup.is_backend_ready_now() {
+                            navigate_main_to_backend(&handle, &sup.backend_url());
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    sup.finish_restart();
+                });
+            }
+            MENU_AUTOSTART => {
+                let currently_enabled = app_handle.autolaunch().is_enabled().unwrap_or(false);
+                let res = if currently_enabled {
+                    app_handle.autolaunch().disable()
+                } else {
+                    app_handle.autolaunch().enable()
+                };
+                if let Err(err) = res {
+                    append_desktop_log(
+                        &supervisor.opensolen_root(),
+                        &format!("WARN: failed to toggle Start with Windows: {err}"),
+                    );
+                }
+                let updated = app_handle.autolaunch().is_enabled().unwrap_or(false);
+                let _ = autostart_item_handle.set_checked(updated);
+            }
+            MENU_OPEN_LOGS => open_folder_in_explorer(&supervisor.logs_dir()),
+            MENU_QUIT => {
+                let sup = Arc::clone(&supervisor);
+                let handle = app_handle.clone();
+                std::thread::spawn(move || {
+                    append_desktop_log(&sup.opensolen_root(), "Quit OpenSolen requested from tray.");
+                    sup.shutdown();
+                    handle.exit(0);
+                });
+            }
+            _ => {}
+        })
+        .build(app)?;
+
+    Ok(())
+}
+
+fn register_global_hotkey(app: &tauri::App, root: &std::path::Path) {
+    let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyV);
+    if let Err(err) = app.global_shortcut().on_shortcut(shortcut, |app_handle, _s, event| {
+        if event.state() == ShortcutState::Pressed {
+            toggle_main_window(app_handle);
+        }
+    }) {
+        append_desktop_log(
+            root,
+            &format!(
+                "WARN: could not register global hotkey Ctrl+Shift+V (possibly claimed by another app): {err}. Continuing normally."
+            ),
+        );
+    } else {
+        append_desktop_log(root, "Registered global hotkey Ctrl+Shift+V.");
+    }
+}
+
+pub fn run() {
+    let opensolen_root = resolve_opensolen_root();
+    ensure_webview2_evergreen_or_exit(&opensolen_root);
+
+    let supervisor = Arc::new(ServiceSupervisor::new(opensolen_root.clone()));
+    let power_manager = Arc::new(PowerManager::new(opensolen_root.clone()));
+    let supervisor_for_setup = Arc::clone(&supervisor);
+    let supervisor_for_exit = Arc::clone(&supervisor);
+
+    let app = tauri::Builder::default()
+        .manage(Arc::clone(&supervisor))
+        .manage(Arc::clone(&power_manager))
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            reveal_main_window(app);
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            get_desktop_bootstrap,
+            get_startup_status,
+            retry_services,
+            open_logs_folder,
+            set_window_theme,
+            set_desktop_active_work,
+            export_pdf_from_html,
+            get_update_capabilities
+        ])
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            let app_handle = window.app_handle();
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    if let Some(power) = app_handle.try_state::<Arc<PowerManager>>() {
+                        if let Some(main_win) = app_handle.get_webview_window("main") {
+                            power.on_hidden_to_tray(&main_win);
+                        }
+                    }
+                }
+                WindowEvent::Focused(focused) => {
+                    if let Some(power) = app_handle.try_state::<Arc<PowerManager>>() {
+                        if *focused {
+                            if let Some(main_win) = app_handle.get_webview_window("main") {
+                                power.on_focused(&main_win);
+                            }
+                        } else {
+                            power.on_unfocused(app_handle.clone());
+                        }
+                    }
+                }
+                WindowEvent::Resized(_) => {
+                    if window.is_minimized().unwrap_or(false) {
+                        if let Some(power) = app_handle.try_state::<Arc<PowerManager>>() {
+                            if let Some(main_win) = app_handle.get_webview_window("main") {
+                                power.on_hidden_to_tray(&main_win);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        })
+        .setup(move |app| {
+            // Apply Atelier Clay dark native Win32 titlebar immediately on startup
+            // before first paint so there is zero white titlebar flash.
+            if let Some(main_win) = app.get_webview_window("main") {
+                apply_native_titlebar_theme(&main_win, true);
+            }
+
+            setup_tray(app, Arc::clone(&supervisor_for_setup))?;
+            register_global_hotkey(app, &supervisor_for_setup.opensolen_root());
+
+            // Register Windows sleep/hibernate resume listener to recycle HTTP pools & wake APScheduler.
+            if let Some(resume_handle) = register_suspend_resume_notification(Arc::clone(&supervisor_for_setup)) {
+                app.manage::<SuspendResumeHandle>(resume_handle);
+            }
+
+            // Boot background services concurrently on Tokio off the UI thread so the splash
+            // appears instantly while Router (:3001) and Backend spawn in parallel.
+            let sup = Arc::clone(&supervisor_for_setup);
+            let app_handle = app.handle().clone();
+            spawn_health_watcher(app_handle, Arc::clone(&sup));
+            tauri::async_runtime::spawn(async move {
+                sup.start_all_parallel().await;
+            });
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building OpenSolen Desktop application");
+
+    app.run(move |_app_handle, event| {
+        if let RunEvent::Exit = event {
+            supervisor_for_exit.shutdown();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_bootstrap_guard_enforces_main_label_and_trusted_origin() {
+        let tauri_http = format!("{}://{}/", "http", "tauri.localhost");
+        let tauri_https = format!("{}://{}/", "https", "tauri.localhost");
+        let loopback_ok = format!("{}://127.0.0.1:18080/", "http");
+        let loopback_wrong_port = format!("{}://127.0.0.1:9999/", "http");
+        let evil_origin = format!("{}://evil.example/", "https");
+
+        assert!(validate_bootstrap_window_and_origin("main", Some(&tauri_http), 18080).is_ok());
+        assert!(validate_bootstrap_window_and_origin("main", Some(&tauri_https), 18080).is_ok());
+        assert!(validate_bootstrap_window_and_origin("main", Some(&loopback_ok), 18080).is_ok());
+
+        // Non-main window labels must be rejected even on bundled origin
+        assert!(validate_bootstrap_window_and_origin("preview", Some(&tauri_http), 18080).is_err());
+        assert!(validate_bootstrap_window_and_origin("iframe", Some(&loopback_ok), 18080).is_err());
+
+        // Untrusted origin or mismatched port must be rejected even for main label
+        assert!(validate_bootstrap_window_and_origin("main", Some(&evil_origin), 18080).is_err());
+        assert!(validate_bootstrap_window_and_origin("main", Some(&loopback_wrong_port), 18080).is_err());
+        assert!(validate_bootstrap_window_and_origin("main", None, 18080).is_err());
+    }
+
+    #[test]
+    fn set_window_theme_guard_rejects_non_main_window() {
+        assert!(validate_window_theme_caller("main").is_ok());
+        assert!(validate_window_theme_caller("preview").is_err());
+        assert!(validate_window_theme_caller("popup").is_err());
+        assert!(validate_window_theme_caller("").is_err());
+    }
+}

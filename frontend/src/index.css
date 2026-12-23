@@ -1,0 +1,394 @@
+@import './styles/fonts.css';
+@import './styles/tokens.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --opensolen-ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  height: 100dvh;
+  margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background-color: var(--bg-l0);
+  color: var(--text-primary);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.opensolen-composer-safe {
+  padding-bottom: max(1.25rem, env(safe-area-inset-bottom));
+}
+
+body {
+  font-family: var(--font-sans);
+}
+
+code,
+pre {
+  font-family: var(--font-mono);
+}
+
+@keyframes opensolenPulse {
+  0%,
+  100% {
+    filter: drop-shadow(0 0 6px var(--accent-tint));
+    transform: scale(1);
+  }
+  50% {
+    filter: drop-shadow(0 0 14px var(--accent-fill));
+    transform: scale(1.04);
+  }
+}
+
+.opensolen-thinking-pulse {
+  animation: opensolenPulse 2.2s ease-in-out infinite;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fadeIn {
+  animation: fadeIn 0.22s var(--opensolen-ease) forwards;
+}
+
+@keyframes opensolenFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.opensolen-fade-in {
+  animation: opensolenFadeIn 200ms var(--opensolen-ease) both;
+}
+
+@keyframes opensolenBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.opensolen-backdrop-in {
+  animation: opensolenBackdropIn 160ms ease-out both;
+}
+
+@keyframes opensolenSlideInRight {
+  from {
+    opacity: 0;
+    transform: translate3d(24px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.opensolen-slide-in-right {
+  animation: opensolenSlideInRight 220ms var(--opensolen-ease) both;
+  will-change: transform, opacity;
+}
+
+@keyframes opensolenScaleIn {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.opensolen-scale-in {
+  animation: opensolenScaleIn 180ms var(--opensolen-ease) both;
+  will-change: transform, opacity;
+}
+
+@keyframes opensolenMessageEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.opensolen-message-enter {
+  animation: opensolenMessageEnter 200ms var(--opensolen-ease) both;
+}
+
+.opensolen-card-hover {
+  transition:
+    transform 180ms var(--opensolen-ease),
+    border-color 180ms ease,
+    background-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.opensolen-card-hover:hover {
+  transform: translateY(-2px);
+}
+
+.opensolen-collapsible {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 200ms var(--opensolen-ease),
+    opacity 180ms ease;
+}
+
+.opensolen-collapsible[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.opensolen-collapsible-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.opensolen-scrollbar {
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-subtle) transparent;
+}
+
+.opensolen-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.opensolen-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.opensolen-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border-radius: 9999px;
+}
+
+.opensolen-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--border-interactive);
+}
+
+/* KaTeX math rendering: always LTR even inside RTL Persian/Arabic paragraphs */
+.opensolen-markdown .katex {
+  direction: ltr;
+  unicode-bidi: isolate;
+  font-size: 1.03em;
+}
+
+.opensolen-markdown .katex-display {
+  direction: ltr;
+  unicode-bidi: isolate;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.65rem 0.75rem;
+  margin: 0.75rem 0;
+  border-radius: 0.75rem;
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+}
+
+/* M3.3: Shiki transparent background so var(--bg-code) owns the code well */
+.shiki,
+pre.shiki,
+.shiki pre,
+.shiki code {
+  background-color: transparent !important;
+  font-family: var(--font-mono);
+}
+
+.shiki-wrap pre,
+.shiki-wrap code {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* M3.3: Outer-shell composer focus halo (zero inner textarea box) */
+.composer-shell {
+  background-color: var(--bg-l2);
+  border-color: var(--border-subtle);
+  transition:
+    border-color 160ms ease,
+    box-shadow 160ms ease,
+    background-color 160ms ease;
+}
+
+.composer-shell:focus-within {
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus-ring) 22%, transparent);
+}
+
+/* M3.3: Dual reading column width (740px prose / 880px wide blocks; 820px / 960px Compact) */
+.opensolen-prose-column {
+  width: 100%;
+  max-width: var(--prose-max-width, 740px);
+  margin-inline: auto;
+}
+
+.opensolen-wide-block {
+  width: 100%;
+}
+
+@media (min-width: 1024px) {
+  .opensolen-chat-viewport:not([data-artifact-open='true']) .opensolen-wide-block {
+    max-width: var(--wide-max-width, 880px);
+  }
+}
+
+/* M3.3: Gap-free pre-streaming loading shimmer */
+@keyframes opensolenShimmerPulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.opensolen-shimmer-text {
+  animation: opensolenShimmerPulse 1.5s ease-in-out infinite;
+}
+
+/* M3.4: BiDi LTR Isolation & Line-Aware Composer (SPEC_03 §5) */
+.opensolen-ltr-isolate {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.composer-textarea {
+  unicode-bidi: plaintext;
+}
+
+/* M3.4: Persian / RTL Cursive Script Safety (letter-spacing: 0, hyphens: none, zero opacity < 1) */
+.opensolen-markdown [dir='rtl'] {
+  letter-spacing: 0;
+  hyphens: none;
+}
+
+.opensolen-markdown p[dir='rtl'],
+.opensolen-markdown li[dir='rtl'],
+.opensolen-markdown blockquote[dir='rtl'],
+.opensolen-markdown td[dir='rtl'],
+.opensolen-markdown th[dir='rtl'] {
+  line-height: 1.8;
+}
+
+.opensolen-markdown h1[dir='rtl'],
+.opensolen-markdown h2[dir='rtl'],
+.opensolen-markdown h3[dir='rtl'],
+.opensolen-markdown h4[dir='rtl'],
+.opensolen-markdown h5[dir='rtl'],
+.opensolen-markdown h6[dir='rtl'] {
+  line-height: 1.4;
+}
+
+/* M3.4: WCAG 2.2 SC 2.4.11 Focus Not Obscured & SC 2.5.8 Target Size */
+.opensolen-chat-viewport {
+  scroll-padding-top: 64px;
+  scroll-padding-bottom: 128px;
+}
+
+button,
+[role='button'] {
+  min-width: 24px;
+  min-height: 24px;
+}
+
+@media (max-width: 639px) {
+  .composer-shell button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .composer-textarea {
+    font-size: 16px;
+  }
+}
+
+/* M3.4: Windows High Contrast / Forced Colors safety layer */
+@media (forced-colors: active) {
+  .composer-shell,
+  .opensolen-wide-block,
+  [role='dialog'],
+  [role='alertdialog'],
+  [role='menu'],
+  [role='listbox'],
+  [data-testid='external-image-chip'],
+  [data-testid='memory-updated-strip'] > span,
+  [data-testid='terminal-isolation-badge'] {
+    border: 1px solid CanvasText !important;
+    forced-color-adjust: auto;
+  }
+
+  .opensolen-approval-card,
+  [data-opensolen-approval-pending='true'] {
+    border: 2px solid Highlight !important;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition: none !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .opensolen-shimmer-text {
+    opacity: 1 !important;
+  }
+
+  .opensolen-thinking-pulse {
+    filter: none !important;
+    transform: none !important;
+  }
+
+  .opensolen-card-hover:hover {
+    transform: none !important;
+  }
+}

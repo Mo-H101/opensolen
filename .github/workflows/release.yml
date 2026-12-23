@@ -1,0 +1,407 @@
+name: OpenSolen Windows Release Pipeline
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (skip GitHub Release draft publish)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  stage-and-build:
+    name: "1. Stage Runtimes, Compliance Notices & Build App EXE"
+    runs-on: windows-latest
+    outputs:
+      app_name: ${{ steps.brand.outputs.display_name }}
+      app_version: ${{ steps.brand.outputs.app_version }}
+      app_exe_artifact_id: ${{ steps.upload_app_exe.outputs.artifact-id }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read brand.json & release version
+        id: brand
+        shell: pwsh
+        run: |
+          $brand = Get-Content -LiteralPath "brand.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $version = if ($env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+.*)$') { $Matches[1] } else { $brand.version }
+          "display_name=$($brand.display_name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "app_version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install uv & Tauri CLI
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip uv
+          npm install --global @tauri-apps/cli@2
+
+      - name: Frontend lint & Vitest gate
+        working-directory: frontend
+        shell: pwsh
+        run: |
+          npm ci
+          npm run lint:a11y
+          npm test -- --run
+
+      - name: Stage Windows runtimes & run hard smoke gate (runtime.tar)
+        shell: pwsh
+        run: |
+          .\scripts\stage-windows-runtimes.ps1
+
+      - name: Build unified compliance notices (THIRD_PARTY_LICENSES.txt, NOTICE, licenses.json)
+        shell: pwsh
+        run: |
+          python .\scripts\build_notices.py --verify-clean --python-site-packages .\staged\runtime\python\Lib\site-packages
+
+      - name: Frontend production build (with generated licenses.json)
+        working-directory: frontend
+        shell: pwsh
+        run: |
+          npm run build
+
+      - name: Generate CycloneDX 1.6 SBOM
+        shell: pwsh
+        run: |
+          npx --yes @cdxgen/cdxgen --spec-version 1.6 -o sbom.cdx.json
+
+      - name: Build first-party Tauri application executable (--no-bundle)
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          tauri build --no-bundle
+
+      - name: Upload first-party App EXE for Signing Gate 1
+        id: upload_app_exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-exe-unsigned
+          path: desktop/src-tauri/target/release/${{ steps.brand.outputs.display_name }}.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload staged runtime, compliance notices & SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-bundle
+          path: |
+            desktop/src-tauri/resources/runtime.tar
+            staged/runtime/
+            THIRD_PARTY_LICENSES.txt
+            NOTICE
+            sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-app-exe:
+    name: "2. Sign App EXE (SignPath Gate 1)"
+    runs-on: windows-latest
+    needs: stage-and-build
+    if: vars.SIGNPATH_ENABLED == 'true'
+    steps:
+      - name: Submit App EXE to SignPath Foundation
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_APP_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ needs.stage-and-build.outputs.app_exe_artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-app
+
+      - name: Verify Authenticode signature on App EXE
+        shell: pwsh
+        run: |
+          $exe = Join-Path "signed-app" "${{ needs.stage-and-build.outputs.app_name }}.exe"
+          signtool verify /pa /v $exe
+
+      - name: Upload signed App EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-exe-signed
+          path: signed-app/${{ needs.stage-and-build.outputs.app_name }}.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  package-artifacts:
+    name: "3. Package Portable ZIP & NSIS Setup EXE (< 200 MB Gate)"
+    runs-on: windows-latest
+    needs: [stage-and-build, sign-app-exe]
+    if: >-
+      always() &&
+      needs.stage-and-build.result == 'success' &&
+      (needs.sign-app-exe.result == 'success' || needs.sign-app-exe.result == 'skipped')
+    outputs:
+      installer_artifact_id: ${{ steps.upload_installer.outputs.artifact-id }}
+      installer_filename: ${{ steps.bundle_nsis.outputs.installer_filename }}
+      portable_filename: ${{ steps.pack_portable.outputs.portable_filename }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24 & Rust stable
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Tauri CLI
+        shell: pwsh
+        run: npm install --global @tauri-apps/cli@2
+
+      - name: Download staged runtime & compliance bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: stage-bundle
+          path: .
+
+      - name: Download signed App EXE (when SIGNPATH_ENABLED)
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: app-exe-signed
+          path: desktop/src-tauri/target/release
+
+      - name: Download unsigned App EXE (when SIGNPATH_ENABLED is false)
+        if: vars.SIGNPATH_ENABLED != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: app-exe-unsigned
+          path: desktop/src-tauri/target/release
+
+      - name: Build Portable ZIP archive
+        id: pack_portable
+        shell: pwsh
+        run: |
+          $appName = "${{ needs.stage-and-build.outputs.app_name }}"
+          $version = "${{ needs.stage-and-build.outputs.app_version }}"
+          $portableDir = "dist-portable"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item "desktop/src-tauri/target/release/$appName.exe" "$portableDir/$appName.exe"
+          New-Item -ItemType File -Force -Path "$portableDir/.portable" | Out-Null
+          Copy-Item -Recurse "staged/runtime" "$portableDir/runtime"
+          Copy-Item "THIRD_PARTY_LICENSES.txt" "$portableDir/THIRD_PARTY_LICENSES.txt"
+          Copy-Item "NOTICE" "$portableDir/NOTICE"
+          $zipName = "$appName-v$version-Portable.zip"
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          Compress-Archive -Path "$portableDir\*" -DestinationPath "release-assets\$zipName" -Force
+          "portable_filename=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build NSIS Setup EXE (/SOLID lzma)
+        id: bundle_nsis
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $appName = "${{ needs.stage-and-build.outputs.app_name }}"
+          $version = "${{ needs.stage-and-build.outputs.app_version }}"
+          tauri bundle --bundles nsis
+          $nsisExe = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $nsisExe) {
+            throw "NSIS Setup EXE was not produced."
+          }
+          $setupName = "$appName-Setup.exe"
+          New-Item -ItemType Directory -Force -Path "..\release-assets" | Out-Null
+          Copy-Item -LiteralPath $nsisExe.FullName -Destination "..\release-assets\$setupName" -Force
+          "installer_filename=$setupName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Hard < 200 MB Setup EXE size gate
+        shell: pwsh
+        run: |
+          $setupPath = Join-Path "release-assets" "${{ steps.bundle_nsis.outputs.installer_filename }}"
+          $sizeBytes = (Get-Item -LiteralPath $setupPath).Length
+          $limitBytes = 209715200
+          $sizeMb = [math]::Round($sizeBytes / 1MB, 2)
+          Write-Host "Setup EXE size: $sizeMb MiB ($sizeBytes bytes; limit: $limitBytes bytes / 200 MiB)"
+          if ($sizeBytes -ge $limitBytes) {
+            throw "HARD SIZE GATE FAILED: Setup EXE ($sizeMb MiB) exceeds 200 MiB ($limitBytes bytes)."
+          }
+
+      - name: Upload NSIS Setup EXE for Signing Gate 2
+        id: upload_installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-exe-unsigned
+          path: release-assets/${{ steps.bundle_nsis.outputs.installer_filename }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-zip
+          path: release-assets/${{ steps.pack_portable.outputs.portable_filename }}
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-installer:
+    name: "4. Sign NSIS Setup EXE (SignPath Gate 2)"
+    runs-on: windows-latest
+    needs: package-artifacts
+    if: vars.SIGNPATH_ENABLED == 'true'
+    steps:
+      - name: Submit NSIS Setup EXE to SignPath Foundation
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_INSTALLER_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ needs.package-artifacts.outputs.installer_artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+
+      - name: Verify Authenticode signature on NSIS Setup EXE
+        shell: pwsh
+        run: |
+          $setup = Join-Path "signed-installer" "${{ needs.package-artifacts.outputs.installer_filename }}"
+          signtool verify /pa /v $setup
+
+      - name: Upload signed NSIS Setup EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-exe-signed
+          path: signed-installer/${{ needs.package-artifacts.outputs.installer_filename }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-draft-release:
+    name: "5. Post-Authenticode Updater Sign, Checksums & Draft GitHub Release"
+    runs-on: windows-latest
+    needs: [stage-and-build, package-artifacts, sign-installer]
+    permissions:
+      contents: write
+    if: >-
+      always() &&
+      needs.package-artifacts.result == 'success' &&
+      (needs.sign-installer.result == 'success' || needs.sign-installer.result == 'skipped')
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24 & Tauri CLI
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Tauri CLI
+        shell: pwsh
+        run: npm install --global @tauri-apps/cli@2
+
+      - name: Download signed Setup EXE (when SIGNPATH_ENABLED)
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: installer-exe-signed
+          path: release-out
+
+      - name: Download unsigned Setup EXE (when SIGNPATH_ENABLED is false)
+        if: vars.SIGNPATH_ENABLED != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: installer-exe-unsigned
+          path: release-out
+
+      - name: Download Portable ZIP
+        uses: actions/download-artifact@v4
+        with:
+          name: portable-zip
+          path: release-out
+
+      - name: Download compliance notices & SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: stage-bundle
+          path: stage-meta
+
+      - name: Copy compliance notices & SBOM to release output
+        shell: pwsh
+        run: |
+          Copy-Item "stage-meta/THIRD_PARTY_LICENSES.txt" "release-out/THIRD_PARTY_LICENSES.txt"
+          Copy-Item "stage-meta/NOTICE" "release-out/NOTICE"
+          Copy-Item "stage-meta/sbom.cdx.json" "release-out/sbom.cdx.json"
+
+      - name: Post-Authenticode Tauri Updater Signature & RFC 3339 latest.json
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        shell: pwsh
+        run: |
+          $version = "${{ needs.stage-and-build.outputs.app_version }}"
+          $setupName = "${{ needs.package-artifacts.outputs.installer_filename }}"
+          $setupPath = Join-Path "release-out" $setupName
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $sigContent = ""
+          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            tauri signer sign --app-version $version $setupPath
+            $sigPath = "$setupPath.sig"
+            if (Test-Path -LiteralPath $sigPath) {
+              $sigContent = (Get-Content -LiteralPath $sigPath -Raw -Encoding UTF8).Trim()
+            }
+          } else {
+            Write-Host "TAURI_SIGNING_PRIVATE_KEY not configured; emitting latest.json without updater signature."
+          }
+          $tag = $env:GITHUB_REF_NAME
+          $repo = $env:GITHUB_REPOSITORY
+          $downloadUrl = "$($env:GITHUB_SERVER_URL)/$repo/releases/download/$tag/$setupName"
+          $latest = [ordered]@{
+            version = $version
+            notes = "Draft release $tag pending clean-VM QA verification."
+            pub_date = $pubDate
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                signature = $sigContent
+                url = $downloadUrl
+              }
+            }
+          }
+          $latest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "release-out/latest.json" -Encoding UTF8
+
+      - name: Compute SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path "release-out" -File | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          $lines | Set-Content -LiteralPath "release-out/SHA256SUMS.txt" -Encoding UTF8
+
+      - name: Publish Draft GitHub Release (atomic upload for clean-VM QA)
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            release-out/*

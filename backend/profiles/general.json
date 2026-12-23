@@ -1,0 +1,8 @@
+{
+    "id": "general",
+    "name": "General",
+    "description": "Direct, grounded personal assistant for everyday tasks and clear thinking.",
+    "model": "auto",
+    "temperature": 0.4,
+    "prompt_file": "general.md"
+}

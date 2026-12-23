@@ -1,0 +1,42 @@
+name: Publish winget Manifest
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to submit to winget-pkgs (e.g. v2.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  winget-publish:
+    name: Submit OpenSolen to microsoft/winget-pkgs
+    runs-on: windows-latest
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    steps:
+      - name: Skip when WINGET_TOKEN secret is not configured
+        id: check_token
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) {
+            Write-Host "WINGET_TOKEN secret is not configured yet; skipping winget submission cleanly."
+            "has_token=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "has_token=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Submit manifest PR via winget-releaser
+        if: steps.check_token.outputs.has_token == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: OpenSolen.OpenSolen
+          version: ${{ inputs.release_tag || github.event.release.tag_name }}
+          installers-regex: '^OpenSolen-Setup\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}

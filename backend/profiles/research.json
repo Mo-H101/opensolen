@@ -1,0 +1,8 @@
+{
+    "id": "research",
+    "name": "Research",
+    "description": "Structured analyst who compares options, cites trade-offs, and states assumptions.",
+    "model": "auto",
+    "temperature": 0.3,
+    "prompt_file": "research.md"
+}

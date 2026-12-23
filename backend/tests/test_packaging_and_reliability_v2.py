@@ -216,3 +216,48 @@ def test_verify_staged_runtime_script_passes_with_allow_dev_sqlite():
         assert mod in payload["native_imports"]["imported"]
     assert payload["wheel_license_gate"]["passed"] is True
     assert payload["wheel_license_gate"]["violations"] == []
+
+
+def test_stage_windows_runtimes_dry_run_passes_on_clean_checkout_without_router(tmp_path: Path):
+    """Simulates a fresh CI checkout where gitignored router/freellmapi/ is absent."""
+    import re
+    import shutil
+
+    stage_script = REPO_ROOT / "scripts" / "stage-windows-runtimes.ps1"
+    assert stage_script.is_file()
+    script_text = stage_script.read_text(encoding="utf-8")
+
+    sha_match = re.search(r'\$RouterCommitSha\s*=\s*"([0-9a-f]{40})"', script_text)
+    assert sha_match is not None, "stage-windows-runtimes.ps1 must pin a 40-char FreeLLMAPI commit SHA"
+
+    if sys.platform != "win32":
+        pytest.skip("PowerShell staging dry-run test requires Windows")
+
+    # Copy only git-tracked source inputs required by stage-windows-runtimes.ps1 (no router/freellmapi/)
+    (tmp_path / "scripts").mkdir(parents=True)
+    (tmp_path / "backend").mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "brand.json", tmp_path / "brand.json")
+    shutil.copy2(REPO_ROOT / "backend" / "pyproject.toml", tmp_path / "backend" / "pyproject.toml")
+    shutil.copy2(stage_script, tmp_path / "scripts" / "stage-windows-runtimes.ps1")
+    shutil.copy2(VERIFY_STAGED_SCRIPT, tmp_path / "scripts" / "verify-staged-runtime.py")
+    shutil.copy2(REPO_ROOT / "scripts" / "check_python_wheels.py", tmp_path / "scripts" / "check_python_wheels.py")
+
+    proc = subprocess.run(
+        [
+            "powershell",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(tmp_path / "scripts" / "stage-windows-runtimes.ps1"),
+            "-DryRun",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert proc.returncode == 0, (
+        f"stage-windows-runtimes.ps1 -DryRun failed on clean checkout:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert sha_match.group(1) in proc.stdout
+    assert "DryRun preflight PASSED." in proc.stdout

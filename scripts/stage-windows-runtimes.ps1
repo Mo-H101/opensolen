@@ -33,7 +33,9 @@ param(
     [string]$NodeVersion = "24.14.0",
     [string]$NodeExeSha256 = "",
     [string]$NodeDownloadHost = "nodejs.org",
-    [string]$RequirementsLock = ""
+    [string]$RequirementsLock = "",
+    [string]$RouterRepoUrl = "https://github.com/tashfeenahmed/freellmapi.git",
+    [string]$RouterCommitSha = "d480802af27cebfd7cbeb28f7800422f1b38d7ad"
 )
 
 Set-StrictMode -Version Latest
@@ -67,7 +69,8 @@ $SystemTarExe      = Join-Path $env:WINDIR "System32\tar.exe"
 $VerifyGateScript  = Join-Path $ScriptDir "verify-staged-runtime.py"
 $WheelGateScript   = Join-Path $ScriptDir "check_python_wheels.py"
 $BackendPyproject  = Join-Path $RepoRoot "backend\pyproject.toml"
-$RouterServerDir   = Join-Path $RepoRoot "router\freellmapi\server"
+$RouterRootDir     = Join-Path $RepoRoot "router\freellmapi"
+$RouterServerDir   = Join-Path $RouterRootDir "server"
 $RouterPackageJson = Join-Path $RouterServerDir "package.json"
 
 $RequiredCrtDlls = @(
@@ -236,10 +239,22 @@ Write-StageLog "Product : $($Brand.display_name) ($($Brand.slug)) | Bundle ID: $
 Write-StageLog "Mode    : DryRun=$DryRun | SkipDownload=$SkipDownload" "White"
 Write-StageLog "Output  : $RuntimeRoot -> $TarOutputPath" "White"
 
-foreach ($reqPath in @($BackendPyproject, $RouterPackageJson, $VerifyGateScript, $WheelGateScript)) {
+foreach ($reqPath in @($BackendPyproject, $VerifyGateScript, $WheelGateScript)) {
     if (-not (Test-Path -LiteralPath $reqPath)) {
         throw "Required source file missing: $reqPath"
     }
+}
+if (Test-Path -LiteralPath $RouterPackageJson) {
+    Write-StageLog "FreeLLMAPI router source found locally: $RouterServerDir" "Green"
+}
+elseif ($DryRun) {
+    Write-StageLog "INFO: router/freellmapi not present locally; non-DryRun staging will fetch pinned commit $RouterCommitSha from $RouterRepoUrl." "Yellow"
+}
+elseif ($SkipDownload) {
+    throw "Required source file missing: $RouterPackageJson (rerun without -SkipDownload to fetch pinned FreeLLMAPI $RouterCommitSha)."
+}
+else {
+    Write-StageLog "INFO: router/freellmapi not present locally; will fetch pinned commit $RouterCommitSha during staging." "Yellow"
 }
 if (-not (Test-Path -LiteralPath $SystemTarExe)) {
     throw "Windows built-in tar.exe not found at $SystemTarExe"
@@ -267,6 +282,7 @@ if ($DryRun) {
     Write-StageLog "     - Trim bloat while preserving LICENSE*/COPYING*/NOTICE*/AUTHORS*/METADATA" "Gray"
     Write-StageLog "  2. Copy unmodified MSVC CRT DLLs ($($RequiredCrtDlls -join ', ')) beside python.exe (msvcp140.dll >= 14.42)" "Gray"
     Write-StageLog "  3. Stage Node.js v$NodeVersion win-x64/node.exe + LICENSE -> $NodeStageDir" "Gray"
+    Write-StageLog "     - Ensure FreeLLMAPI router (pinned commit $RouterCommitSha) is fetched & built" "Gray"
     Write-StageLog "     - esbuild router.cjs (--external:better-sqlite3 --external:sharp) + copy prebuilt .node addons + LICENSE" "Gray"
     Write-StageLog "     - esbuild mcp/server-filesystem.cjs (@modelcontextprotocol/server-filesystem)" "Gray"
     Write-StageLog "  4. Smoke gate: python.exe -I -s -E scripts/verify-staged-runtime.py (strict SQLite >= 3.53.2 + FTS5 + DEFENSIVE + native imports + 0 wheel violations)" "Gray"
@@ -381,8 +397,61 @@ if (Test-Path -LiteralPath $CachedNodeLicense) {
     Copy-Item -LiteralPath $CachedNodeLicense -Destination (Join-Path $NodeStageDir "LICENSE") -Force
 }
 
+# Ensure pinned FreeLLMAPI Model Router source & server dependencies are available (handles clean CI checkouts)
+if (-not (Test-Path -LiteralPath $RouterPackageJson)) {
+    if ($SkipDownload) {
+        throw "Required source file missing: $RouterPackageJson (rerun without -SkipDownload)."
+    }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        throw "git is required to fetch pinned FreeLLMAPI router ($RouterCommitSha) from $RouterRepoUrl."
+    }
+    Write-StageLog "Fetching pinned FreeLLMAPI router ($RouterCommitSha) from $RouterRepoUrl..."
+    if (Test-Path -LiteralPath $RouterRootDir) {
+        Remove-Item -LiteralPath $RouterRootDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $RouterRootDir -Force | Out-Null
+    & git -C $RouterRootDir init -q
+    if ($LASTEXITCODE -ne 0) { throw "git init failed for FreeLLMAPI router." }
+    & git -C $RouterRootDir remote add origin $RouterRepoUrl
+    if ($LASTEXITCODE -ne 0) { throw "git remote add failed for FreeLLMAPI router." }
+    & git -C $RouterRootDir fetch --depth 1 origin $RouterCommitSha
+    if ($LASTEXITCODE -ne 0) { throw "git fetch failed for FreeLLMAPI commit $RouterCommitSha from $RouterRepoUrl." }
+    & git -C $RouterRootDir checkout --detach -q FETCH_HEAD
+    if ($LASTEXITCODE -ne 0) { throw "git checkout failed for FreeLLMAPI commit $RouterCommitSha." }
+    if (-not (Test-Path -LiteralPath $RouterPackageJson)) {
+        throw "Fetched FreeLLMAPI commit $RouterCommitSha is missing $RouterPackageJson."
+    }
+    Write-StageLog "Fetched FreeLLMAPI router at pinned commit $RouterCommitSha." "Green"
+}
+
+$RouterNodeModules = Join-Path $RouterRootDir "node_modules"
+if (-not (Test-Path -LiteralPath $RouterNodeModules) -and -not (Test-Path -LiteralPath (Join-Path $RouterServerDir "node_modules"))) {
+    Write-StageLog "Installing FreeLLMAPI router server dependencies via npm ci..."
+    Push-Location $RouterRootDir
+    try {
+        & npm ci --workspace=shared --workspace=server --include=optional
+        if ($LASTEXITCODE -ne 0) { throw "npm ci failed for FreeLLMAPI router (exit code $LASTEXITCODE)." }
+    }
+    finally {
+        Pop-Location
+    }
+}
+
 # Bundle FreeLLMAPI Model Router via esbuild (--external native addons better-sqlite3 & sharp)
 $RouterEntry = Join-Path $RouterServerDir "dist\index.js"
+if (-not (Test-Path -LiteralPath $RouterEntry)) {
+    Write-StageLog "Building FreeLLMAPI router server TypeScript (npm run build -w server)..."
+    Push-Location $RouterRootDir
+    try {
+        & npm run build -w server
+        if ($LASTEXITCODE -ne 0) {
+            Write-StageLog "WARN: npm run build -w server exited with $LASTEXITCODE; falling back to src\index.ts." "Yellow"
+        }
+    }
+    finally {
+        Pop-Location
+    }
+}
 if (-not (Test-Path -LiteralPath $RouterEntry)) {
     $RouterEntry = Join-Path $RouterServerDir "src\index.ts"
 }
@@ -398,7 +467,11 @@ Write-StageLog "Bundling FreeLLMAPI router -> $StagedRouterCjs (externalizing be
     "--outfile=$StagedRouterCjs"
 if ($LASTEXITCODE -ne 0) { throw "esbuild failed for FreeLLMAPI router." }
 
-$RouterNodeModules = Join-Path $RepoRoot "router\freellmapi\node_modules"
+$RouterLicenseSrc = Join-Path $RouterRootDir "LICENSE"
+if (Test-Path -LiteralPath $RouterLicenseSrc) {
+    Copy-Item -LiteralPath $RouterLicenseSrc -Destination (Join-Path $RouterStageDir "LICENSE") -Force
+}
+
 if (-not (Test-Path -LiteralPath $RouterNodeModules)) {
     $RouterNodeModules = Join-Path $RouterServerDir "node_modules"
 }

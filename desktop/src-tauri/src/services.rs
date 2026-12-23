@@ -299,13 +299,18 @@ pub fn has_frontend_dist(root: &Path) -> bool {
         .is_file()
 }
 
-/// Build lean Node.js V8 launch flags for FreeLLMAPI Router (M5.2 / SPEC_06 §4).
-pub fn build_node_router_args() -> Vec<String> {
+/// Build lean Node.js V8 launch flags for FreeLLMAPI Router targeting a specific entry script.
+pub fn build_node_router_args_for(entry: &str) -> Vec<String> {
     vec![
         "--max-old-space-size=256".to_string(),
         "--optimize-for-size".to_string(),
-        "server/dist/index.js".to_string(),
+        entry.to_string(),
     ]
+}
+
+/// Build lean Node.js V8 launch flags for FreeLLMAPI Router (M5.2 / SPEC_06 §4).
+pub fn build_node_router_args() -> Vec<String> {
+    build_node_router_args_for("server/dist/index.js")
 }
 
 /// Build lean Python launch flags for OpenSolen FastAPI Backend (M5.2 / SPEC_06 §4).
@@ -338,10 +343,19 @@ pub fn build_service_specs_with_router_token(
 ) -> Vec<ServiceSpec> {
     let logs_dir = logs_dir_for(root);
 
-    // 1. FreeLLMAPI Router (:3001) — locked to 127.0.0.1 with ephemeral router_token
-    let freellm_dir = root.join("router").join("freellmapi");
-    let freellm_entry = freellm_dir.join("server").join("dist").join("index.js");
-    let freellm_available = freellm_dir.is_dir() && freellm_entry.is_file();
+    // 1. FreeLLMAPI Router (:3001) — locked to 127.0.0.1 with ephemeral router_token.
+    // Prefer staged embedded runtime (runtime/node/node.exe + runtime/router/router.cjs)
+    // in installed and portable layouts; fall back to dev checkout (router/freellmapi).
+    let staged_node_exe = root.join("runtime").join("node").join("node.exe");
+    let staged_router_dir = root.join("runtime").join("router");
+    let staged_router_cjs = staged_router_dir.join("router.cjs");
+    let staged_router_modules = staged_router_dir.join("node_modules");
+    let staged_freellm_available = staged_node_exe.is_file() && staged_router_cjs.is_file();
+
+    let dev_freellm_dir = root.join("router").join("freellmapi");
+    let dev_freellm_entry = dev_freellm_dir.join("server").join("dist").join("index.js");
+    let dev_freellm_available = dev_freellm_dir.is_dir() && dev_freellm_entry.is_file();
+
     let mut freellm_env = vec![
         ("HOST_BIND".to_string(), "127.0.0.1".to_string()),
         ("ALLOWED_HOSTS".to_string(), "127.0.0.1,localhost".to_string()),
@@ -353,19 +367,50 @@ pub fn build_service_specs_with_router_token(
             freellm_env.push(("ROUTER_TOKEN".to_string(), tok.to_string()));
         }
     }
+    let (freellm_program, freellm_args, freellm_cwd, freellm_available, freellm_reason) =
+        if staged_freellm_available {
+            if staged_router_modules.is_dir() {
+                freellm_env.push((
+                    "NODE_PATH".to_string(),
+                    staged_router_modules.to_string_lossy().into_owned(),
+                ));
+            }
+            (
+                staged_node_exe,
+                build_node_router_args_for("router.cjs"),
+                staged_router_dir,
+                true,
+                None,
+            )
+        } else if dev_freellm_available {
+            (
+                PathBuf::from("node"),
+                build_node_router_args(),
+                dev_freellm_dir,
+                true,
+                None,
+            )
+        } else {
+            (
+                PathBuf::from("node"),
+                build_node_router_args(),
+                dev_freellm_dir,
+                false,
+                Some(
+                    "runtime/node/node.exe + runtime/router/router.cjs or router/freellmapi not installed"
+                        .to_string(),
+                ),
+            )
+        };
     let freellm_spec = ServiceSpec {
         kind: ServiceKind::FreeLlmApi,
-        program: PathBuf::from("node"),
-        args: build_node_router_args(),
-        working_dir: freellm_dir,
+        program: freellm_program,
+        args: freellm_args,
+        working_dir: freellm_cwd,
         env: freellm_env,
         log_path: logs_dir.join(ServiceKind::FreeLlmApi.log_filename()),
         available: freellm_available,
-        unavailable_reason: if freellm_available {
-            None
-        } else {
-            Some("router/freellmapi not installed".to_string())
-        },
+        unavailable_reason: freellm_reason,
     };
 
     // 2. OpenSolen Backend (SO_EXCLUSIVEADDRUSE dynamic binding + --ipc-stdin)
@@ -1540,6 +1585,67 @@ mod tests {
             backend.log_path,
             root.join("data").join("logs").join("desktop-backend.log")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefers_staged_embedded_router_with_node_path_over_dev_fallback() {
+        let root = make_temp_dir("staged-router");
+
+        // 1. Neither staged nor dev exists -> unavailable (Skipped)
+        let missing_specs = build_service_specs_with_router_token(&root, None);
+        let missing_freellm = &missing_specs[0];
+        assert_eq!(missing_freellm.kind, ServiceKind::FreeLlmApi);
+        assert!(!missing_freellm.available);
+        assert!(missing_freellm.unavailable_reason.is_some());
+
+        // 2. Both staged embedded runtime and dev checkout exist -> staged wins
+        let dev_entry = root
+            .join("router")
+            .join("freellmapi")
+            .join("server")
+            .join("dist")
+            .join("index.js");
+        fs::create_dir_all(dev_entry.parent().unwrap()).unwrap();
+        fs::write(&dev_entry, "// dev stub").unwrap();
+
+        let staged_node = root.join("runtime").join("node").join("node.exe");
+        let staged_router_dir = root.join("runtime").join("router");
+        let staged_router_cjs = staged_router_dir.join("router.cjs");
+        let staged_modules = staged_router_dir.join("node_modules");
+        fs::create_dir_all(staged_node.parent().unwrap()).unwrap();
+        fs::write(&staged_node, b"").unwrap();
+        fs::create_dir_all(&staged_modules).unwrap();
+        fs::write(&staged_router_cjs, "// staged stub").unwrap();
+
+        let specs = build_service_specs_with_router_token(&root, Some("tok-staged"));
+        let freellm = &specs[0];
+        assert_eq!(freellm.kind, ServiceKind::FreeLlmApi);
+        assert!(freellm.available);
+        assert_eq!(freellm.unavailable_reason, None);
+        assert_eq!(freellm.program, staged_node);
+        assert_eq!(freellm.working_dir, staged_router_dir);
+        assert_eq!(
+            freellm.args,
+            vec![
+                "--max-old-space-size=256",
+                "--optimize-for-size",
+                "router.cjs",
+            ]
+        );
+        assert!(freellm
+            .env
+            .iter()
+            .any(|(k, v)| k == "NODE_PATH" && Path::new(v) == staged_modules.as_path()));
+        assert!(freellm
+            .env
+            .iter()
+            .any(|(k, v)| k == "FREELLMAPI_API_KEY" && v == "tok-staged"));
+        assert!(freellm
+            .env
+            .iter()
+            .any(|(k, v)| k == "ROUTER_TOKEN" && v == "tok-staged"));
 
         let _ = fs::remove_dir_all(&root);
     }

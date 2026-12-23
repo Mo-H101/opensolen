@@ -87,11 +87,22 @@ try {
             $hasCargoTauri = $false
         }
 
-        if ($hasCargoTauri) {
-            cargo tauri build
+        $bundleConfigArgs = @()
+        $runtimeTarPath = Join-Path $TauriDir "resources\runtime.tar"
+        $bundleConfigPath = Join-Path $TauriDir "tauri.bundle.conf.json"
+        if ((Test-Path -LiteralPath $runtimeTarPath) -and (Test-Path -LiteralPath $bundleConfigPath)) {
+            Write-Host "  Bundling staged runtime.tar via tauri.bundle.conf.json" -ForegroundColor DarkGray
+            $bundleConfigArgs = @("--config", $bundleConfigPath)
         }
         else {
-            npx --yes @tauri-apps/cli@2 build
+            Write-Host "  NOTE: resources\runtime.tar not staged; building installer without embedded runtime archive." -ForegroundColor Yellow
+        }
+
+        if ($hasCargoTauri) {
+            cargo tauri build @bundleConfigArgs
+        }
+        else {
+            npx --yes @tauri-apps/cli@2 build @bundleConfigArgs
         }
         if ($LASTEXITCODE -ne 0) {
             throw "Tauri installer build failed with exit code $LASTEXITCODE."

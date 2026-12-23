@@ -224,7 +224,7 @@ jobs:
         run: |
           $appName = "${{ needs.stage-and-build.outputs.app_name }}"
           $version = "${{ needs.stage-and-build.outputs.app_version }}"
-          tauri bundle --bundles nsis
+          tauri bundle --bundles nsis --config src-tauri/tauri.bundle.conf.json
           $nsisExe = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $nsisExe) {
             throw "NSIS Setup EXE was not produced."

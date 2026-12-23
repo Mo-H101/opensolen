@@ -79,6 +79,8 @@ InstallDir "`$LOCALAPPDATA\Programs\OpenSolen"
 !include "LogicLib.nsh"
 !include "nsDialogs.nsh"
 
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !include "$langPath"
 

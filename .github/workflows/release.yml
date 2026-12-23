@@ -382,14 +382,21 @@ jobs:
           $sigContent = ""
           if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
             tauri signer sign --app-version $version $setupPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "tauri signer sign failed with exit code $LASTEXITCODE."
+            }
             $sigPath = "$setupPath.sig"
-            if (Test-Path -LiteralPath $sigPath) {
-              $sigContent = (Get-Content -LiteralPath $sigPath -Raw -Encoding UTF8).Trim()
+            if (-not (Test-Path -LiteralPath $sigPath)) {
+              throw "Expected Tauri updater signature file was not generated: $sigPath"
+            }
+            $sigContent = (Get-Content -LiteralPath $sigPath -Raw -Encoding UTF8).Trim()
+            if ([string]::IsNullOrWhiteSpace($sigContent)) {
+              throw "Generated Tauri updater signature file is empty: $sigPath"
             }
           } else {
             Write-Host "TAURI_SIGNING_PRIVATE_KEY not configured; emitting latest.json without updater signature."
           }
-          $tag = $env:GITHUB_REF_NAME
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v$version" }
           $repo = $env:GITHUB_REPOSITORY
           $downloadUrl = "$($env:GITHUB_SERVER_URL)/$repo/releases/download/$tag/$setupName"
           $latest = [ordered]@{
@@ -408,7 +415,7 @@ jobs:
       - name: Compute SHA256SUMS.txt
         shell: pwsh
         run: |
-          $files = Get-ChildItem -Path "release-out" -File | Sort-Object Name
+          $files = Get-ChildItem -Path "release-out" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
           $lines = foreach ($f in $files) {
             $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($f.Name)"
@@ -419,6 +426,7 @@ jobs:
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', needs.stage-and-build.outputs.app_version) }}
           draft: true
           prerelease: false
           generate_release_notes: true

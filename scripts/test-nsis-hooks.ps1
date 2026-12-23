@@ -93,6 +93,12 @@ Var DeleteAppDataCheckboxState
 !include "$hooksPath"
 
 Section "Install"
+  StrCpy `$ExistingVersionKind ""
+  DetailPrint "`$ExistingVersionKind"
+  StrCpy `$Webview2DownloadResult ""
+  DetailPrint "`$Webview2DownloadResult"
+  StrCpy `$Webview2InstallExitCode ""
+  DetailPrint "`$Webview2InstallExitCode"
   StrCpy `$DeleteAppDataCheckboxState 0
   !insertmacro NSIS_HOOK_PREINSTALL
   !insertmacro NSIS_HOOK_POSTINSTALL

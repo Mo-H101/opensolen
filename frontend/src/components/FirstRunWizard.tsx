@@ -935,7 +935,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                   <div className="flex flex-wrap gap-2">
                     <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-primary)]">
                       <ShieldCheck className="w-3.5 h-3.5 text-[var(--success)]" />
-                      <span>Global Quick-Summon: Ctrl+Shift+V</span>
+                      <span>Global Quick-Summon: Ctrl+Shift+O</span>
                     </span>
                     <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-primary)]">
                       <span>

@@ -270,7 +270,7 @@ impl PowerManager {
         }
     }
 
-    /// Called when the `"main"` window is restored from tray or via global hotkey `Ctrl+Shift+V`.
+    /// Called when the `"main"` window is restored from tray or via global hotkey `Ctrl+Shift+O`.
     /// Immediately disables EcoQoS, resumes WebView2 if suspended, and restores `NORMAL` memory target.
     pub fn on_restored_from_tray(&self, window: &WebviewWindow) {
         self.on_focused(window);

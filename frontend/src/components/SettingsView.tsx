@@ -1239,7 +1239,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             Starter Personas ({personas.length})
                           </div>
                           <span className="text-[11px] text-[var(--text-secondary)]">
-                            Quick-summon hotkey: Ctrl+Shift+V
+                            Quick-summon hotkey: Ctrl+Shift+O
                           </span>
                         </div>
 

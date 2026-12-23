@@ -1160,7 +1160,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 isDark ? 'text-zinc-500' : 'text-slate-500'
               }`}
             >
-              {routerOnline ? 'FreeLLMAPI Connected' : 'FreeLLMAPI Offline'}
+              {routerOnline ? 'Model Router Connected' : 'Model Router Offline'}
             </div>
           </div>
           <ShieldCheck

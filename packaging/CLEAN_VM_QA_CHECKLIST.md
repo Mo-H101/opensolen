@@ -24,7 +24,7 @@ Run this checklist on a **clean Windows 10 (22H2) or Windows 11 (23H2/24H2) x64 
 - [ ] Quit OpenSolen completely (tray -> **Quit OpenSolen**), then measure cold start to `GET /api/health` HTTP 200 via `scripts\measure-perf.ps1`: **`< 3.0s`**.
 - [ ] Measure **Active-Idle RAM** (main window open, idle 30s) across `OpenSolen.exe` + `msedgewebview2.exe` + `python.exe` + `node.exe`: **`< 300 MB`** Working Set.
 - [ ] Close window to system tray, wait 60s, and measure **Tray-Idle RAM**: **`< 200 MB`** Working Set.
-- [ ] Verify global hotkey `Ctrl+Shift+V` summons and hides the window cleanly.
+- [ ] Verify global hotkey `Ctrl+Shift+O` summons and hides the window cleanly.
 
 ### 3. Rich Rendering, Bilingual RTL & Native PDF Export (`PrintToPdf`)
 - [ ] Send a prompt producing **mixed English + Persian (RTL)** text, inline & block **KaTeX** equations, fenced syntax-highlighted code, and a **Mermaid** diagram.

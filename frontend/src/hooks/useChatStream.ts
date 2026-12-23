@@ -556,7 +556,7 @@ export function useChatStream({
                                 ...m,
                                 content: m.content
                                   ? `${m.content}\n\n[Error: ${errMsg}]`
-                                  : `Could not reach FreeLLMAPI: ${errMsg}`,
+                                  : `Could not reach Model Router: ${errMsg}`,
                                 isError: true,
                               }
                             : m
@@ -581,7 +581,7 @@ export function useChatStream({
                       m.id === assistantMsgId
                         ? {
                             ...m,
-                            content: `I encountered a connection issue while reaching OpenSolen's backend (${message}). Make sure the backend (:8080) and FreeLLMAPI (:3001) are running.`,
+                            content: `I encountered a connection issue while reaching OpenSolen's backend (${message}). Make sure the backend (:8080) and Model Router (:3001) are running.`,
                             isError: true,
                           }
                         : m

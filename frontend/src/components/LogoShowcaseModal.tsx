@@ -32,7 +32,7 @@ export const LogoShowcaseModal: React.FC<LogoShowcaseModalProps> = ({
       <DialogPortal>
         <DialogBackdrop className="bg-black/70 backdrop-blur-md" />
         <DialogPopup className="p-6 sm:p-8">
-          <div className="pointer-events-none absolute -top-24 start-1/2 -translate-x-1/2 w-96 h-48 rounded-full bg-gradient-to-r from-sky-500/20 via-indigo-500/20 to-purple-500/20 blur-3xl" />
+          <div className="pointer-events-none absolute -top-24 start-1/2 -translate-x-1/2 w-96 h-48 rounded-full bg-gradient-to-r from-[#D97757]/20 via-[#F2B880]/20 to-[#B85A3A]/20 blur-3xl" />
 
           <div className="relative flex items-start justify-between mb-6">
             <div>
@@ -44,7 +44,7 @@ export const LogoShowcaseModal: React.FC<LogoShowcaseModalProps> = ({
                 The {BRAND.display_name} Emblem
               </DialogTitle>
               <p className="text-sm mt-1 text-[var(--text-secondary)]">
-                Interlocking prism sails calibrated for local-first precision and clarity.
+                Radiant solar-aperture emblem calibrated for local-first precision and clarity.
               </p>
             </div>
             <DialogClose
@@ -56,22 +56,22 @@ export const LogoShowcaseModal: React.FC<LogoShowcaseModalProps> = ({
           </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
-          <div className="rounded-xl bg-[#09090B] border border-white/[0.1] p-6 flex flex-col items-center justify-center gap-3 relative overflow-hidden group">
-            <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_40%,rgba(99,102,241,0.18),transparent_70%)] opacity-80 group-hover:opacity-100 transition-opacity" />
+          <div className="rounded-xl bg-[#171513] border border-white/[0.1] p-6 flex flex-col items-center justify-center gap-3 relative overflow-hidden group">
+            <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_40%,rgba(217,119,87,0.2),transparent_70%)] opacity-80 group-hover:opacity-100 transition-opacity" />
             <OpenSolenLogo size={64} variant="color" idPrefix="modal-dark" className="relative z-10 group-hover:scale-105" />
             <span className="relative z-10 text-xs font-medium text-zinc-400 tracking-wide">
-              Obsidian Dark
+              Obsidian Clay
             </span>
           </div>
 
-          <div className="rounded-xl bg-[#FAF9F7] border border-slate-200 p-6 flex flex-col items-center justify-center gap-3 group">
+          <div className="rounded-xl bg-[#FAF8F5] border border-stone-200 p-6 flex flex-col items-center justify-center gap-3 group">
             <OpenSolenLogo size={64} variant="color" idPrefix="modal-light" className="group-hover:scale-105" />
-            <span className="text-xs font-medium text-slate-500 tracking-wide">
+            <span className="text-xs font-medium text-stone-500 tracking-wide">
               Warm Alabaster
             </span>
           </div>
 
-          <div className="rounded-xl bg-gradient-to-br from-zinc-900 to-zinc-950 border border-white/[0.1] p-6 flex flex-col items-center justify-center gap-3 group">
+          <div className="rounded-xl bg-gradient-to-br from-stone-900 to-stone-950 border border-white/[0.1] p-6 flex flex-col items-center justify-center gap-3 group">
             <div className="flex items-center gap-3">
               <OpenSolenLogo size={48} variant="mono-light" idPrefix="modal-mono-l" className="group-hover:scale-105" />
               <div className="p-2 rounded-lg bg-white">
@@ -86,18 +86,18 @@ export const LogoShowcaseModal: React.FC<LogoShowcaseModalProps> = ({
 
         <div
           className={`rounded-xl p-4 border ${
-            isDark ? 'bg-white/[0.02] border-white/[0.06]' : 'bg-slate-50 border-slate-200/80'
+            isDark ? 'bg-white/[0.02] border-white/[0.06]' : 'bg-stone-50 border-stone-200/80'
           }`}
         >
           <div className="text-xs font-medium uppercase tracking-wider opacity-60 mb-3">
-            Luminous Prism Spectrum
+            Atelier Clay Spectrum
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             {[
-              { name: 'Pearl Cyan', hex: '#38BDF8' },
-              { name: 'Electric Sapphire', hex: '#3B82F6' },
-              { name: 'Luminous Indigo', hex: '#6366F1' },
-              { name: 'Soft Orchid', hex: '#A855F7' },
+              { name: 'Terracotta', hex: '#D97757' },
+              { name: 'Soft Amber', hex: '#F2B880' },
+              { name: 'Warm Sand', hex: '#FDE4C8' },
+              { name: 'Obsidian Clay', hex: '#171513' },
             ].map((swatch) => (
               <div key={swatch.hex} className="flex items-center gap-2.5">
                 <span

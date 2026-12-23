@@ -228,16 +228,57 @@ function Copy-NativeAddonPackage {
     param(
         [string]$SourceNodeModules,
         [string]$PackageName,
-        [string]$DestRouterDir
+        [string]$DestRouterDir,
+        [System.Collections.Generic.HashSet[string]]$Visited = $null
     )
-    $srcPkg = Join-Path $SourceNodeModules $PackageName
+    if ($null -eq $Visited) {
+        $Visited = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    }
+    if (-not $Visited.Add($PackageName)) {
+        return
+    }
+
+    $pkgRelPath = $PackageName -replace '/', '\'
+    $srcPkg = Join-Path $SourceNodeModules $pkgRelPath
     if (-not (Test-Path -LiteralPath $srcPkg)) {
         Write-StageLog "WARN: Native addon package '$PackageName' not found under $SourceNodeModules" "Yellow"
         return
     }
-    $destPkg = Join-Path (Join-Path $DestRouterDir "node_modules") $PackageName
+    $destPkg = Join-Path (Join-Path $DestRouterDir "node_modules") $pkgRelPath
     New-Item -ItemType Directory -Path $destPkg -Force | Out-Null
     Copy-Item -Path (Join-Path $srcPkg "*") -Destination $destPkg -Recurse -Force
+
+    # Recursively copy transitive runtime dependencies and existing optionalDependencies
+    $pkgJsonPath = Join-Path $srcPkg "package.json"
+    if (Test-Path -LiteralPath $pkgJsonPath) {
+        $pkgJson = $null
+        try {
+            $pkgJson = Get-Content -LiteralPath $pkgJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        }
+        catch {
+            Write-StageLog "WARN: Failed to parse ${pkgJsonPath}: $_" "Yellow"
+        }
+        if ($null -ne $pkgJson) {
+            $depNames = New-Object System.Collections.Generic.List[string]
+            if ($pkgJson.PSObject.Properties['dependencies'] -and $null -ne $pkgJson.dependencies) {
+                foreach ($prop in $pkgJson.dependencies.PSObject.Properties) {
+                    [void]$depNames.Add([string]$prop.Name)
+                }
+            }
+            if ($pkgJson.PSObject.Properties['optionalDependencies'] -and $null -ne $pkgJson.optionalDependencies) {
+                foreach ($prop in $pkgJson.optionalDependencies.PSObject.Properties) {
+                    $optName = [string]$prop.Name
+                    $optPath = Join-Path $SourceNodeModules ($optName -replace '/', '\')
+                    if (Test-Path -LiteralPath $optPath) {
+                        [void]$depNames.Add($optName)
+                    }
+                }
+            }
+            foreach ($depName in $depNames) {
+                Copy-NativeAddonPackage -SourceNodeModules $SourceNodeModules -PackageName $depName -DestRouterDir $DestRouterDir -Visited $Visited
+            }
+        }
+    }
 
     if ($PackageName -eq "sharp") {
         $imgScope = Join-Path $SourceNodeModules "@img"
@@ -245,10 +286,135 @@ function Copy-NativeAddonPackage {
             $winImgPkgs = Get-ChildItem -LiteralPath $imgScope -Directory -ErrorAction SilentlyContinue |
                 Where-Object { $_.Name -like "sharp-win32-x64*" -or $_.Name -like "sharp-libvips-win32-x64*" }
             foreach ($pkg in $winImgPkgs) {
-                $destImg = Join-Path (Join-Path $DestRouterDir "node_modules\@img") $pkg.Name
-                New-Item -ItemType Directory -Path $destImg -Force | Out-Null
-                Copy-Item -Path (Join-Path $pkg.FullName "*") -Destination $destImg -Recurse -Force
+                Copy-NativeAddonPackage -SourceNodeModules $SourceNodeModules -PackageName "@img/$($pkg.Name)" -DestRouterDir $DestRouterDir -Visited $Visited
             }
+        }
+    }
+}
+
+function Test-StagedRouterSmoke {
+    param(
+        [string]$NodeExePath,
+        [string]$RouterDir,
+        [string]$RouterEntryPath
+    )
+    $stagedNodeModules = Join-Path $RouterDir "node_modules"
+    $betterSqliteMod   = Join-Path $stagedNodeModules "better-sqlite3"
+    $smokeTempDir      = Join-Path $env:TEMP ("opensolen-router-smoke-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $smokeTempDir -Force | Out-Null
+
+    try {
+        # 1. Verify better-sqlite3 loads cleanly from an isolated temp CWD and opens :memory:
+        Write-StageLog "Router smoke gate (1/2): verifying staged better-sqlite3 from isolated temp dir..."
+        $psiSqlite = New-Object System.Diagnostics.ProcessStartInfo
+        $psiSqlite.FileName = $NodeExePath
+        $psiSqlite.Arguments = '-e "const Database = require(process.env.OPENSOLEN_SMOKE_SQLITE_MOD); const db = new Database('':memory:''); const row = db.prepare(''SELECT 1 AS ok'').get(); db.close(); if (!row || row.ok !== 1) process.exit(2); console.log(''BETTER_SQLITE3_OK'');"'
+        $psiSqlite.WorkingDirectory = $smokeTempDir
+        $psiSqlite.UseShellExecute = $false
+        $psiSqlite.RedirectStandardOutput = $true
+        $psiSqlite.RedirectStandardError = $true
+        $psiSqlite.CreateNoWindow = $true
+        $psiSqlite.EnvironmentVariables["NODE_PATH"] = $stagedNodeModules
+        $psiSqlite.EnvironmentVariables["OPENSOLEN_SMOKE_SQLITE_MOD"] = $betterSqliteMod
+
+        $sqliteProc = [System.Diagnostics.Process]::Start($psiSqlite)
+        $sqliteOutTask = $sqliteProc.StandardOutput.ReadToEndAsync()
+        $sqliteErrTask = $sqliteProc.StandardError.ReadToEndAsync()
+        if (-not $sqliteProc.WaitForExit(15000)) {
+            try { $sqliteProc.Kill() } catch {}
+            throw "Staged better-sqlite3 smoke test timed out after 15s."
+        }
+        $sqliteOut = $sqliteOutTask.GetAwaiter().GetResult()
+        $sqliteErr = $sqliteErrTask.GetAwaiter().GetResult()
+        if ($sqliteProc.ExitCode -ne 0 -or $sqliteOut -notmatch "BETTER_SQLITE3_OK") {
+            throw "Staged better-sqlite3 smoke test FAILED (exit $($sqliteProc.ExitCode)).`nSTDOUT: $sqliteOut`nSTDERR: $sqliteErr"
+        }
+        Write-StageLog "Router smoke gate (1/2) PASSED: better-sqlite3 opened :memory: DB cleanly." "Green"
+
+        # 2. Verify router.cjs boots from an isolated temp CWD on a random port without crashing
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $smokePort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+        $listener.Stop()
+
+        $smokeDbPath = Join-Path $smokeTempDir "router-smoke.db"
+        Write-StageLog "Router smoke gate (2/2): spawning staged router.cjs on 127.0.0.1:$smokePort..."
+
+        $psiRouter = New-Object System.Diagnostics.ProcessStartInfo
+        $psiRouter.FileName = $NodeExePath
+        $psiRouter.Arguments = "`"$RouterEntryPath`""
+        $psiRouter.WorkingDirectory = $smokeTempDir
+        $psiRouter.UseShellExecute = $false
+        $psiRouter.RedirectStandardOutput = $true
+        $psiRouter.RedirectStandardError = $true
+        $psiRouter.CreateNoWindow = $true
+        $psiRouter.EnvironmentVariables["NODE_PATH"] = $stagedNodeModules
+        $psiRouter.EnvironmentVariables["PORT"] = [string]$smokePort
+        $psiRouter.EnvironmentVariables["HOST"] = "127.0.0.1"
+        $psiRouter.EnvironmentVariables["HOST_BIND"] = "127.0.0.1"
+        $psiRouter.EnvironmentVariables["ALLOWED_HOSTS"] = "127.0.0.1,localhost"
+        $psiRouter.EnvironmentVariables["FREEAPI_DB_PATH"] = $smokeDbPath
+        $psiRouter.EnvironmentVariables["CATALOG_SYNC_DISABLED"] = "1"
+        $psiRouter.EnvironmentVariables["FREELLMAPI_API_KEY"] = "opensolen-smoke-token"
+        $psiRouter.EnvironmentVariables["ROUTER_TOKEN"] = "opensolen-smoke-token"
+
+        $routerProc = [System.Diagnostics.Process]::Start($psiRouter)
+        $routerOutTask = $routerProc.StandardOutput.ReadToEndAsync()
+        $routerErrTask = $routerProc.StandardError.ReadToEndAsync()
+
+        $ready = $false
+        $deadline = (Get-Date).AddSeconds(10)
+        try {
+            while ((Get-Date) -lt $deadline) {
+                if ($routerProc.HasExited) {
+                    $rOut = $routerOutTask.GetAwaiter().GetResult()
+                    $rErr = $routerErrTask.GetAwaiter().GetResult()
+                    throw "Staged router.cjs crashed on startup (exit code $($routerProc.ExitCode)).`nSTDOUT: $rOut`nSTDERR: $rErr"
+                }
+                $tcp = $null
+                try {
+                    $tcp = New-Object System.Net.Sockets.TcpClient
+                    $ar = $tcp.BeginConnect("127.0.0.1", $smokePort, $null, $null)
+                    if ($ar.AsyncWaitHandle.WaitOne(200, $false) -and $tcp.Connected) {
+                        $tcp.EndConnect($ar)
+                        $ready = $true
+                        break
+                    }
+                }
+                catch {
+                    # Port not listening yet
+                }
+                finally {
+                    if ($null -ne $tcp) { $tcp.Dispose() }
+                }
+                Start-Sleep -Milliseconds 250
+            }
+        }
+        finally {
+            if ($null -ne $routerProc -and -not $routerProc.HasExited) {
+                try {
+                    $routerProc.Kill()
+                    [void]$routerProc.WaitForExit(5000)
+                }
+                catch {}
+            }
+        }
+
+        $finalOut = $routerOutTask.GetAwaiter().GetResult()
+        $finalErr = $routerErrTask.GetAwaiter().GetResult()
+        if ($finalErr -match "MODULE_NOT_FOUND|ERR_INVALID_ARG_TYPE") {
+            throw "Staged router.cjs emitted fatal module/argument error.`nSTDOUT: $finalOut`nSTDERR: $finalErr"
+        }
+        if ($ready) {
+            Write-StageLog "Router smoke gate (2/2) PASSED: staged router.cjs listened cleanly on 127.0.0.1:$smokePort." "Green"
+        }
+        else {
+            Write-StageLog "Router smoke gate (2/2) PASSED: staged router.cjs stayed alive 10s without crashing or module errors." "Green"
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $smokeTempDir) {
+            Remove-Item -LiteralPath $smokeTempDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -303,7 +469,8 @@ if ($DryRun) {
     Write-StageLog "  2. Copy unmodified MSVC CRT DLLs ($($RequiredCrtDlls -join ', ')) beside python.exe (msvcp140.dll >= 14.42)" "Gray"
     Write-StageLog "  3. Stage Node.js v$NodeVersion win-x64/node.exe + LICENSE -> $NodeStageDir" "Gray"
     Write-StageLog "     - Ensure FreeLLMAPI router (pinned commit $RouterCommitSha) is fetched & built" "Gray"
-    Write-StageLog "     - esbuild router.cjs (--external:better-sqlite3 --external:sharp) + copy prebuilt .node addons + LICENSE" "Gray"
+    Write-StageLog "     - esbuild router.cjs (--external:better-sqlite3 --external:sharp) + recursively copy native addons & transitive deps + LICENSE" "Gray"
+    Write-StageLog "     - Smoke gate: staged node.exe from isolated temp dir (better-sqlite3 :memory: + router.cjs startup on random port)" "Gray"
     Write-StageLog "     - esbuild mcp/server-filesystem.cjs (@modelcontextprotocol/server-filesystem)" "Gray"
     Write-StageLog "  4. Smoke gate: python.exe -I -s -E scripts/verify-staged-runtime.py (strict SQLite >= 3.53.2 + FTS5 + DEFENSIVE + native imports + 0 wheel violations)" "Gray"
     Write-StageLog "  5. Emit $ManifestPath and pack uncompressed POSIX pax archive via $SystemTarExe --format=pax -cf $TarOutputPath" "Gray"
@@ -550,8 +717,13 @@ if (Test-Path -LiteralPath $RouterLicenseSrc) {
 if (-not (Test-Path -LiteralPath $RouterNodeModules)) {
     $RouterNodeModules = Join-Path $RouterServerDir "node_modules"
 }
-Copy-NativeAddonPackage -SourceNodeModules $RouterNodeModules -PackageName "better-sqlite3" -DestRouterDir $RouterStageDir
-Copy-NativeAddonPackage -SourceNodeModules $RouterNodeModules -PackageName "sharp" -DestRouterDir $RouterStageDir
+$visitedAddons = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+Copy-NativeAddonPackage -SourceNodeModules $RouterNodeModules -PackageName "better-sqlite3" -DestRouterDir $RouterStageDir -Visited $visitedAddons
+Copy-NativeAddonPackage -SourceNodeModules $RouterNodeModules -PackageName "sharp" -DestRouterDir $RouterStageDir -Visited $visitedAddons
+Write-StageLog "Staged $($visitedAddons.Count) native addon & transitive dependency package(s) into $RouterStageDir\node_modules." "Green"
+
+# Hard CI Smoke Gate for staged Model Router (must pass before packing runtime.tar)
+Test-StagedRouterSmoke -NodeExePath $StagedNodeExe -RouterDir $RouterStageDir -RouterEntryPath $StagedRouterCjs
 
 # Bundle @modelcontextprotocol/server-filesystem via esbuild
 $StagedMcpFsCjs = Join-Path $McpStageDir "server-filesystem.cjs"

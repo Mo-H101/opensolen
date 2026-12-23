@@ -73,18 +73,22 @@ InstallDir "`$LOCALAPPDATA\Programs\OpenSolen"
 
 !define PRODUCTNAME "OpenSolen"
 !define MAINBINARYNAME "OpenSolen"
+!define VERSION "2.0.0"
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 !include "nsDialogs.nsh"
 
+Var ExistingVersionKind
+Var Webview2DownloadResult
+Var Webview2InstallExitCode
+Var DeleteAppDataCheckboxState
+
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !include "$langPath"
-
-Var DeleteAppDataCheckboxState
 
 !include "$hooksPath"
 

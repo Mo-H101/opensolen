@@ -87,7 +87,7 @@ describe('ToolActivityPills Diagnostics & Regenerate 404 Fallback', () => {
         {
           id: 'a-err',
           role: 'assistant',
-          content: 'Could not reach FreeLLMAPI: timeout',
+          content: 'Could not reach Model Router: timeout',
           isError: true,
           timestamp: '10:00 AM',
         },

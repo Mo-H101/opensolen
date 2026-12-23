@@ -1,6 +1,6 @@
 //! OpenSolen Desktop (Tauri v2) — thin native Windows shell, system tray,
 //! single-instance guard, close-to-tray, silent service supervisor,
-//! scoped `get_desktop_bootstrap` IPC command, and `Ctrl+Shift+V` global hotkey.
+//! scoped `get_desktop_bootstrap` IPC command, and `Ctrl+Shift+O` global hotkey.
 
 #[allow(dead_code)]
 pub mod brand;
@@ -418,7 +418,7 @@ fn ensure_webview2_evergreen_or_exit(opensolen_root: &std::path::Path) {
 
 fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Result<()> {
     let app_name = &crate::brand::brand().display_name;
-    let toggle_label = format!("Show / Hide {app_name} (Ctrl+Shift+V)");
+    let toggle_label = format!("Show / Hide {app_name} (Ctrl+Shift+O)");
     let toggle_item = MenuItem::with_id(
         app,
         MENU_TOGGLE,
@@ -462,7 +462,7 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
     let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
     let autostart_item_handle = autostart_item.clone();
 
-    let tooltip = format!("{app_name} — Local AI Assistant (Ctrl+Shift+V)");
+    let tooltip = format!("{app_name} — Local AI Assistant (Ctrl+Shift+O)");
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip(&tooltip)
@@ -534,7 +534,7 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
 }
 
 fn register_global_hotkey(app: &tauri::App, root: &std::path::Path) {
-    let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyV);
+    let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyO);
     if let Err(err) = app.global_shortcut().on_shortcut(shortcut, |app_handle, _s, event| {
         if event.state() == ShortcutState::Pressed {
             toggle_main_window(app_handle);
@@ -543,11 +543,11 @@ fn register_global_hotkey(app: &tauri::App, root: &std::path::Path) {
         append_desktop_log(
             root,
             &format!(
-                "WARN: could not register global hotkey Ctrl+Shift+V (possibly claimed by another app): {err}. Continuing normally."
+                "WARN: could not register global hotkey Ctrl+Shift+O (possibly claimed by another app): {err}. Continuing normally."
             ),
         );
     } else {
-        append_desktop_log(root, "Registered global hotkey Ctrl+Shift+V.");
+        append_desktop_log(root, "Registered global hotkey Ctrl+Shift+O.");
     }
 }
 

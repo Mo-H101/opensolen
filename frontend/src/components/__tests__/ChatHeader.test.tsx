@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ChatHeader } from '../ChatHeader';
 
@@ -153,20 +153,24 @@ describe('ChatHeader', () => {
 
     // Open Model selector -> clicking Voice trigger closes Model and opens Voice in 1 click
     await user.click(modelTrigger);
-    expect(screen.getByPlaceholderText(/Search 2 models/i)).toBeInTheDocument();
+    expect(await screen.findByPlaceholderText(/Search 2 models/i)).toBeInTheDocument();
     await user.click(voiceTrigger);
     expect(screen.queryByPlaceholderText(/Search 2 models/i)).not.toBeInTheDocument();
-    expect(screen.getByRole('dialog', { name: /Voice and speed settings/i })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('dialog', { name: /Voice and speed settings/i })
+    ).toBeInTheDocument();
 
     // Clicking Export trigger while Voice is open closes Voice and opens Export in 1 click
     await user.click(exportTrigger);
     expect(
       screen.queryByRole('dialog', { name: /Voice and speed settings/i })
     ).not.toBeInTheDocument();
-    expect(screen.getByText('Export Chat (.md)')).toBeInTheDocument();
+    expect(await screen.findByText('Export Chat (.md)')).toBeInTheDocument();
 
     // Clicking outside Export closes it
     await user.click(outside);
-    expect(screen.queryByText('Export Chat (.md)')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByText('Export Chat (.md)')).not.toBeInTheDocument();
+    });
   });
 });

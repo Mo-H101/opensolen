@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Composer } from '../Composer';
 import { DEFAULT_ASSISTANTS } from '../../types/chat';
@@ -99,13 +99,15 @@ describe('Composer', () => {
 
     // 4. Open '+' menu -> clicking Mode trigger closes '+' and opens Mode in one click
     await user.click(plusBtn);
-    expect(screen.getByText('Agent Mode')).toBeInTheDocument();
+    expect(await screen.findByText('Agent Mode')).toBeInTheDocument();
     await user.click(modeBtn);
     expect(screen.queryByText('Agent Mode')).not.toBeInTheDocument();
-    expect(screen.getByText('Coding')).toBeInTheDocument();
+    expect(await screen.findByText('Coding')).toBeInTheDocument();
 
     // 5. Clicking outside Mode menu closes it
     await user.click(outsideBtn);
-    expect(screen.queryByText('Coding')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByText('Coding')).not.toBeInTheDocument();
+    });
   });
 });

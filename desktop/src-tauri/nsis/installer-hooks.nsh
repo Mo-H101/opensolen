@@ -17,8 +17,9 @@
   ${If} ${FileExists} "$INSTDIR\OpenSolen.exe"
     DetailPrint "Waiting for running OpenSolen processes in $INSTDIR to exit..."
     StrCpy $R0 0
+    StrCpy $R1 1
     ${DoWhile} $R0 < 80
-      nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$inst = [System.IO.Path]::GetFullPath(\"$INSTDIR\").TrimEnd(\"\\\") + \"\\\"; $procs = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($inst, [System.StringComparison]::OrdinalIgnoreCase) }); if ($procs.Count -eq 0) { exit 0 } else { exit 1 }"'
+      nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$inst = [System.IO.Path]::GetFullPath(\"$INSTDIR\").TrimEnd(\"\\\") + \"\\\"; $$procs = @(Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$inst, [System.StringComparison]::OrdinalIgnoreCase) }); if ($$procs.Count -eq 0) { exit 0 } else { exit 1 }"'
       Pop $R1
       Pop $R2
       ${If} $R1 == 0
@@ -31,7 +32,7 @@
     ; Path-scoped fallback: terminate ONLY processes whose ExecutablePath starts with $INSTDIR\
     ${If} $R1 != 0
       DetailPrint "Stopping remaining path-scoped processes under $INSTDIR..."
-      nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$inst = [System.IO.Path]::GetFullPath(\"$INSTDIR\").TrimEnd(\"\\\") + \"\\\"; Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($inst, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"'
+      nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$inst = [System.IO.Path]::GetFullPath(\"$INSTDIR\").TrimEnd(\"\\\") + \"\\\"; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$inst, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"'
       Pop $R3
       Sleep 500
     ${EndIf}
@@ -68,6 +69,10 @@
     RMDir /r "$INSTDIR\runtime.old"
     Delete "$INSTDIR\resources\runtime.tar"
   ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  ; No pre-uninstall actions required; app-data cleanup is handled in NSIS_HOOK_POSTUNINSTALL.
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

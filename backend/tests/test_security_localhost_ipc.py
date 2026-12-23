@@ -313,3 +313,53 @@ def test_stdin_ipc_ingestion_and_router_token_header_and_exclusive_socket():
         assert ipc_state.bound_port == bound_port
     finally:
         sock.close()
+
+
+def test_clean_desktop_install_auto_auth_handshake_without_passphrase(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Simulate a fresh desktop install (--ipc-stdin active, NO passphrase/token set)."""
+    monkeypatch.setattr(settings, "opensolen_access_token", "")
+    monkeypatch.setattr(settings, "opensolen_access_passphrase_hash", "")
+    monkeypatch.setattr(settings, "opensolen_auth_localhost_bypass", True)
+
+    token = "clean-install-ephemeral-ipc-token-256bit"
+    ipc_state.configure(ipc_token=token, bound_port=8080)
+    ipc_header = get_brand().ipc_header
+
+    client = TestClient(app, client=("127.0.0.1", 54123))
+
+    # 1. GET /api/auth/status WITHOUT IPC token -> unauthenticated (blocks untrusted browser tabs)
+    unauth = client.get("/api/auth/status")
+    assert unauth.status_code == 200
+    assert unauth.json() == {
+        "auth_enabled": True,
+        "authenticated": False,
+        "localhost_bypass": False,
+    }
+
+    # 2. POST /api/auth/desktop-exchange WITH valid IPC token -> 200 + HttpOnly; SameSite=Strict cookie
+    exch = client.post("/api/auth/desktop-exchange", headers={ipc_header: token})
+    assert exch.status_code == 200
+    assert exch.json() == {"ok": True}
+    set_cookie = exch.headers.get("set-cookie", "")
+    assert f"{desktop_cookie_name()}=" in set_cookie
+    assert "httponly" in set_cookie.lower()
+    assert "samesite=strict" in set_cookie.lower()
+
+    # 3. Subsequent GET /api/auth/status with exchanged cookie (and with IPC header) -> authenticated: True
+    authed_via_cookie = client.get("/api/auth/status")
+    assert authed_via_cookie.status_code == 200
+    assert authed_via_cookie.json() == {
+        "auth_enabled": True,
+        "authenticated": True,
+        "localhost_bypass": True,
+    }
+
+    authed_via_header = client.get("/api/auth/status", headers={ipc_header: token})
+    assert authed_via_header.status_code == 200
+    assert authed_via_header.json() == {
+        "auth_enabled": True,
+        "authenticated": True,
+        "localhost_bypass": True,
+    }

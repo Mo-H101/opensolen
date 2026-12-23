@@ -57,7 +57,7 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
       }`}
     >
       {isDark && (
-        <div className="pointer-events-none absolute top-0 start-1/2 -translate-x-1/2 rtl:translate-x-1/2 w-[640px] h-[340px] bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.16),rgba(56,189,248,0.06)_45%,transparent_75%)]" />
+        <div className="pointer-events-none absolute top-0 start-1/2 -translate-x-1/2 rtl:translate-x-1/2 w-[640px] h-[340px] bg-[radial-gradient(ellipse_at_top,rgba(217,119,87,0.16),rgba(217,119,87,0.05)_45%,transparent_75%)]" />
       )}
 
       <div
@@ -69,7 +69,7 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
       >
         <div className="flex flex-col items-center text-center space-y-3">
           <div className="relative">
-            <div className="absolute -inset-2.5 rounded-2xl bg-gradient-to-tr from-sky-500/25 via-indigo-500/25 to-purple-500/25 blur-xl opacity-80" />
+            <div className="absolute -inset-2.5 rounded-2xl bg-[#D97757]/20 blur-xl opacity-80" />
             <div
               className={`relative p-3 rounded-2xl border ${
                 isDark
@@ -108,8 +108,8 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
                 error
                   ? 'border-rose-500/60 focus-within:border-rose-400'
                   : isDark
-                  ? 'bg-white/[0.03] border-white/[0.1] focus-within:border-indigo-400/70'
-                  : 'bg-slate-50 border-slate-200 focus-within:border-indigo-400'
+                  ? 'bg-white/[0.03] border-white/[0.1] focus-within:border-[#D97757]/70'
+                  : 'bg-slate-50 border-slate-200 focus-within:border-[#D97757]'
               }`}
             >
               <Lock
@@ -169,7 +169,7 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
           <button
             type="submit"
             disabled={submitting || !token.trim()}
-            className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-sm font-medium bg-gradient-to-tr from-blue-600 via-indigo-500 to-purple-500 text-white shadow-[0_6px_20px_rgba(99,102,241,0.35)] hover:brightness-110 active:scale-[0.99] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+            className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-sm font-medium bg-[#D97757] hover:bg-[#c96747] text-white shadow-[0_6px_20px_rgba(217,119,87,0.35)] active:scale-[0.99] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {submitting ? (
               <>

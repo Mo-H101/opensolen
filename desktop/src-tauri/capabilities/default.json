@@ -3,6 +3,9 @@
   "identifier": "default",
   "description": "Least-privilege capability strictly bound to OpenSolen desktop main window",
   "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*"]
+  },
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",

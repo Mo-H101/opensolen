@@ -121,6 +121,23 @@ fn capabilities_bind_strictly_to_main_with_least_privilege() {
                 path.display()
             );
         }
+
+        // Enforce strict loopback-only remote.urls scoping (required for main window IPC
+        // after navigating from loading.html to http://127.0.0.1:<port>)
+        let remote_urls: Vec<&str> = json
+            .get("remote")
+            .and_then(|r| r.get("urls"))
+            .and_then(|u| u.as_array())
+            .expect("Capability must declare remote.urls strictly scoped to loopback")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            remote_urls,
+            vec!["http://127.0.0.1:*"],
+            "Capability {} must restrict remote.urls strictly to [\"http://127.0.0.1:*\"] (got: {remote_urls:?})",
+            path.display()
+        );
     }
     assert!(checked >= 1, "Expected at least one capability JSON file");
 }

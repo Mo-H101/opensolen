@@ -679,6 +679,13 @@ mod tests {
         assert!(validate_bootstrap_window_and_origin("main", Some(&evil_origin), 18080).is_err());
         assert!(validate_bootstrap_window_and_origin("main", Some(&loopback_wrong_port), 18080).is_err());
         assert!(validate_bootstrap_window_and_origin("main", None, 18080).is_err());
+
+        // Exact backend_url() format navigated to by lib.rs must pass validation
+        let navigated_url = format!("http://127.0.0.1:{}", services::BACKEND_PORT);
+        assert!(
+            validate_bootstrap_window_and_origin("main", Some(&navigated_url), services::BACKEND_PORT)
+                .is_ok()
+        );
     }
 
     #[test]

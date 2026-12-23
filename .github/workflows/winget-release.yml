@@ -18,11 +18,11 @@ jobs:
   winget-publish:
     name: Submit OpenSolen to microsoft/winget-pkgs
     runs-on: windows-latest
-    env:
-      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
       - name: Skip when WINGET_TOKEN secret is not configured
         id: check_token
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         shell: pwsh
         run: |
           if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) {

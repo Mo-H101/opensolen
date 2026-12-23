@@ -1,13 +1,27 @@
-# Runtime data & databases
+# Runtime data, backups & databases
 data/
+staged/
+backups/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 
-# Environment secrets
+# Environment secrets & keys
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+!env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.kdbx
+*.vault
 
 # Python
 .venv/

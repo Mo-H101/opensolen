@@ -184,4 +184,76 @@ describe('Desktop IPC module-private bootstrap', () => {
     await expect(syncDesktopActiveWork(1, true)).resolves.toBeUndefined();
     await expect(syncDesktopActiveWork(0, false)).resolves.toBeUndefined();
   });
+
+  it('auto-authenticates on Tauri boot via get_desktop_bootstrap -> desktop-exchange -> auth/status without triggering AuthLockScreen', async () => {
+    const secretIpcToken = 'fresh-install-256bit-ipc-token-xyz789';
+    const callOrder: string[] = [];
+
+    const invokeMock = vi.fn(async (cmd: string) => {
+      callOrder.push(`invoke:${cmd}`);
+      if (cmd === 'get_desktop_bootstrap') {
+        return {
+          apiBaseUrl: mockApiBase,
+          ipcToken: secretIpcToken,
+          ipcHeader: 'X-OpenSolen-IPC-Token',
+        };
+      }
+      return undefined;
+    });
+
+    // Simulate WebView2 navigated to http://127.0.0.1:<port> with __TAURI_INTERNALS__
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      invoke: invokeMock,
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      const ipcHeaderVal = headers.get('X-OpenSolen-IPC-Token');
+
+      if (url.endsWith('/api/auth/desktop-exchange')) {
+        callOrder.push('POST:/api/auth/desktop-exchange');
+        expect(ipcHeaderVal).toBe(secretIpcToken);
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url.endsWith('/api/auth/status')) {
+        callOrder.push('GET:/api/auth/status');
+        const authed = ipcHeaderVal === secretIpcToken;
+        return new Response(
+          JSON.stringify({
+            auth_enabled: true,
+            authenticated: authed,
+            localhost_bypass: authed,
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
+      }
+
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    // App mount calls fetchAuthStatus() first; apiFetch must bootstrap -> exchange -> status in order
+    const status = await fetchAuthStatus();
+    expect(callOrder).toEqual([
+      'invoke:get_desktop_bootstrap',
+      'POST:/api/auth/desktop-exchange',
+      'GET:/api/auth/status',
+    ]);
+    expect(status).toEqual({
+      auth_enabled: true,
+      authenticated: true,
+      localhost_bypass: true,
+    });
+    // App.tsx lock condition: authChecked && authStatus.auth_enabled && !authStatus.authenticated
+    const isLocked = Boolean(status.auth_enabled && !status.authenticated);
+    expect(isLocked).toBe(false);
+  });
 });

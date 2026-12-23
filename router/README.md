@@ -5,14 +5,14 @@ OpenSolen delegates LLM routing, provider failover, and free-tier model catalogs
 ## 1. Clone FreeLLMAPI (Windows PowerShell)
 
 ```powershell
-cd D:\Projects\OpenSolen\router
+cd router
 git clone https://github.com/tashfeenahmed/freellmapi.git
 cd freellmapi
 ```
 
 ## 2. Generate `ENCRYPTION_KEY` & Create `.env`
 
-Copy `D:\Projects\OpenSolen\router\env.example` into `D:\Projects\OpenSolen\router\freellmapi\.env` and populate a 64-character hex `ENCRYPTION_KEY`:
+Copy `router/env.example` into `router/freellmapi/.env` and populate a 64-character hex `ENCRYPTION_KEY`:
 
 ```powershell
 Copy-Item ..\env.example .env
@@ -37,7 +37,7 @@ FREELLMAPI_CONTEXT_HANDOFF=on_model_switch
 ### Option A: Node 20+
 
 ```powershell
-cd D:\Projects\OpenSolen\router\freellmapi
+cd router\freellmapi
 npm install
 npm run build
 npm start
@@ -46,7 +46,7 @@ npm start
 ### Option B: Docker Compose
 
 ```powershell
-cd D:\Projects\OpenSolen\router\freellmapi
+cd router\freellmapi
 docker compose up -d --build
 ```
 
@@ -54,5 +54,5 @@ docker compose up -d --build
 
 Once FreeLLMAPI is running on port `3001`:
 1. Add your provider API keys and create a client API key in FreeLLMAPI.
-2. Copy `D:\Projects\OpenSolen\backend\env.example` to `D:\Projects\OpenSolen\backend\.env` and set `FREELLMAPI_API_KEY` to your generated key.
+2. Copy `backend/env.example` to `backend/.env` and set `FREELLMAPI_API_KEY` to your generated key.
 3. Verify health by calling `GET /api/health` on the OpenSolen backend (`http://127.0.0.1:8080`).

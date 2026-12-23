@@ -233,15 +233,28 @@ pub struct ServiceSupervisor {
     restart_in_progress: AtomicBool,
 }
 
-/// Checks if a directory looks like the OpenSolen repository root.
+/// Checks if a directory looks like a valid OpenSolen root (dev checkout or packaged runtime layout).
 pub fn is_opensolen_root(candidate: &Path) -> bool {
-    candidate.join("backend").join("app").join("main.py").is_file()
-        && candidate.join("start-opensolen.ps1").is_file()
+    let is_dev_root = candidate.join("backend").join("app").join("main.py").is_file()
+        && candidate.join("start-opensolen.ps1").is_file();
+    let is_packaged_root = candidate
+        .join("runtime")
+        .join("python")
+        .join("python.exe")
+        .is_file()
+        && candidate
+            .join("runtime")
+            .join("backend")
+            .join("app")
+            .join("main.py")
+            .is_file();
+    is_dev_root || is_packaged_root
 }
 
 /// Pure, testable OpenSolen root resolution:
 /// 1. `OPENSOLEN_ROOT` env override (if set and non-empty)
-/// 2. Walk up from `exe_path` until `backend/app/main.py` and `start-opensolen.ps1` exist
+/// 2. Walk up from `exe_path` until either dev (`backend/app/main.py` + `start-opensolen.ps1`)
+///    or packaged (`runtime/python/python.exe` + `runtime/backend/app/main.py`) layout exists
 /// 3. Fallback path (e.g. `D:\Projects\OpenSolen`) if present
 pub fn resolve_opensolen_root_from(
     env_override: Option<&str>,
@@ -291,21 +304,32 @@ pub fn logs_dir_for(root: &Path) -> PathBuf {
     root.join("data").join("logs")
 }
 
-/// Returns `true` if `frontend/dist/index.html` exists under `root`.
+/// Returns `true` if `index.html` exists in packaged (`runtime/frontend/dist`) or dev (`frontend/dist`) layout under `root`.
 pub fn has_frontend_dist(root: &Path) -> bool {
-    root.join("frontend")
+    root.join("runtime")
+        .join("frontend")
         .join("dist")
         .join("index.html")
         .is_file()
+        || root
+            .join("frontend")
+            .join("dist")
+            .join("index.html")
+            .is_file()
+}
+
+/// Build lean Node.js V8 launch flags for FreeLLMAPI Router targeting a specific entry script.
+pub fn build_node_router_args_for(entry: &str) -> Vec<String> {
+    vec![
+        "--max-old-space-size=256".to_string(),
+        "--optimize-for-size".to_string(),
+        entry.to_string(),
+    ]
 }
 
 /// Build lean Node.js V8 launch flags for FreeLLMAPI Router (M5.2 / SPEC_06 §4).
 pub fn build_node_router_args() -> Vec<String> {
-    vec![
-        "--max-old-space-size=256".to_string(),
-        "--optimize-for-size".to_string(),
-        "server/dist/index.js".to_string(),
-    ]
+    build_node_router_args_for("server/dist/index.js")
 }
 
 /// Build lean Python launch flags for OpenSolen FastAPI Backend (M5.2 / SPEC_06 §4).
@@ -338,10 +362,19 @@ pub fn build_service_specs_with_router_token(
 ) -> Vec<ServiceSpec> {
     let logs_dir = logs_dir_for(root);
 
-    // 1. FreeLLMAPI Router (:3001) — locked to 127.0.0.1 with ephemeral router_token
-    let freellm_dir = root.join("router").join("freellmapi");
-    let freellm_entry = freellm_dir.join("server").join("dist").join("index.js");
-    let freellm_available = freellm_dir.is_dir() && freellm_entry.is_file();
+    // 1. FreeLLMAPI Router (:3001) — locked to 127.0.0.1 with ephemeral router_token.
+    // Prefer staged embedded runtime (runtime/node/node.exe + runtime/router/router.cjs)
+    // in installed and portable layouts; fall back to dev checkout (router/freellmapi).
+    let staged_node_exe = root.join("runtime").join("node").join("node.exe");
+    let staged_router_dir = root.join("runtime").join("router");
+    let staged_router_cjs = staged_router_dir.join("router.cjs");
+    let staged_router_modules = staged_router_dir.join("node_modules");
+    let staged_freellm_available = staged_node_exe.is_file() && staged_router_cjs.is_file();
+
+    let dev_freellm_dir = root.join("router").join("freellmapi");
+    let dev_freellm_entry = dev_freellm_dir.join("server").join("dist").join("index.js");
+    let dev_freellm_available = dev_freellm_dir.is_dir() && dev_freellm_entry.is_file();
+
     let mut freellm_env = vec![
         ("HOST_BIND".to_string(), "127.0.0.1".to_string()),
         ("ALLOWED_HOSTS".to_string(), "127.0.0.1,localhost".to_string()),
@@ -353,36 +386,86 @@ pub fn build_service_specs_with_router_token(
             freellm_env.push(("ROUTER_TOKEN".to_string(), tok.to_string()));
         }
     }
+    let (freellm_program, freellm_args, freellm_cwd, freellm_available, freellm_reason) =
+        if staged_freellm_available {
+            if staged_router_modules.is_dir() {
+                freellm_env.push((
+                    "NODE_PATH".to_string(),
+                    staged_router_modules.to_string_lossy().into_owned(),
+                ));
+            }
+            (
+                staged_node_exe,
+                build_node_router_args_for("router.cjs"),
+                staged_router_dir,
+                true,
+                None,
+            )
+        } else if dev_freellm_available {
+            (
+                PathBuf::from("node"),
+                build_node_router_args(),
+                dev_freellm_dir,
+                true,
+                None,
+            )
+        } else {
+            (
+                PathBuf::from("node"),
+                build_node_router_args(),
+                dev_freellm_dir,
+                false,
+                Some(
+                    "runtime/node/node.exe + runtime/router/router.cjs or router/freellmapi not installed"
+                        .to_string(),
+                ),
+            )
+        };
     let freellm_spec = ServiceSpec {
         kind: ServiceKind::FreeLlmApi,
-        program: PathBuf::from("node"),
-        args: build_node_router_args(),
-        working_dir: freellm_dir,
+        program: freellm_program,
+        args: freellm_args,
+        working_dir: freellm_cwd,
         env: freellm_env,
         log_path: logs_dir.join(ServiceKind::FreeLlmApi.log_filename()),
         available: freellm_available,
-        unavailable_reason: if freellm_available {
-            None
-        } else {
-            Some("router/freellmapi not installed".to_string())
-        },
+        unavailable_reason: freellm_reason,
     };
 
     // 2. OpenSolen Backend (SO_EXCLUSIVEADDRUSE dynamic binding + --ipc-stdin)
-    let backend_dir = root.join("backend");
-    let venv_python = backend_dir
+    // Prefer staged embedded runtime (runtime/python/python.exe + runtime/backend/app/main.py)
+    // in installed and portable layouts; fall back to dev checkout (backend/.venv).
+    let staged_backend_dir = root.join("runtime").join("backend");
+    let staged_backend_main = staged_backend_dir.join("app").join("main.py");
+    let embedded_python = root.join("runtime").join("python").join("python.exe");
+    let staged_backend_available = embedded_python.is_file() && staged_backend_main.is_file();
+
+    let dev_backend_dir = root.join("backend");
+    let venv_python = dev_backend_dir
         .join(".venv")
         .join("Scripts")
         .join("python.exe");
-    let embedded_python = root.join("runtime").join("python").join("python.exe");
-    let (python_exe, is_embedded_runtime) = if venv_python.is_file() {
-        (venv_python, false)
-    } else if embedded_python.is_file() {
-        (embedded_python, true)
-    } else {
-        (venv_python, false)
-    };
-    let backend_available = backend_dir.is_dir() && python_exe.is_file();
+    let dev_backend_available = dev_backend_dir.is_dir() && venv_python.is_file();
+
+    let (python_exe, backend_dir, is_embedded_runtime, backend_available, backend_reason) =
+        if staged_backend_available {
+            (embedded_python, staged_backend_dir, true, true, None)
+        } else if dev_backend_available {
+            (venv_python, dev_backend_dir, false, true, None)
+        } else if dev_backend_dir.is_dir() && embedded_python.is_file() {
+            (embedded_python, dev_backend_dir, true, true, None)
+        } else {
+            (
+                venv_python,
+                dev_backend_dir,
+                false,
+                false,
+                Some(
+                    "runtime/python/python.exe + runtime/backend/app/main.py or backend/.venv/Scripts/python.exe not found"
+                        .to_string(),
+                ),
+            )
+        };
     let backend_spec = ServiceSpec {
         kind: ServiceKind::Backend,
         program: python_exe,
@@ -394,11 +477,7 @@ pub fn build_service_specs_with_router_token(
         ],
         log_path: logs_dir.join(ServiceKind::Backend.log_filename()),
         available: backend_available,
-        unavailable_reason: if backend_available {
-            None
-        } else {
-            Some("backend/.venv/Scripts/python.exe not found".to_string())
-        },
+        unavailable_reason: backend_reason,
     };
 
     vec![freellm_spec, backend_spec]
@@ -1539,6 +1618,129 @@ mod tests {
         assert_eq!(
             backend.log_path,
             root.join("data").join("logs").join("desktop-backend.log")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefers_staged_embedded_router_with_node_path_over_dev_fallback() {
+        let root = make_temp_dir("staged-router");
+
+        // 1. Neither staged nor dev exists -> unavailable (Skipped)
+        let missing_specs = build_service_specs_with_router_token(&root, None);
+        let missing_freellm = &missing_specs[0];
+        assert_eq!(missing_freellm.kind, ServiceKind::FreeLlmApi);
+        assert!(!missing_freellm.available);
+        assert!(missing_freellm.unavailable_reason.is_some());
+
+        // 2. Both staged embedded runtime and dev checkout exist -> staged wins
+        let dev_entry = root
+            .join("router")
+            .join("freellmapi")
+            .join("server")
+            .join("dist")
+            .join("index.js");
+        fs::create_dir_all(dev_entry.parent().unwrap()).unwrap();
+        fs::write(&dev_entry, "// dev stub").unwrap();
+
+        let staged_node = root.join("runtime").join("node").join("node.exe");
+        let staged_router_dir = root.join("runtime").join("router");
+        let staged_router_cjs = staged_router_dir.join("router.cjs");
+        let staged_modules = staged_router_dir.join("node_modules");
+        fs::create_dir_all(staged_node.parent().unwrap()).unwrap();
+        fs::write(&staged_node, b"").unwrap();
+        fs::create_dir_all(&staged_modules).unwrap();
+        fs::write(&staged_router_cjs, "// staged stub").unwrap();
+
+        let specs = build_service_specs_with_router_token(&root, Some("tok-staged"));
+        let freellm = &specs[0];
+        assert_eq!(freellm.kind, ServiceKind::FreeLlmApi);
+        assert!(freellm.available);
+        assert_eq!(freellm.unavailable_reason, None);
+        assert_eq!(freellm.program, staged_node);
+        assert_eq!(freellm.working_dir, staged_router_dir);
+        assert_eq!(
+            freellm.args,
+            vec![
+                "--max-old-space-size=256",
+                "--optimize-for-size",
+                "router.cjs",
+            ]
+        );
+        assert!(freellm
+            .env
+            .iter()
+            .any(|(k, v)| k == "NODE_PATH" && Path::new(v) == staged_modules.as_path()));
+        assert!(freellm
+            .env
+            .iter()
+            .any(|(k, v)| k == "FREELLMAPI_API_KEY" && v == "tok-staged"));
+        assert!(freellm
+            .env
+            .iter()
+            .any(|(k, v)| k == "ROUTER_TOKEN" && v == "tok-staged"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_packaged_runtime_root_and_builds_backend_spec_without_dev_files() {
+        let root = make_temp_dir("packaged-root");
+        let exe_path = root.join("OpenSolen.exe");
+        fs::write(&exe_path, b"").unwrap();
+
+        // Only packaged runtime layout exists: no start-opensolen.ps1, no <root>/backend/
+        let embedded_python = root.join("runtime").join("python").join("python.exe");
+        let staged_backend_dir = root.join("runtime").join("backend");
+        let staged_main_py = staged_backend_dir.join("app").join("main.py");
+        fs::create_dir_all(embedded_python.parent().unwrap()).unwrap();
+        fs::write(&embedded_python, b"").unwrap();
+        fs::create_dir_all(staged_main_py.parent().unwrap()).unwrap();
+        fs::write(&staged_main_py, "# stub").unwrap();
+
+        assert!(!root.join("start-opensolen.ps1").exists());
+        assert!(!root.join("backend").exists());
+        assert!(is_opensolen_root(&root));
+
+        assert!(!has_frontend_dist(&root));
+        let staged_dist_index = root
+            .join("runtime")
+            .join("frontend")
+            .join("dist")
+            .join("index.html");
+        fs::create_dir_all(staged_dist_index.parent().unwrap()).unwrap();
+        fs::write(&staged_dist_index, "<html></html>").unwrap();
+        assert!(has_frontend_dist(&root));
+
+        let resolved = resolve_opensolen_root_from(
+            None,
+            Some(&exe_path),
+            Path::new("Z:\\nonexistent-opensolen-fallback"),
+        );
+        assert_eq!(resolved, root);
+
+        let specs = build_service_specs_with_router_token(&root, Some("tok-pkg"));
+        let backend = &specs[1];
+        assert_eq!(backend.kind, ServiceKind::Backend);
+        assert!(backend.available);
+        assert_eq!(backend.unavailable_reason, None);
+        assert_eq!(backend.program, embedded_python);
+        assert_eq!(backend.working_dir, staged_backend_dir);
+        assert_eq!(
+            backend.args,
+            vec![
+                "-I",
+                "-s",
+                "-B",
+                "-m",
+                "app.main",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8080",
+                "--ipc-stdin",
+            ]
         );
 
         let _ = fs::remove_dir_all(&root);

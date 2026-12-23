@@ -270,3 +270,25 @@ fn nsis_installer_hooks_enforce_static_safety_invariants() {
         "NSIS_HOOK_POSTINSTALL must verify runtime-manifest.json before swapping runtime"
     );
 }
+
+#[test]
+fn tauri_bundle_conf_includes_runtime_tar_for_nsis_hook() {
+    let conf_path = manifest_dir().join("tauri.bundle.conf.json");
+    let raw = fs::read_to_string(&conf_path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", conf_path.display()));
+    let json: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("Invalid JSON in tauri.bundle.conf.json: {e}"));
+
+    let resources: Vec<&str> = json
+        .get("bundle")
+        .and_then(|b| b.get("resources"))
+        .and_then(|r| r.as_array())
+        .expect("bundle.resources must be an array in tauri.bundle.conf.json")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        resources.contains(&"resources/runtime.tar"),
+        "tauri.bundle.conf.json must include resources/runtime.tar (got: {resources:?})"
+    );
+}

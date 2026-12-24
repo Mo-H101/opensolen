@@ -1,92 +1,105 @@
 {
-  "manifest_version": 1,
-  "packs": [
-    {
-      "id": "voice-en-kokoro",
-      "name": "Offline Neural Voice EN (Kokoro-82M)",
-      "description": "100% offline English neural text-to-speech powered by Kokoro-82M int8 via sherpa-onnx (zero espeak-ng).",
-      "category": "voice",
-      "license": "Apache-2.0",
-      "expected_bytes": 125829120,
-      "unpacked_bytes": 157286400,
-      "archive_format": "tar.bz2",
-      "download_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2",
-      "sha256": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
-      "verified_executables": {},
-      "license_notice": "Kokoro-82M weights and sherpa-onnx runtime are distributed under Apache-2.0.",
-      "model_card": {
-        "model_id": "hexgrad/Kokoro-82M",
-        "license": "Apache-2.0",
-        "quantization": "int8",
-        "languages": ["en-US", "en-GB"],
-        "commercial_use": "Permitted under Apache-2.0"
-      }
-    },
-    {
-      "id": "voice-fa-piper",
-      "name": "Offline Neural Voice FA (Piper Isolated)",
-      "description": "Optional offline Persian neural TTS running in a process-isolated piper-helper.exe (--stdio) binary with fa_IR-amir-medium weights.",
-      "category": "voice",
-      "license": "GPL-3.0 (isolated helper binary) + MIT/CC voice weights",
-      "expected_bytes": 89128960,
-      "unpacked_bytes": 115343360,
-      "archive_format": "zip",
-      "download_url": "https://github.com/rhasspy/piper/releases",
-      "sha256": "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3",
-      "verified_executables": {
-        "piper-helper.exe": "c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
-      },
-      "license_notice": "piper-helper.exe is an optional, user-downloaded GPL-3.0 isolated subprocess communicating strictly over stdin/stdout pipes. OpenSolen core remains 100% Apache-2.0.",
-      "provenance_notice": "fa_IR-amir-medium is sourced from Open Home Foundation (OHF) Piper voices. See OHF COMMERCIAL_USE.md: third-party voice dataset provenance varies by speaker; review OHF COMMERCIAL_USE.md before commercial redistribution.",
-      "model_card": {
-        "model_id": "rhasspy/piper-voices/fa/fa_IR/amir/medium",
-        "model_card_url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/fa/fa_IR/amir/medium/MODEL_CARD",
-        "license": "MIT / OHF voice model card (review OHF COMMERCIAL_USE.md)",
-        "ohf_commercial_use_status": "Review OHF COMMERCIAL_USE.md; optional user-initiated download only",
-        "isolation": "Separate process (piper-helper.exe --stdio), zero in-process linking",
-        "languages": ["fa-IR"]
-      }
-    },
-    {
-      "id": "rag-bge-small",
-      "name": "Document RAG Search (BAAI/bge-small-en-v1.5)",
-      "description": "Local semantic embedding model for multi-document PDF & Notebook RAG vector search.",
-      "category": "rag",
-      "license": "MIT",
-      "expected_bytes": 136314880,
-      "unpacked_bytes": 167772160,
-      "archive_format": "zip",
-      "download_url": "https://huggingface.co/BAAI/bge-small-en-v1.5",
-      "sha256": "d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5",
-      "verified_executables": {},
-      "license_notice": "BAAI/bge-small-en-v1.5 is licensed under the MIT License.",
-      "model_card": {
-        "model_id": "BAAI/bge-small-en-v1.5",
-        "model_card_url": "https://huggingface.co/BAAI/bge-small-en-v1.5",
-        "license": "MIT",
-        "embedding_dim": 384,
-        "languages": ["en"],
-        "commercial_use": "Permitted under MIT"
-      }
-    },
-    {
-      "id": "browser-playwright",
-      "name": "Web Browser Agent (Playwright Chromium)",
-      "description": "Isolated headless Chromium runtime routed through OpenSolen's local SSRF-filtering egress proxy for autonomous web research.",
-      "category": "browser",
-      "license": "Apache-2.0",
-      "expected_bytes": 188743680,
-      "unpacked_bytes": 314572800,
-      "install_method": "playwright_cli",
-      "archive_format": "zip",
-      "download_url": "https://github.com/microsoft/playwright",
-      "sha256": "",
-      "verified_executables": {},
-      "license_notice": "Playwright is licensed under Apache-2.0; Chromium components are distributed under BSD-3-Clause and compatible open-source licenses.",
-      "model_card": {
-        "runtime": "Playwright Chromium (isolated profile + SSRF proxy)",
-        "license": "Apache-2.0 / BSD-3-Clause"
-      }
-    }
-  ]
+    "manifest_version":  1,
+    "packs":  [
+                  {
+                      "id":  "voice-en-kokoro",
+                      "name":  "Offline Neural Voice EN (Kokoro-82M)",
+                      "description":  "100% offline English neural text-to-speech powered by Kokoro-82M int8 via sherpa-onnx (zero espeak-ng).",
+                      "category":  "voice",
+                      "license":  "Apache-2.0",
+                      "expected_bytes":  92361116,
+                      "unpacked_bytes":  157286400,
+                      "archive_format":  "onnx",
+                      "download_url":  "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx",
+                      "sha256":  "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478",
+                      "verified_executables":  {
+
+                                               },
+                      "license_notice":  "Kokoro-82M weights and sherpa-onnx runtime are distributed under Apache-2.0.",
+                      "model_card":  {
+                                         "model_id":  "hexgrad/Kokoro-82M",
+                                         "license":  "Apache-2.0",
+                                         "quantization":  "int8",
+                                         "languages":  [
+                                                           "en-US",
+                                                           "en-GB"
+                                                       ],
+                                         "commercial_use":  "Permitted under Apache-2.0"
+                                     }
+                  },
+                  {
+                      "id":  "voice-fa-piper",
+                      "name":  "Offline Neural Voice FA (Piper Isolated)",
+                      "description":  "Optional offline Persian neural TTS running in a process-isolated piper-helper.exe (--stdio) binary with fa_IR-amir-medium weights.",
+                      "category":  "voice",
+                      "license":  "GPL-3.0 (isolated helper binary) + MIT/CC voice weights",
+                      "expected_bytes":  63531379,
+                      "unpacked_bytes":  115343360,
+                      "archive_format":  "onnx",
+                      "download_url":  "https://huggingface.co/rhasspy/piper-voices/resolve/main/fa/fa_IR/amir/medium/fa_IR-amir-medium.onnx",
+                      "sha256":  "fb815380d969ea372b0b21b0de14421f58fe481047e153e69685d079b6e1a9d1",
+                      "verified_executables":  {
+                                                   "piper-helper.exe":  "c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
+                                               },
+                      "license_notice":  "piper-helper.exe is an optional, user-downloaded GPL-3.0 isolated subprocess communicating strictly over stdin/stdout pipes. OpenSolen core remains 100% Apache-2.0.",
+                      "provenance_notice":  "fa_IR-amir-medium is sourced from Open Home Foundation (OHF) Piper voices. See OHF COMMERCIAL_USE.md: third-party voice dataset provenance varies by speaker; review OHF COMMERCIAL_USE.md before commercial redistribution.",
+                      "model_card":  {
+                                         "model_id":  "rhasspy/piper-voices/fa/fa_IR/amir/medium",
+                                         "model_card_url":  "https://huggingface.co/rhasspy/piper-voices/resolve/main/fa/fa_IR/amir/medium/MODEL_CARD",
+                                         "license":  "MIT / OHF voice model card (review OHF COMMERCIAL_USE.md)",
+                                         "ohf_commercial_use_status":  "Review OHF COMMERCIAL_USE.md; optional user-initiated download only",
+                                         "isolation":  "Separate process (piper-helper.exe --stdio), zero in-process linking",
+                                         "languages":  [
+                                                           "fa-IR"
+                                                       ]
+                                     }
+                  },
+                  {
+                      "id":  "rag-bge-small",
+                      "name":  "Document RAG Search (BAAI/bge-small-en-v1.5)",
+                      "description":  "Local semantic embedding model for multi-document PDF \u0026 Notebook RAG vector search.",
+                      "category":  "rag",
+                      "license":  "MIT",
+                      "expected_bytes":  133093490,
+                      "unpacked_bytes":  167772160,
+                      "archive_format":  "onnx",
+                      "download_url":  "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/main/onnx/model.onnx",
+                      "sha256":  "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35",
+                      "verified_executables":  {
+
+                                               },
+                      "license_notice":  "BAAI/bge-small-en-v1.5 is licensed under the MIT License.",
+                      "model_card":  {
+                                         "model_id":  "BAAI/bge-small-en-v1.5",
+                                         "model_card_url":  "https://huggingface.co/BAAI/bge-small-en-v1.5",
+                                         "license":  "MIT",
+                                         "embedding_dim":  384,
+                                         "languages":  [
+                                                           "en"
+                                                       ],
+                                         "commercial_use":  "Permitted under MIT"
+                                     }
+                  },
+                  {
+                      "id":  "browser-playwright",
+                      "name":  "Web Browser Agent (Playwright Chromium)",
+                      "description":  "Isolated headless Chromium runtime routed through OpenSolen\u0027s local SSRF-filtering egress proxy for autonomous web research.",
+                      "category":  "browser",
+                      "license":  "Apache-2.0",
+                      "expected_bytes":  188743680,
+                      "unpacked_bytes":  314572800,
+                      "install_method":  "playwright_cli",
+                      "archive_format":  "zip",
+                      "download_url":  "https://github.com/microsoft/playwright",
+                      "sha256":  "",
+                      "verified_executables":  {
+
+                                               },
+                      "license_notice":  "Playwright is licensed under Apache-2.0; Chromium components are distributed under BSD-3-Clause and compatible open-source licenses.",
+                      "model_card":  {
+                                         "runtime":  "Playwright Chromium (isolated profile + SSRF proxy)",
+                                         "license":  "Apache-2.0 / BSD-3-Clause"
+                                     }
+                  }
+              ]
 }

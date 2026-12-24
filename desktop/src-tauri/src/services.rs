@@ -355,14 +355,51 @@ pub fn build_python_launch_args(is_embedded_runtime: bool, port: u16) -> Vec<Str
     args
 }
 
+/// Loads or creates a persistent 32-byte (64 lowercase hex chars) AES-256-GCM
+/// encryption key for the local Model Router at `<root>/data/.router-encryption-key`.
+/// Never logs the key value.
+pub fn load_or_create_router_encryption_key(root: &Path) -> Result<String, String> {
+    let data_dir = root.join("data");
+    let key_path = data_dir.join(".router-encryption-key");
+
+    if let Ok(existing) = fs::read_to_string(&key_path) {
+        let trimmed = existing.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(trimmed.to_ascii_lowercase());
+        }
+    }
+
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| format!("CSPRNG failed: {err}"))?;
+    let hex_key = bytes_to_lower_hex(&bytes);
+
+    fs::create_dir_all(&data_dir)
+        .map_err(|err| format!("failed to create {}: {err}", data_dir.display()))?;
+    let tmp_path = data_dir.join(format!(".router-encryption-key.tmp-{}", std::process::id()));
+    if fs::write(&tmp_path, &hex_key).is_ok() {
+        if fs::rename(&tmp_path, &key_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            fs::write(&key_path, &hex_key)
+                .map_err(|err| format!("failed to write {}: {err}", key_path.display()))?;
+        }
+    } else {
+        fs::write(&key_path, &hex_key)
+            .map_err(|err| format!("failed to write {}: {err}", key_path.display()))?;
+    }
+
+    Ok(hex_key)
+}
+
 /// Build the 2 service command specs with scoped lockdown env vars and lean runtime flags.
 pub fn build_service_specs_with_router_token(
     root: &Path,
     router_token: Option<&str>,
 ) -> Vec<ServiceSpec> {
     let logs_dir = logs_dir_for(root);
+    let router_db_path = root.join("data").join("freeapi.db");
+    let router_db_path_str = router_db_path.to_string_lossy().into_owned();
 
-    // 1. FreeLLMAPI Router (:3001) — locked to 127.0.0.1 with ephemeral router_token.
+    // 1. FreeLLMAPI Router (:3001) — locked strictly to 127.0.0.1 with persistent ENCRYPTION_KEY.
     // Prefer staged embedded runtime (runtime/node/node.exe + runtime/router/router.cjs)
     // in installed and portable layouts; fall back to dev checkout (router/freellmapi).
     let staged_node_exe = root.join("runtime").join("node").join("node.exe");
@@ -376,10 +413,15 @@ pub fn build_service_specs_with_router_token(
     let dev_freellm_available = dev_freellm_dir.is_dir() && dev_freellm_entry.is_file();
 
     let mut freellm_env = vec![
+        ("HOST".to_string(), "127.0.0.1".to_string()),
         ("HOST_BIND".to_string(), "127.0.0.1".to_string()),
         ("ALLOWED_HOSTS".to_string(), "127.0.0.1,localhost".to_string()),
         ("CATALOG_SYNC_DISABLED".to_string(), "1".to_string()),
+        ("FREEAPI_DB_PATH".to_string(), router_db_path_str.clone()),
     ];
+    if let Ok(enc_key) = load_or_create_router_encryption_key(root) {
+        freellm_env.push(("ENCRYPTION_KEY".to_string(), enc_key));
+    }
     if let Some(tok) = router_token {
         if !tok.is_empty() {
             freellm_env.push(("FREELLMAPI_API_KEY".to_string(), tok.to_string()));
@@ -474,6 +516,7 @@ pub fn build_service_specs_with_router_token(
         env: vec![
             ("OPENSOLEN_SERVE_FRONTEND".to_string(), "true".to_string()),
             ("OPENSOLEN_IPC_STDIN".to_string(), "1".to_string()),
+            ("FREEAPI_DB_PATH".to_string(), router_db_path_str),
         ],
         log_path: logs_dir.join(ServiceKind::Backend.log_filename()),
         available: backend_available,
@@ -1571,6 +1614,10 @@ mod tests {
         assert!(freellm
             .env
             .iter()
+            .any(|(k, v)| k == "HOST" && v == "127.0.0.1"));
+        assert!(freellm
+            .env
+            .iter()
             .any(|(k, v)| k == "HOST_BIND" && v == "127.0.0.1"));
         assert!(freellm
             .env
@@ -1580,6 +1627,23 @@ mod tests {
             .env
             .iter()
             .any(|(k, v)| k == "CATALOG_SYNC_DISABLED" && v == "1"));
+        assert!(freellm
+            .env
+            .iter()
+            .any(|(k, v)| k == "FREEAPI_DB_PATH" && Path::new(v) == root.join("data").join("freeapi.db").as_path()));
+        let enc_key = freellm
+            .env
+            .iter()
+            .find(|(k, _)| k == "ENCRYPTION_KEY")
+            .map(|(_, v)| v.as_str())
+            .expect("ENCRYPTION_KEY must be set on router ServiceSpec");
+        assert_eq!(enc_key.len(), 64);
+        assert!(enc_key.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            load_or_create_router_encryption_key(&root).unwrap(),
+            enc_key,
+            "ENCRYPTION_KEY must persist across restarts"
+        );
         assert!(freellm
             .env
             .iter()

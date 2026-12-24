@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from pathlib import Path
+import sqlite3
 import time
 from typing import Any, AsyncIterator, Optional
 
@@ -58,6 +61,8 @@ class FreeLLMAPIClient:
         self._catalog_ids: list[str] = []
         self._catalog_fetched_at: float = 0.0
         self._catalog_ttl_seconds: float = 300.0
+        self._discovered_router_key: str = ""
+        self._discovered_router_key_db_path: str = ""
 
     def get_cached_model_ids(self) -> list[str]:
         """Return cached live model IDs if fresh (within 5-min TTL), else empty list."""
@@ -122,7 +127,52 @@ class FreeLLMAPIClient:
         assert self._client is not None
         return self._client
 
+    def _read_local_router_unified_key(self, *, force_refresh: bool = False) -> str:
+        """Read FreeLLMAPI's persisted unified_api_key from FREEAPI_DB_PATH (read-only)."""
+        raw_db_path = (os.environ.get("FREEAPI_DB_PATH") or "").strip()
+        if not raw_db_path:
+            return ""
+        if (
+            not force_refresh
+            and self._discovered_router_key
+            and self._discovered_router_key_db_path == raw_db_path
+        ):
+            return self._discovered_router_key
+
+        db_path = Path(raw_db_path)
+        if not db_path.is_file():
+            return ""
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=1.0)
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'unified_api_key'"
+            ).fetchone()
+            if row and isinstance(row[0], str) and row[0].strip():
+                key = row[0].strip()
+                self._discovered_router_key = key
+                self._discovered_router_key_db_path = raw_db_path
+                from app.core.redaction import secret_redactor
+
+                secret_redactor.register(key)
+                return key
+        except Exception:
+            return ""
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return ""
+
     def _effective_api_key(self) -> str:
+        # When supervised with a local FreeLLMAPI SQLite DB, prefer its unified_api_key
+        # so fresh desktop installs authenticate cleanly out of the box.
+        local_unified = self._read_local_router_unified_key()
+        if local_unified:
+            return local_unified
+
         from app.core.ipc import ipc_state
 
         router_token = ipc_state.get_router_token()
@@ -156,6 +206,12 @@ class FreeLLMAPIClient:
                 headers=self._headers(include_content_type=False),
                 timeout=5.0,
             )
+            if response.status_code == 401 and self._read_local_router_unified_key(force_refresh=True):
+                response = await client.get(
+                    url,
+                    headers=self._headers(include_content_type=False),
+                    timeout=5.0,
+                )
             if response.status_code < 400:
                 return True, f"HTTP {response.status_code}"
             return False, f"HTTP {response.status_code}: {self._safe_error(response.status_code, response.text)}"
@@ -174,6 +230,12 @@ class FreeLLMAPIClient:
                 headers=self._headers(include_content_type=False),
                 timeout=15.0,
             )
+            if response.status_code == 401 and self._read_local_router_unified_key(force_refresh=True):
+                response = await client.get(
+                    url,
+                    headers=self._headers(include_content_type=False),
+                    timeout=15.0,
+                )
         except httpx.TimeoutException as exc:
             raise FreeLLMAPITimeout("Model Router model discovery timed out.") from exc
         except httpx.HTTPError as exc:
@@ -220,6 +282,12 @@ class FreeLLMAPIClient:
                 headers=self._headers(include_content_type=True),
                 json=request_payload,
             )
+            if response.status_code == 401 and self._read_local_router_unified_key(force_refresh=True):
+                response = await client.post(
+                    url,
+                    headers=self._headers(include_content_type=True),
+                    json=request_payload,
+                )
         except httpx.TimeoutException as exc:
             raise FreeLLMAPITimeout("Model Router request timed out.") from exc
         except httpx.HTTPError as exc:

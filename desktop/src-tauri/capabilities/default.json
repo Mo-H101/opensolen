@@ -3,8 +3,9 @@
   "identifier": "default",
   "description": "Least-privilege capability strictly bound to OpenSolen desktop main window",
   "windows": ["main"],
+  "local": true,
   "remote": {
-    "urls": ["http://127.0.0.1:*"]
+    "urls": ["http://127.0.0.1:*", "http://127.0.0.1:*/*"]
   },
   "permissions": [
     "core:event:allow-listen",
@@ -15,6 +16,14 @@
     "core:window:allow-unminimize",
     "core:window:allow-is-visible",
     "core:window:allow-is-minimized",
-    "core:window:allow-is-focused"
+    "core:window:allow-is-focused",
+    "allow-get-desktop-bootstrap",
+    "allow-get-startup-status",
+    "allow-retry-services",
+    "allow-open-logs-folder",
+    "allow-set-window-theme",
+    "allow-set-desktop-active-work",
+    "allow-export-pdf-from-html",
+    "allow-get-update-capabilities"
   ]
 }

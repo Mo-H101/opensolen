@@ -90,6 +90,13 @@ fn capabilities_bind_strictly_to_main_with_least_privilege() {
             path.display()
         );
 
+        assert_eq!(
+            json.get("local"),
+            Some(&Value::Bool(true)),
+            "Capability {} must explicitly keep local: true",
+            path.display()
+        );
+
         let perms: Vec<&str> = json
             .get("permissions")
             .and_then(|p| p.as_array())
@@ -103,7 +110,23 @@ fn capabilities_bind_strictly_to_main_with_least_privilege() {
             "Capability {} must declare explicit permissions",
             path.display()
         );
-        for perm in perms {
+        for required_perm in [
+            "allow-get-desktop-bootstrap",
+            "allow-get-startup-status",
+            "allow-retry-services",
+            "allow-open-logs-folder",
+            "allow-set-window-theme",
+            "allow-set-desktop-active-work",
+            "allow-export-pdf-from-html",
+            "allow-get-update-capabilities",
+        ] {
+            assert!(
+                perms.contains(&required_perm),
+                "Capability {} must explicitly grant {required_perm} (got: {perms:?})",
+                path.display()
+            );
+        }
+        for perm in &perms {
             let low = perm.to_ascii_lowercase();
             assert_ne!(
                 low, "core:default",
@@ -123,7 +146,7 @@ fn capabilities_bind_strictly_to_main_with_least_privilege() {
         }
 
         // Enforce strict loopback-only remote.urls scoping (required for main window IPC
-        // after navigating from loading.html to http://127.0.0.1:<port>)
+        // after navigating from loading.html to the local loopback backend)
         let remote_urls: Vec<&str> = json
             .get("remote")
             .and_then(|r| r.get("urls"))
@@ -132,14 +155,114 @@ fn capabilities_bind_strictly_to_main_with_least_privilege() {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert_eq!(
-            remote_urls,
-            vec!["http://127.0.0.1:*"],
-            "Capability {} must restrict remote.urls strictly to [\"http://127.0.0.1:*\"] (got: {remote_urls:?})",
+        assert!(
+            !remote_urls.is_empty(),
+            "Capability {} remote.urls must not be empty",
+            path.display()
+        );
+        let expected_root = format!("{}://127.0.0.1:*", "http");
+        let expected_subpath = format!("{}://127.0.0.1:*/*", "http");
+        for pat in &remote_urls {
+            assert!(
+                *pat == expected_root || *pat == expected_subpath,
+                "Capability {} must restrict remote.urls strictly to loopback patterns (found: {pat})",
+                path.display()
+            );
+        }
+        assert!(
+            remote_urls.contains(&expected_subpath.as_str()),
+            "Capability {} must include loopback subpath pattern for SPA routes (got: {remote_urls:?})",
             path.display()
         );
     }
     assert!(checked >= 1, "Expected at least one capability JSON file");
+}
+
+#[test]
+fn build_rs_registers_app_manifest_commands_for_tauri_acl() {
+    let build_rs_path = manifest_dir().join("build.rs");
+    let raw = fs::read_to_string(&build_rs_path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", build_rs_path.display()));
+
+    assert!(
+        raw.contains("AppManifest::new()") && raw.contains(".commands("),
+        "build.rs must register custom commands via tauri_build::AppManifest::new().commands(...)"
+    );
+    for cmd in [
+        "get_desktop_bootstrap",
+        "get_startup_status",
+        "retry_services",
+        "open_logs_folder",
+        "set_window_theme",
+        "set_desktop_active_work",
+        "export_pdf_from_html",
+        "get_update_capabilities",
+    ] {
+        let quoted = format!("\"{cmd}\"");
+        assert!(
+            raw.contains(&quoted),
+            "build.rs AppManifest::commands must register {quoted}"
+        );
+    }
+}
+
+#[test]
+fn remote_url_pattern_matches_loopback_and_rejects_external_origins() {
+    use std::str::FromStr;
+    #[allow(deprecated)]
+    use tauri::utils::acl::RemoteUrlPattern;
+    use tauri::Url;
+
+    let cap_path = manifest_dir().join("capabilities").join("default.json");
+    let raw = fs::read_to_string(&cap_path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", cap_path.display()));
+    let json: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("Invalid JSON in {}: {e}", cap_path.display()));
+
+    let patterns: Vec<RemoteUrlPattern> = json
+        .get("remote")
+        .and_then(|r| r.get("urls"))
+        .and_then(|u| u.as_array())
+        .expect("default.json must declare remote.urls")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(|s| {
+            RemoteUrlPattern::from_str(s)
+                .unwrap_or_else(|e| panic!("Invalid Tauri URLPattern '{s}': {e}"))
+        })
+        .collect();
+
+    let matches_any = |raw_url: &str| {
+        let parsed = Url::parse(raw_url).expect("valid test URL");
+        patterns.iter().any(|p| p.test(&parsed))
+    };
+
+    let loopback_root = format!("{}://127.0.0.1:8080/", "http");
+    let loopback_spa = format!("{}://127.0.0.1:18080/chat/123", "http");
+    let evil_https = format!("{}://evil.example/", "https");
+    let evil_http_port = format!("{}://evil.example:8080/", "http");
+    let evil_lookalike = format!("{}://127.0.0.1.evil.example:8080/", "http");
+
+    assert!(
+        matches_any(&loopback_root),
+        "Tauri URLPattern must match {loopback_root}"
+    );
+    assert!(
+        matches_any(&loopback_spa),
+        "Tauri URLPattern must match loopback SPA subpaths"
+    );
+    assert!(
+        !matches_any(&evil_https),
+        "Tauri URLPattern must reject {evil_https}"
+    );
+    assert!(
+        !matches_any(&evil_http_port),
+        "Tauri URLPattern must reject {evil_http_port}"
+    );
+    assert!(
+        !matches_any(&evil_lookalike),
+        "Tauri URLPattern must reject lookalike subdomain origins"
+    );
 }
 
 #[test]

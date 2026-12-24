@@ -401,7 +401,9 @@ def test_packs_manifest_contains_exact_four_tier2_packs_and_ohf_notice():
         "browser-playwright",
     }
     assert "COMMERCIAL_USE.md" in (packs["voice-fa-piper"].get("provenance_notice") or "")
-    assert "piper-helper.exe" in packs["voice-fa-piper"]["verified_executables"]
+    fa_files = packs["voice-fa-piper"].get("files") or []
+    assert any(f.get("name") == "piper_windows_amd64.zip" and len(f.get("sha256") or "") == 64 for f in fa_files)
+    assert any(f.get("name") == "fa_IR-amir-medium.onnx" and len(f.get("sha256") or "") == 64 for f in fa_files)
     assert packs["browser-playwright"].get("install_method") == "playwright_cli" or "chromium/chrome.exe" in packs["browser-playwright"]["verified_executables"]
 
 

@@ -6,6 +6,13 @@ Defends against:
   `Host`, `Origin`, or `Sec-Fetch-Site` headers (400 Bad Request).
 - DNS-rebinding attacks via exact mode-aware `Host` allowlisting (never allowing
   `0.0.0.0` or `*`).
+- When remote access is enabled (`opensolen_remote_access_enabled=True`,
+  `opensolen_host == "0.0.0.0"`, or Tailscale/LAN host configured), permits:
+  1. Loopback (`127.0.0.1`, `localhost`, `[::1]`)
+  2. Tailscale CGNAT IPs (`100.64.0.0/10`)
+  3. Tailscale MagicDNS hostnames (`*.ts.net`)
+  4. Private RFC 1918 LAN IPs (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`)
+  while continuing to reject arbitrary public/attacker domains (DNS rebinding).
 - Cross-origin / sandboxed-iframe (`Origin: null`) and cross-site/same-site
   browser requests to `/api/*` and WebSockets via strict `Origin` and
   `Sec-Fetch-Site` enforcement (403 Forbidden).
@@ -16,8 +23,10 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import sys
 from typing import Iterable
+from urllib.parse import urlsplit
 
 from app.core.config import settings
 from app.core.ipc import ipc_state
@@ -25,6 +34,16 @@ from app.core.ipc import ipc_state
 _TAURI_HOST = "tauri.localhost"
 _TESTSERVER_HOST = "testserver"
 _VITE_DEV_PORT = 5173
+
+_TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_TS_MAGICDNS_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.ts\.net$"
+)
 
 
 def _origin(scheme: str, authority: str) -> str:
@@ -43,7 +62,54 @@ def _is_rfc1918_ip(raw_host: str) -> bool:
         addr = ipaddress.ip_address(cleaned)
     except ValueError:
         return False
-    return isinstance(addr, ipaddress.IPv4Address) and addr.is_private and not addr.is_loopback
+    return isinstance(addr, ipaddress.IPv4Address) and any(addr in net for net in _RFC1918_NETS)
+
+
+def _is_tailscale_cgnat_ip(raw_host: str) -> bool:
+    cleaned = (raw_host or "").strip().strip("[]")
+    if not cleaned:
+        return False
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    return isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_CGNAT_NET
+
+
+def _is_tailscale_magicdns(raw_host: str) -> bool:
+    cleaned = (raw_host or "").strip().rstrip(".").lower()
+    if not cleaned or len(cleaned) > 253:
+        return False
+    return bool(_TS_MAGICDNS_RE.fullmatch(cleaned))
+
+
+def _split_host_port(raw_host: str) -> tuple[str, int | None] | None:
+    """Split a lowercased Host header into `(hostname, optional_port)` or None if malformed."""
+    val = (raw_host or "").strip().lower()
+    if not val or any(ch.isspace() for ch in val) or "/" in val or "@" in val:
+        return None
+    if val.startswith("["):
+        end_bracket = val.find("]")
+        if end_bracket == -1:
+            return None
+        host = val[1:end_bracket]
+        rest = val[end_bracket + 1:]
+        if not rest:
+            return host, None
+        if not rest.startswith(":"):
+            return None
+        port_str = rest[1:]
+        if not port_str.isdigit():
+            return None
+        port = int(port_str)
+        return (host, port) if 1 <= port <= 65535 else None
+    if ":" in val:
+        parts = val.rsplit(":", 1)
+        if ":" in parts[0] or not parts[1].isdigit():
+            return None
+        port = int(parts[1])
+        return (parts[0], port) if 1 <= port <= 65535 else None
+    return val, None
 
 
 def _active_ports() -> tuple[int, ...]:
@@ -54,6 +120,19 @@ def _active_ports() -> tuple[int, ...]:
     if cfg_port not in ports:
         ports.append(cfg_port)
     return tuple(ports)
+
+
+def is_remote_access_active() -> bool:
+    """Return True when remote phone/LAN/Tailscale access is enabled on this instance."""
+    if bool(getattr(settings, "opensolen_remote_access_enabled", False)):
+        return True
+    if (getattr(settings, "opensolen_host", "") or "").strip() == "0.0.0.0":
+        return True
+    if (getattr(settings, "opensolen_tailscale_hostname", "") or "").strip():
+        return True
+    if (getattr(settings, "opensolen_lan_host", "") or "").strip():
+        return True
+    return False
 
 
 def build_allowed_hosts(*, allow_testserver: bool | None = None) -> set[str]:
@@ -110,6 +189,36 @@ def build_allowed_hosts(*, allow_testserver: bool | None = None) -> set[str]:
     return allowed
 
 
+def is_host_allowed(host_value: str, *, allow_testserver: bool | None = None) -> bool:
+    """Validate an incoming lowercased `Host` header against exact + remote-mode allowlists."""
+    cleaned = (host_value or "").strip().lower()
+    if not cleaned or cleaned == "*" or cleaned.startswith("0.0.0.0"):
+        return False
+
+    allowed_hosts = build_allowed_hosts(allow_testserver=allow_testserver)
+    if cleaned in allowed_hosts:
+        return True
+
+    if not is_remote_access_active():
+        return False
+
+    parsed = _split_host_port(cleaned)
+    if parsed is None:
+        return False
+    hostname, port = parsed
+    active_ports = set(_active_ports()) | {80, 443}
+    if port is not None and port not in active_ports:
+        return False
+
+    if _is_tailscale_cgnat_ip(hostname):
+        return True
+    if _is_tailscale_magicdns(hostname):
+        return True
+    if _is_rfc1918_ip(hostname):
+        return True
+    return False
+
+
 def build_allowed_origins(*, allow_testserver: bool | None = None) -> set[str]:
     """Compute the exact mode-aware allowed `Origin` header values (lowercased)."""
     allowed: set[str] = set()
@@ -151,6 +260,32 @@ def build_allowed_origins(*, allow_testserver: bool | None = None) -> set[str]:
         allowed.update({_origin("http", _TESTSERVER_HOST), _origin("https", _TESTSERVER_HOST)})
 
     return allowed
+
+
+def _is_origin_allowed(
+    origin_value: str,
+    validated_host: str,
+    *,
+    allow_testserver: bool | None = None,
+) -> bool:
+    """Validate an Origin header against static allowlist or same-origin match on a validated remote Host."""
+    cleaned = (origin_value or "").strip().lower()
+    if not cleaned or cleaned == "null":
+        return False
+    allowed_origins = build_allowed_origins(allow_testserver=allow_testserver)
+    if cleaned in allowed_origins:
+        return True
+    if is_remote_access_active():
+        parsed = urlsplit(cleaned)
+        if parsed.scheme in ("http", "https") and not parsed.path and not parsed.query:
+            origin_netloc = (parsed.netloc or "").lower()
+            if origin_netloc == validated_host:
+                return True
+            # Also handle default port omission (e.g. https://box.tailnet.ts.net vs box.tailnet.ts.net:443)
+            host_no_default = validated_host.removesuffix(":443") if parsed.scheme == "https" else validated_host.removesuffix(":80")
+            if origin_netloc == host_no_default:
+                return True
+    return False
 
 
 async def _send_json_error(send, status_code: int, detail: str) -> None:
@@ -222,8 +357,7 @@ class HostAndOriginGuardMiddleware:
         if not host_value or host_value == "*" or host_value.startswith("0.0.0.0"):
             return await _reject_scope(scope, send, 403, "Invalid Host header.")
 
-        allowed_hosts = build_allowed_hosts(allow_testserver=self._allow_testserver)
-        if host_value not in allowed_hosts:
+        if not is_host_allowed(host_value, allow_testserver=self._allow_testserver):
             return await _reject_scope(scope, send, 403, "Host not allowed.")
 
         # 3. Strict Origin & Sec-Fetch-Site enforcement on /api/* and WebSocket
@@ -234,8 +368,11 @@ class HostAndOriginGuardMiddleware:
                 origin_value = origins[0].lower()
                 if origin_value == "null":
                     return await _reject_scope(scope, send, 403, "Null Origin is forbidden.")
-                allowed_origins = build_allowed_origins(allow_testserver=self._allow_testserver)
-                if origin_value not in allowed_origins:
+                if not _is_origin_allowed(
+                    origin_value,
+                    host_value,
+                    allow_testserver=self._allow_testserver,
+                ):
                     return await _reject_scope(scope, send, 403, "Origin not allowed.")
 
             if sec_fetch_sites:

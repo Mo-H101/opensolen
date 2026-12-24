@@ -255,11 +255,18 @@ export const DownloadsPill: React.FC<DownloadsPillProps> = ({
                   </span>
                 </div>
               ) : (
-                <Progress
-                  value={isIndeterminate ? null : Math.min(99, Math.round(pack.progress_pct || 0))}
-                  label={formatStatusLabel(pack)}
-                  aria-label={`${pack.name} download progress`}
-                />
+                <div className="space-y-1">
+                  <Progress
+                    value={isIndeterminate ? null : Math.min(99, Math.round(pack.progress_pct || 0))}
+                    label={formatStatusLabel(pack)}
+                    aria-label={`${pack.name} download progress`}
+                  />
+                  {pack.status_detail && (
+                    <div className="text-[10px] text-[var(--text-secondary)] truncate">
+                      {pack.status_detail}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           );

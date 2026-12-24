@@ -5,10 +5,12 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Copy,
   Cpu,
   Database,
   Download,
   FileArchive,
+  Globe,
   Info,
   KeyRound,
   Loader2,
@@ -18,18 +20,25 @@ import {
   Play,
   Plug,
   Plus,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Search,
   Settings,
   Shield,
   ShieldCheck,
+  Smartphone,
   Trash2,
   Upload,
   Volume2,
+  Wifi,
   X,
 } from 'lucide-react';
-import { restartDesktopServices } from '../api/desktopIpc';
+import {
+  initDesktopBootstrap,
+  isTauriDesktopRuntime,
+  restartDesktopServices,
+} from '../api/desktopIpc';
 import {
   type AboutInfoResponse,
   type HostProbesResponse,
@@ -38,7 +47,9 @@ import {
   type PackDiskStatus,
   type PackItem,
   type PersonaItem,
+  type RemoteAccessNetworkInfo,
   type SettingsPayload,
+  type TerminalIsolationStatus,
   type TestSearchResponse,
   type ToolServerInfo,
   type VaultStatusResponse,
@@ -46,7 +57,10 @@ import {
   cancelPack,
   createPersona,
   deletePersona,
+  enableTailscaleServe,
   exportBackupZip,
+  fetchRemoteAccessInfo,
+  fetchTerminalStatus,
   getAboutInfo,
   getDiagnosticsBundle,
   getOnboardingProbes,
@@ -69,6 +83,7 @@ import {
   validateProviderKey,
   verifyPack,
 } from '../api/opensolen';
+import { generateQrSvgData } from '../utils/qrSvg';
 import type { DensityMode, PaletteName, ThemePreference } from '../hooks/useThemeManager';
 import {
   AccordionHeader,
@@ -357,6 +372,7 @@ export interface SettingsViewProps {
   onSetTTSRate: (rate: number) => void;
   onPersonasChanged?: (personas: PersonaItem[]) => void;
   onPacksChanged?: (packs: PackItem[]) => void;
+  onTerminalStatusChange?: (status: TerminalIsolationStatus) => void;
   onToast?: (message: string) => void;
 }
 
@@ -386,6 +402,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSetTTSRate,
   onPersonasChanged,
   onPacksChanged,
+  onTerminalStatusChange,
   onToast,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
@@ -479,6 +496,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [testingSearch, setTestingSearch] = useState(false);
   const [searchTestResult, setSearchTestResult] = useState<TestSearchResponse | null>(null);
+
+  // Phone Remote Access & Tailscale discovery state
+  const [remoteInfo, setRemoteInfo] = useState<RemoteAccessNetworkInfo | null>(null);
+  const [loadingRemoteInfo, setLoadingRemoteInfo] = useState(false);
+  const [savingPassphrase, setSavingPassphrase] = useState(false);
+  const [passphraseFeedback, setPassphraseFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [remoteTogglePrompt, setRemoteTogglePrompt] = useState<string | null>(null);
+  const [enablingTailscaleServe, setEnablingTailscaleServe] = useState(false);
+  const [tailscaleServeFeedback, setTailscaleServeFeedback] = useState<{ ok: boolean; message: string; guidance?: string | null } | null>(null);
+  const [phoneUrlTab, setPhoneUrlTab] = useState<'tailscale' | 'wifi'>('tailscale');
+  const [copiedPhoneUrl, setCopiedPhoneUrl] = useState(false);
 
   const [vaultStatus, setVaultStatus] = useState<VaultStatusResponse | null>(null);
   const [restoreConfirmFile, setRestoreConfirmFile] = useState<File | null>(null);
@@ -844,13 +872,144 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const refreshRemoteInfo = useCallback(async () => {
+    setLoadingRemoteInfo(true);
+    try {
+      const info = await fetchRemoteAccessInfo();
+      setRemoteInfo(info);
+      if (!info.tailscale.https_url && !info.tailscale.ip_url && info.lan.url) {
+        setPhoneUrlTab('wifi');
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      setLoadingRemoteInfo(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (activeTab === 'privacy') {
+      void refreshRemoteInfo();
+    } else if (activeTab === 'connectors' && onTerminalStatusChange) {
+      fetchTerminalStatus(true)
+        .then((st) => onTerminalStatusChange(st))
+        .catch(() => {});
+    }
+  }, [isOpen, activeTab, refreshRemoteInfo, onTerminalStatusChange]);
+
+  const handleTerminalIsolationChange = async (nextMode: string) => {
+    setSettingsData((prev) =>
+      prev
+        ? { ...prev, connectors: { ...prev.connectors, terminal_isolation_mode: nextMode } }
+        : prev
+    );
+    try {
+      const res = await patchSettings({
+        connectors: { terminal_isolation_mode: nextMode },
+      });
+      setSettingsData(res.settings);
+      const st = await fetchTerminalStatus(true);
+      onTerminalStatusChange?.(st);
+      onToast?.(`Terminal isolation updated to ${nextMode}.`);
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Failed to update terminal isolation mode.');
+    }
+  };
+
+  const handleSavePassphraseInline = async () => {
+    const raw = (highImpactDraft.remote_passphrase || '').trim();
+    if (raw.length < 8) {
+      setPassphraseFeedback({
+        ok: false,
+        message: 'Passphrase or PIN should be at least 8 characters (12+ recommended).',
+      });
+      return;
+    }
+    setSavingPassphrase(true);
+    setPassphraseFeedback(null);
+    setRemoteTogglePrompt(null);
+    try {
+      const res = await patchSettings({ secrets: { remote_passphrase: raw } });
+      setSettingsData(res.settings);
+      setHighImpactDraft((prev) => ({ ...prev, remote_passphrase: '' }));
+      setPassphraseFeedback({ ok: true, message: 'Passphrase saved securely to Windows DPAPI vault.' });
+      onToast?.('Remote access passphrase saved.');
+      void refreshRemoteInfo();
+    } catch (err) {
+      setPassphraseFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Failed to save passphrase.',
+      });
+    } finally {
+      setSavingPassphrase(false);
+    }
+  };
+
+  const handleToggleRemoteAccess = async (checked: boolean) => {
+    const hasPassphrase = Boolean(
+      settingsData?.secrets?.remote_passphrase?.configured || remoteInfo?.passphrase_configured
+    );
+    if (checked && !hasPassphrase) {
+      setRemoteTogglePrompt('Save an Access Passphrase in Step 1 first so your phone login is protected.');
+      return;
+    }
+    setRemoteTogglePrompt(null);
+    const targetHost = checked ? '0.0.0.0' : '127.0.0.1';
+    try {
+      const res = await patchSettings({
+        privacy: {
+          remote_access_enabled: checked,
+          opensolen_host: targetHost,
+        },
+      });
+      setSettingsData(res.settings);
+      setHighImpactDraft((prev) => ({ ...prev, opensolen_host: targetHost }));
+      if (res.restart_required && res.restart_reasons.length > 0) {
+        setRestartReasons(res.restart_reasons);
+      }
+      onToast?.(checked ? 'Remote phone access enabled.' : 'Remote phone access disabled (loopback-only).');
+      void refreshRemoteInfo();
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Failed to update remote access.');
+    }
+  };
+
+  const handleEnableTailscaleHttps = async () => {
+    setEnablingTailscaleServe(true);
+    setTailscaleServeFeedback(null);
+    try {
+      const res = await enableTailscaleServe();
+      setTailscaleServeFeedback({
+        ok: res.ok,
+        message: res.message,
+        guidance: res.guidance,
+      });
+      if (res.ok) {
+        onToast?.(res.message);
+      }
+      void refreshRemoteInfo();
+    } catch (err) {
+      setTailscaleServeFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Failed to enable Tailscale HTTPS.',
+      });
+    } finally {
+      setEnablingTailscaleServe(false);
+    }
+  };
+
   const handleRestartServices = async () => {
     setRestarting(true);
     try {
       const res = await restartDesktopServices();
+      if (res.restarted && isTauriDesktopRuntime()) {
+        await initDesktopBootstrap();
+      }
       onToast?.(res.message);
       if (res.restarted) {
         setRestartReasons([]);
+        void refreshRemoteInfo();
       }
     } finally {
       setRestarting(false);
@@ -2553,11 +2712,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <select
                               id="settings-terminal-isolation"
                               value={settingsData?.connectors?.terminal_isolation_mode || 'auto'}
-                              onChange={(e) =>
-                                scheduleAutoSave({
-                                  connectors: { terminal_isolation_mode: e.target.value },
-                                })
-                              }
+                              onChange={(e) => void handleTerminalIsolationChange(e.target.value)}
                               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l1)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                             >
                               <option value="auto">Auto (Docker → WSL2 → Local Jail)</option>
@@ -2582,6 +2737,293 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         Privacy &amp; Remote Access
                       </h2>
 
+                      {/* 1-Click Connect Your Phone Card */}
+                      {(() => {
+                        const passphraseActive = Boolean(
+                          settingsData?.secrets?.remote_passphrase?.configured ||
+                            remoteInfo?.passphrase_configured
+                        );
+                        const remoteEnabled = Boolean(settingsData?.privacy?.remote_access_enabled);
+                        const tailscaleUrl =
+                          (remoteInfo?.tailscale?.serve_active && remoteInfo?.tailscale?.https_url)
+                            ? remoteInfo.tailscale.https_url
+                            : remoteInfo?.tailscale?.ip_url || null;
+                        const wifiUrl = remoteInfo?.lan?.url || null;
+                        const activePhoneUrl =
+                          phoneUrlTab === 'tailscale'
+                            ? tailscaleUrl || wifiUrl
+                            : wifiUrl || tailscaleUrl;
+                        let qrData: ReturnType<typeof generateQrSvgData> | null = null;
+                        if (activePhoneUrl) {
+                          try {
+                            qrData = generateQrSvgData(activePhoneUrl);
+                          } catch {
+                            qrData = null;
+                          }
+                        }
+
+                        return (
+                          <div
+                            data-testid="phone-remote-access-card"
+                            className="rounded-xl border border-[var(--border-interactive)] bg-[var(--bg-l1)] p-4 space-y-4"
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-2">
+                                <Smartphone className="w-4 h-4 text-[var(--accent-text)]" />
+                                <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                                  Connect Your Phone (Remote Access)
+                                </h3>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void refreshRemoteInfo()}
+                                disabled={loadingRemoteInfo}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${loadingRemoteInfo ? 'animate-spin' : ''}`} />
+                                <span>Refresh</span>
+                              </button>
+                            </div>
+
+                            {/* Step 1: Passphrase / PIN */}
+                            <div className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <div>
+                                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                                    Step 1 — Access Passphrase / PIN
+                                  </div>
+                                  <div className="text-[11px] text-[var(--text-secondary)]">
+                                    Protects phone logins with Argon2id hashing in Windows DPAPI vault.
+                                  </div>
+                                </div>
+                                {passphraseActive && (
+                                  <span
+                                    data-testid="passphrase-active-badge"
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border border-[var(--success)] text-[var(--success)] bg-[var(--bg-l2)]"
+                                  >
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    <span>Passphrase active</span>
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <input
+                                  type="password"
+                                  aria-label="Remote Access Passphrase"
+                                  value={highImpactDraft.remote_passphrase}
+                                  onChange={(e) => updateHighImpactField('remote_passphrase', e.target.value)}
+                                  placeholder={passphraseActive ? 'Enter a new passphrase to rotate…' : 'Enter 12+ character passphrase or PIN…'}
+                                  className="flex-1 min-w-[200px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={savingPassphrase || !highImpactDraft.remote_passphrase.trim()}
+                                  onClick={() => void handleSavePassphraseInline()}
+                                  data-testid="save-passphrase-inline-btn"
+                                  className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 disabled:opacity-50"
+                                >
+                                  {savingPassphrase ? 'Saving…' : 'Save Passphrase'}
+                                </button>
+                              </div>
+                              {passphraseFeedback && (
+                                <p
+                                  className={`text-[11px] ${
+                                    passphraseFeedback.ok ? 'text-[var(--success)]' : 'text-[var(--danger)]'
+                                  }`}
+                                >
+                                  {passphraseFeedback.message}
+                                </p>
+                              )}
+                            </div>
+
+                            {/* Step 2: Enable Remote Access Toggle */}
+                            <div className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
+                              <div className="flex items-center justify-between gap-3">
+                                <div>
+                                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                                    Step 2 — Allow phone connections over Tailscale &amp; Local Wi-Fi
+                                  </div>
+                                  <div className="text-[11px] text-[var(--text-secondary)]">
+                                    Permits private Tailscale (100.64/10, *.ts.net) and local LAN connections while keeping DNS-rebinding blocked.
+                                  </div>
+                                </div>
+                                <Switch
+                                  aria-label="Enable Remote Access"
+                                  checked={remoteEnabled}
+                                  onCheckedChange={(checked) => void handleToggleRemoteAccess(checked)}
+                                />
+                              </div>
+                              {remoteTogglePrompt && (
+                                <p className="text-[11px] text-[var(--warning)]" role="alert">
+                                  {remoteTogglePrompt}
+                                </p>
+                              )}
+                              {(remoteInfo?.restart_required_for_bind || restartReasons.length > 0) && (
+                                <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--warning)]/40 bg-[var(--bg-l2)] px-3 py-2">
+                                  <span className="text-[11px] text-[var(--text-secondary)]">
+                                    Listener bind host changed — restart services once to accept phone connections.
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={restarting}
+                                    onClick={() => void handleRestartServices()}
+                                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] shrink-0"
+                                  >
+                                    {restarting ? 'Restarting…' : 'Restart Services to Apply'}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Step 3: Offline QR Code & Auto-Detected URLs */}
+                            <div className="space-y-2.5 pt-2 border-t border-[var(--border-subtle)]">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <div className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                                  <QrCode className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                                  <span>Step 3 — Scan QR Code or Open URL on Your Phone</span>
+                                </div>
+                                <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] p-0.5 text-[11px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => setPhoneUrlTab('tailscale')}
+                                    data-testid="phone-url-tab-tailscale"
+                                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-medium transition-colors ${
+                                      phoneUrlTab === 'tailscale'
+                                        ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-text)]'
+                                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                    }`}
+                                  >
+                                    <Globe className="w-3 h-3" />
+                                    <span>Tailscale (Works Anywhere)</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setPhoneUrlTab('wifi')}
+                                    data-testid="phone-url-tab-wifi"
+                                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-medium transition-colors ${
+                                      phoneUrlTab === 'wifi'
+                                        ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-text)]'
+                                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                    }`}
+                                  >
+                                    <Wifi className="w-3 h-3" />
+                                    <span>Same Wi-Fi</span>
+                                  </button>
+                                </div>
+                              </div>
+
+                              {activePhoneUrl && qrData ? (
+                                <div className="flex flex-col sm:flex-row items-center gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] p-3">
+                                  <div className="bg-white p-2 rounded-xl border border-slate-200 shrink-0">
+                                    <svg
+                                      role="img"
+                                      aria-label={`QR code for ${activePhoneUrl}`}
+                                      data-testid="remote-access-qr-svg"
+                                      viewBox={qrData.viewBox}
+                                      width={136}
+                                      height={136}
+                                      shapeRendering="crispEdges"
+                                    >
+                                      <rect width={qrData.size} height={qrData.size} fill="#ffffff" />
+                                      <path d={qrData.pathD} fill="#0f172a" />
+                                    </svg>
+                                  </div>
+                                  <div className="flex-1 min-w-0 space-y-2 w-full">
+                                    <div className="text-[11px] text-[var(--text-secondary)]">
+                                      {phoneUrlTab === 'tailscale'
+                                        ? remoteInfo?.tailscale?.serve_active
+                                          ? 'Private Tailscale HTTPS active — open on any device in your tailnet:'
+                                          : 'Tailscale IP detected — open on any device in your tailnet:'
+                                        : 'Local Wi-Fi address — open on a phone connected to the same Wi-Fi:'}
+                                    </div>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <code
+                                        data-testid="remote-access-active-url"
+                                        className="flex-1 min-w-0 truncate rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l1)] px-2.5 py-1.5 text-xs font-mono text-[var(--text-primary)]"
+                                      >
+                                        {activePhoneUrl}
+                                      </code>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (navigator.clipboard?.writeText) {
+                                            void navigator.clipboard.writeText(activePhoneUrl);
+                                          }
+                                          setCopiedPhoneUrl(true);
+                                          window.setTimeout(() => setCopiedPhoneUrl(false), 1800);
+                                          onToast?.('Copied phone URL to clipboard.');
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border-interactive)] bg-[var(--bg-l1)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)]"
+                                      >
+                                        {copiedPhoneUrl ? <Check className="w-3.5 h-3.5 text-[var(--success)]" /> : <Copy className="w-3.5 h-3.5" />}
+                                        <span>{copiedPhoneUrl ? 'Copied' : 'Copy URL'}</span>
+                                      </button>
+                                    </div>
+                                    {remoteInfo?.tailscale?.connected && !remoteInfo.tailscale.serve_active && (
+                                      <div className="pt-1">
+                                        <button
+                                          type="button"
+                                          disabled={enablingTailscaleServe}
+                                          onClick={() => void handleEnableTailscaleHttps()}
+                                          data-testid="enable-tailscale-https-btn"
+                                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-[var(--accent-fill)] text-[var(--accent-text)] bg-[var(--accent-tint)] hover:brightness-105 disabled:opacity-50"
+                                        >
+                                          <ShieldCheck className="w-3.5 h-3.5" />
+                                          <span>
+                                            {enablingTailscaleServe
+                                              ? 'Enabling Tailscale HTTPS…'
+                                              : 'Enable Tailscale HTTPS'}
+                                          </span>
+                                        </button>
+                                      </div>
+                                    )}
+                                    {tailscaleServeFeedback && (
+                                      <p
+                                        className={`text-[11px] ${
+                                          tailscaleServeFeedback.ok
+                                            ? 'text-[var(--success)]'
+                                            : 'text-[var(--warning)]'
+                                        }`}
+                                      >
+                                        {tailscaleServeFeedback.message}
+                                        {tailscaleServeFeedback.guidance ? ` ${tailscaleServeFeedback.guidance}` : ''}
+                                      </p>
+                                    )}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] p-3 text-[11px] text-[var(--text-secondary)]">
+                                  {loadingRemoteInfo
+                                    ? 'Detecting Tailscale and local Wi-Fi addresses…'
+                                    : 'No Tailscale or local Wi-Fi address detected yet. Connect to Wi-Fi or Tailscale and click Refresh.'}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)] flex-wrap">
+                              <span className="text-[11px] text-[var(--text-secondary)]">
+                                Never use <code className="font-mono text-[var(--text-primary)]">tailscale funnel</code> — Funnel exposes {BRAND.display_name} publicly.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void logoutAllRemoteDevices()
+                                    .then(() => onToast?.('Signed out all remote devices.'))
+                                    .catch((err) =>
+                                      onToast?.(
+                                        err instanceof Error ? err.message : 'Sign-out failed.'
+                                      )
+                                    );
+                                }}
+                                className="px-3 py-1.5 rounded-xl text-xs font-medium border border-[var(--danger)] text-[var(--danger)] hover:bg-[var(--bg-l2)]"
+                              >
+                                Sign Out All Remote Devices
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
+
                       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] p-3.5 space-y-3">
                         <div className="flex items-center justify-between gap-2">
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border border-[var(--success)] text-[var(--success)] bg-[var(--bg-l2)]">
@@ -2600,66 +3042,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               }
                             />
                           </div>
-                        </div>
-
-                        <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2.5">
-                          <div className="flex items-center justify-between">
-                            <div>
-                              <div className="text-xs font-semibold text-[var(--text-primary)]">
-                                Remote Access Passphrase (Argon2id)
-                              </div>
-                              <div className="text-[11px] text-[var(--text-secondary)]">
-                                Use at least 12 characters. Stored hashed in Windows DPAPI vault.
-                              </div>
-                            </div>
-                            <Switch
-                              aria-label="Enable Remote Access"
-                              checked={Boolean(settingsData?.privacy?.remote_access_enabled)}
-                              onCheckedChange={(checked) =>
-                                scheduleAutoSave({ privacy: { remote_access_enabled: checked } })
-                              }
-                            />
-                          </div>
-
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <input
-                              type="password"
-                              aria-label="Remote Access Passphrase"
-                              value={highImpactDraft.remote_passphrase}
-                              onChange={(e) => updateHighImpactField('remote_passphrase', e.target.value)}
-                              placeholder="Enter new 12+ character passphrase…"
-                              className="flex-1 min-w-[200px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void logoutAllRemoteDevices()
-                                  .then(() => onToast?.('Signed out all remote devices.'))
-                                  .catch((err) =>
-                                    onToast?.(
-                                      err instanceof Error ? err.message : 'Sign-out failed.'
-                                    )
-                                  );
-                              }}
-                              className="px-3 py-1.5 rounded-xl text-xs font-medium border border-[var(--danger)] text-[var(--danger)] hover:bg-[var(--bg-l2)]"
-                            >
-                              Sign Out All Remote Devices
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="rounded-xl border border-[var(--warning)] bg-[var(--bg-l2)] p-3 text-[11px] text-[var(--text-secondary)] space-y-1">
-                          <div className="font-semibold text-[var(--warning)] flex items-center gap-1.5">
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                            <span>Tailscale Private HTTPS Guidance</span>
-                          </div>
-                          <p>
-                            Use <code className="font-mono text-[var(--text-primary)]">tailscale serve --bg 8000</code> for private tailnet HTTPS access.{' '}
-                            <strong className="text-[var(--text-primary)]">
-                              Never use <code className="font-mono">tailscale funnel</code>
-                            </strong>{' '}
-                            — Funnel exposes your local {BRAND.display_name} instance to the public internet.
-                          </p>
                         </div>
                       </div>
 

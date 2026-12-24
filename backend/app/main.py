@@ -27,6 +27,7 @@ from app.api.knowledge import router as knowledge_router
 from app.api.memories import router as memories_router
 from app.api.middleware import BodySizeLimitMiddleware
 from app.api.models import router as models_router
+from app.api.network import router as network_router
 from app.api.notebooks import router as notebooks_router
 from app.api.onboarding import router as onboarding_router
 from app.api.packs import router as packs_router
@@ -214,6 +215,14 @@ async def lifespan(app: FastAPI):
     install_log_redaction()
     init_db()
     try:
+        from app.services.packs.download_manager import download_manager
+        from app.services.settings_store import settings_store
+
+        settings_store._apply_live_runtime_settings(settings_store.load_raw())
+        download_manager.reconcile_interrupted_downloads()
+    except Exception:
+        logger.debug("Startup settings/pack reconciliation skipped.", exc_info=True)
+    try:
         await asyncio.to_thread(sweep_expired_chat_attachments)
     except Exception:
         logger.exception("Startup attachment retention sweep failed.")
@@ -392,6 +401,7 @@ app.include_router(tasks_router)
 app.include_router(tts_router)
 app.include_router(onboarding_router)
 app.include_router(packs_router)
+app.include_router(network_router)
 app.include_router(settings_router)
 app.include_router(personas_router)
 

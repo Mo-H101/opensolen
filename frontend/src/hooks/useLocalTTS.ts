@@ -336,6 +336,11 @@ export function useLocalTTS() {
     }
   }, [neuralSupported]);
 
+  const refreshVoices = useCallback(async () => {
+    voicesLoadedRef.current = false;
+    await ensureVoicesLoaded();
+  }, [ensureVoicesLoaded]);
+
   const setRate = useCallback((nextRate: number) => {
     const clamped = Math.min(2.0, Math.max(0.5, Number(nextRate) || 1.0));
     setRateState(clamped);
@@ -618,6 +623,7 @@ export function useLocalTTS() {
     supported: isSupported,
     speakingMsgId,
     speakingId: speakingMsgId,
+    refreshVoices,
     loadingId,
     activeEngine,
     ttsProvider,

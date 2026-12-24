@@ -79,6 +79,9 @@ export interface TerminalRecoveryCardProps {
   configuredMode: 'docker' | 'wsl' | string;
   reason?: string;
   onOpenConnectorsSettings: () => void;
+  onReprobe?: () => void;
+  reprobing?: boolean;
+  onSwitchToAuto?: () => void;
   onDismiss?: () => void;
 }
 
@@ -86,6 +89,9 @@ export const TerminalRecoveryCard: React.FC<TerminalRecoveryCardProps> = ({
   configuredMode,
   reason,
   onOpenConnectorsSettings,
+  onReprobe,
+  reprobing = false,
+  onSwitchToAuto,
   onDismiss,
 }) => {
   const modeLabel = configuredMode === 'docker' ? 'Docker Desktop' : configuredMode === 'wsl' ? 'WSL2' : configuredMode;
@@ -93,13 +99,13 @@ export const TerminalRecoveryCard: React.FC<TerminalRecoveryCardProps> = ({
     configuredMode === 'docker'
       ? [
           'Start Docker Desktop and wait until the Linux engine is running.',
-          'Verify `docker info` succeeds from a terminal.',
-          'Or switch Terminal Isolation mode in Settings → Connectors & Tools.',
+          'Verify `docker info` succeeds from a terminal, then click Re-check.',
+          'Or switch Terminal Isolation mode to Auto below.',
         ]
       : [
           'Ensure WSL2 is installed and a default distro is available (`wsl --status`).',
-          'Start your default distro once if it is stopped.',
-          'Or switch Terminal Isolation mode in Settings → Connectors & Tools.',
+          'Start your default distro once if it is stopped, then click Re-check.',
+          'Or switch Terminal Isolation mode to Auto below.',
         ];
 
   return (
@@ -148,7 +154,28 @@ export const TerminalRecoveryCard: React.FC<TerminalRecoveryCardProps> = ({
         ))}
       </ol>
 
-      <div className="flex items-center justify-end gap-2">
+      <div className="flex items-center justify-end gap-2 flex-wrap">
+        {onReprobe && (
+          <button
+            type="button"
+            disabled={reprobing}
+            onClick={onReprobe}
+            data-testid="terminal-recovery-recheck"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-[var(--border-interactive)] bg-[var(--bg-l1)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-colors"
+          >
+            <span>{reprobing ? 'Checking…' : 'Re-check'}</span>
+          </button>
+        )}
+        {onSwitchToAuto && (
+          <button
+            type="button"
+            onClick={onSwitchToAuto}
+            data-testid="terminal-recovery-switch-auto"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-[var(--accent-fill)] text-[var(--accent-text)] bg-[var(--accent-tint)] hover:brightness-105 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-all"
+          >
+            <span>Switch to Auto</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={onOpenConnectorsSettings}

@@ -323,9 +323,17 @@ class SettingsStore:
 
         conn_cfg = data.get("connectors") or {}
         if conn_cfg.get("terminal_isolation_mode"):
-            settings.terminal_isolation_mode = validate_terminal_isolation_mode(
+            new_mode = validate_terminal_isolation_mode(
                 str(conn_cfg["terminal_isolation_mode"])
             )
+            if new_mode != settings.terminal_isolation_mode:
+                settings.terminal_isolation_mode = new_mode
+                try:
+                    from app.services.terminal_tool import reset_terminal_isolation_cache
+
+                    reset_terminal_isolation_cache()
+                except Exception:
+                    pass
         if conn_cfg.get("terminal_docker_image"):
             settings.terminal_docker_image = validate_terminal_docker_image(
                 str(conn_cfg["terminal_docker_image"])
@@ -342,6 +350,12 @@ class SettingsStore:
         privacy_cfg = data.get("privacy") or {}
         if "catalog_sync_disabled" in privacy_cfg:
             settings.catalog_sync_disabled = bool(privacy_cfg["catalog_sync_disabled"])
+        if "remote_access_enabled" in privacy_cfg:
+            settings.opensolen_remote_access_enabled = bool(privacy_cfg["remote_access_enabled"])
+        if "opensolen_tailscale_hostname" in privacy_cfg:
+            settings.opensolen_tailscale_hostname = str(privacy_cfg.get("opensolen_tailscale_hostname") or "").strip()
+        if "opensolen_lan_host" in privacy_cfg:
+            settings.opensolen_lan_host = str(privacy_cfg.get("opensolen_lan_host") or "").strip()
 
     async def patch_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         """Validate, persist non-secret preferences to settings.json, route secrets to DPAPI vault."""
@@ -533,12 +547,15 @@ class SettingsStore:
         imported_items: list[dict[str, Any]] = []
 
         for provider, incoming_keys in grouped.items():
+            if not incoming_keys:
+                continue
             primary_vault_key = BULK_PROVIDER_TO_VAULT_KEY.get(provider)
-            if not primary_vault_key or not incoming_keys:
+            is_router_platform = provider in MANAGED_ROUTER_PLATFORMS
+            if not primary_vault_key and not is_router_platform:
                 continue
 
-            if provider in MANAGED_ROUTER_PLATFORMS:
-                existing_primary = (vault_data.get(primary_vault_key) or "").strip()
+            if is_router_platform:
+                existing_primary = (vault_data.get(primary_vault_key) or "").strip() if primary_vault_key else ""
                 existing_extras = list(extra_map.get(provider, []))
                 merged: list[str] = []
                 for k in [existing_primary, *existing_extras, *incoming_keys]:
@@ -547,13 +564,16 @@ class SettingsStore:
                         secret_redactor.register(cleaned)
                         merged.append(cleaned)
                 if merged:
-                    vault_updates[primary_vault_key] = merged[0]
-                    if len(merged) > 1:
-                        extra_map[provider] = merged[1:]
-                    elif provider in extra_map:
-                        del extra_map[provider]
+                    if primary_vault_key:
+                        vault_updates[primary_vault_key] = merged[0]
+                        if len(merged) > 1:
+                            extra_map[provider] = merged[1:]
+                        elif provider in extra_map:
+                            del extra_map[provider]
+                    else:
+                        extra_map[provider] = merged
                     touched_router_platforms.append(provider)
-            else:
+            elif primary_vault_key:
                 vault_updates[primary_vault_key] = incoming_keys[0]
 
             for key_val in incoming_keys:
@@ -632,6 +652,22 @@ BULK_PROVIDER_LABELS: dict[str, str] = {
     "cohere": "Cohere",
     "cerebras": "Cerebras",
     "huggingface": "HuggingFace",
+    "cloudflare": "Cloudflare Workers AI",
+    "kilo": "Kilo",
+    "ovh": "OVHcloud AI",
+    "zhipu": "Zhipu AI (GLM)",
+    "github": "GitHub Models",
+    "ollama": "Ollama Cloud",
+    "sambanova": "SambaNova",
+    "together": "Together AI",
+    "fireworks": "Fireworks AI",
+    "xai": "xAI",
+    "perplexity": "Perplexity",
+    "hyperbolic": "Hyperbolic",
+    "novita": "Novita AI",
+    "chutes": "Chutes",
+    "baseten": "Baseten",
+    "llm7": "LLM7",
     "openai": "OpenAI",
     "anthropic": "Anthropic",
     "deepseek": "DeepSeek",
@@ -641,6 +677,7 @@ BULK_PROVIDER_LABELS: dict[str, str] = {
 }
 
 _PROVIDER_ALIAS_MAP: dict[str, str] = {
+    **{p: p for p in MANAGED_ROUTER_PLATFORMS},
     "groq": "groq",
     "groqcloud": "groq",
     "nvidia": "nvidia",
@@ -656,6 +693,32 @@ _PROVIDER_ALIAS_MAP: dict[str, str] = {
     "cerebras": "cerebras",
     "huggingface": "huggingface",
     "hf": "huggingface",
+    "cloudflare": "cloudflare",
+    "cf": "cloudflare",
+    "cloudflare_ai": "cloudflare",
+    "kilo": "kilo",
+    "kilocode": "kilo",
+    "ovh": "ovh",
+    "ovhcloud": "ovh",
+    "zhipu": "zhipu",
+    "zhipuai": "zhipu",
+    "glm": "zhipu",
+    "github": "github",
+    "github_models": "github",
+    "ollama": "ollama",
+    "sambanova": "sambanova",
+    "together": "together",
+    "togetherai": "together",
+    "fireworks": "fireworks",
+    "xai": "xai",
+    "grok": "xai",
+    "perplexity": "perplexity",
+    "pplx": "perplexity",
+    "hyperbolic": "hyperbolic",
+    "novita": "novita",
+    "chutes": "chutes",
+    "baseten": "baseten",
+    "llm7": "llm7",
     "openai": "openai",
     "anthropic": "anthropic",
     "claude": "anthropic",
@@ -665,6 +728,44 @@ _PROVIDER_ALIAS_MAP: dict[str, str] = {
     "tavily": "tavily",
     "brave": "brave",
 }
+
+_SUPPORTED_BULK_PROVIDERS: frozenset[str] = frozenset(BULK_PROVIDER_TO_VAULT_KEY) | frozenset(MANAGED_ROUTER_PLATFORMS)
+
+_IGNORED_JSON_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "version",
+        "source",
+        "exportedat",
+        "exported_at",
+        "format",
+        "schema_version",
+        "schemaversion",
+        "created_at",
+        "createdat",
+        "timestamp",
+        "app",
+        "label",
+        "name",
+        "enabled",
+        "status",
+        "notes",
+        "proxyurl",
+        "proxy_url",
+        "modelscope",
+        "model_scope",
+        "grouplabel",
+        "group_label",
+        "monthlyrequestcap",
+        "monthly_request_cap",
+        "monthlytokencap",
+        "monthly_token_cap",
+        "id",
+        "keyname",
+        "baseurl",
+        "base_url",
+        "models",
+    }
+)
 
 _PLACEHOLDER_KEY_TOKENS: frozenset[str] = frozenset(
     {
@@ -784,7 +885,7 @@ def parse_bulk_api_keys(raw_content: str) -> dict[str, Any]:
             return
         secret_redactor.register(val)
         provider = provider_hint or detect_provider_from_key(val)
-        if not provider or provider not in BULK_PROVIDER_TO_VAULT_KEY:
+        if not provider or provider not in _SUPPORTED_BULK_PROVIDERS:
             skipped.append({"source": source_ref, "reason": "Unrecognized provider"})
             return
         bucket = grouped.setdefault(provider, [])
@@ -807,9 +908,15 @@ def parse_bulk_api_keys(raw_content: str) -> dict[str, Any]:
                     for idx, item in enumerate(node, start=1):
                         _walk_json(item, provider_hint, f"{path_label}[{idx}]")
                 elif isinstance(node, dict):
-                    # Entry object like {"provider": "groq", "key": "gsk_..."}
                     raw_prov = node.get("provider") or node.get("platform") or node.get("service")
-                    raw_key = node.get("key") or node.get("api_key") or node.get("apiKey") or node.get("token") or node.get("value")
+                    raw_key = (
+                        node.get("key")
+                        or node.get("keyValue")
+                        or node.get("api_key")
+                        or node.get("apiKey")
+                        or node.get("token")
+                        or node.get("value")
+                    )
                     if raw_prov is not None and raw_key is not None:
                         p = _normalize_provider_name(str(raw_prov))
                         _walk_json(raw_key, p, f"{path_label}.{raw_prov}")
@@ -818,6 +925,8 @@ def parse_bulk_api_keys(raw_content: str) -> dict[str, Any]:
                         k_low = str(k).strip().lower()
                         if k_low in ("keys", "api_keys", "apikeys", "providers", "secrets", "tokens"):
                             _walk_json(v, provider_hint, f"{path_label}.{k}")
+                        elif k_low in _IGNORED_JSON_METADATA_KEYS:
+                            continue
                         else:
                             p = _normalize_provider_name(str(k))
                             if p is not None:

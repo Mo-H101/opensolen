@@ -47,6 +47,7 @@ import {
   logoutSession,
   moveConversationToNotebook,
   onAuthUnauthorized,
+  patchSettings,
   pausePack,
   reconnectToolServer,
   renameConversation,
@@ -62,7 +63,12 @@ import {
   uploadKnowledgeFile,
   uploadNotebookKnowledgeFile,
 } from './api/opensolen';
-import { exportHtmlToDesktopPdf, syncDesktopActiveWork } from './api/desktopIpc';
+import {
+  exportHtmlToDesktopPdf,
+  initDesktopBootstrap,
+  isTauriDesktopRuntime,
+  syncDesktopActiveWork,
+} from './api/desktopIpc';
 import type { ArtifactPayload } from './components/ArtifactPreviewPane';
 import { AuthLockScreen } from './components/AuthLockScreen';
 import { ChatHeader } from './components/ChatHeader';
@@ -148,6 +154,7 @@ export default function App() {
   const [packs, setPacks] = useState<PackItem[]>([]);
   const [personas, setPersonas] = useState<PersonaItem[]>([]);
   const [terminalStatus, setTerminalStatus] = useState<TerminalIsolationStatus | null>(null);
+  const [reprobingTerminal, setReprobingTerminal] = useState(false);
   const [degradationBanner, setDegradationBanner] = useState<{
     kind: 'pdf_direct_read' | 'tts_browser_fallback';
     detail?: string;
@@ -259,7 +266,7 @@ export default function App() {
     rate: ttsRate,
     setRate: setTTSRate,
     voices: ttsVoices,
-    ensureVoicesLoaded,
+    refreshVoices,
     toggleSpeak,
     stop: stopSpeaking,
   } = useLocalTTS();
@@ -417,11 +424,15 @@ export default function App() {
     };
   }, []);
 
-  // Check authentication status on mount & listen for 401 session expiry
+  // Check authentication status on mount & listen for 401 session expiry.
+  // Keep calm loading state rendered until initDesktopBootstrap() resolves so desktop never flashes AuthLockScreen.
   useEffect(() => {
     let cancelled = false;
     const checkAuth = async () => {
       try {
+        if (isTauriDesktopRuntime()) {
+          await initDesktopBootstrap();
+        }
         const status = await fetchAuthStatus();
         if (!cancelled) {
           setAuthStatus(status);
@@ -601,6 +612,55 @@ export default function App() {
     }, 2500);
     return () => window.clearInterval(timer);
   }, [hasActivePackDownload]);
+
+  // Automatically re-fetch /api/tts/voices when a voice pack finishes installing or is uninstalled
+  const prevInstalledVoicePacksRef = useRef<string | null>(null);
+  useEffect(() => {
+    const installedVoiceIds = packs
+      .filter((p) => (p.category === 'voice' || p.id.startsWith('voice-')) && (p.installed || p.status === 'installed'))
+      .map((p) => p.id)
+      .sort()
+      .join(',');
+    if (prevInstalledVoicePacksRef.current === null) {
+      prevInstalledVoicePacksRef.current = installedVoiceIds;
+      return;
+    }
+    if (prevInstalledVoicePacksRef.current !== installedVoiceIds) {
+      prevInstalledVoicePacksRef.current = installedVoiceIds;
+      void refreshVoices();
+      if (installedVoiceIds) {
+        setDegradationBanner((prev) => (prev?.kind === 'tts_browser_fallback' ? null : prev));
+      }
+    }
+  }, [packs, refreshVoices]);
+
+  const handleReprobeTerminal = useCallback(async () => {
+    setReprobingTerminal(true);
+    try {
+      const st = await fetchTerminalStatus(true);
+      setTerminalStatus(st);
+      if (!st.recovery_required) {
+        setDismissedTerminalRecovery(false);
+        showToast(`Terminal isolation ready (${st.effective_mode}).`);
+      }
+    } catch {
+      showToast('Could not re-check terminal isolation status.');
+    } finally {
+      setReprobingTerminal(false);
+    }
+  }, [showToast]);
+
+  const handleSwitchTerminalToAuto = useCallback(async () => {
+    try {
+      await patchSettings({ connectors: { terminal_isolation_mode: 'auto' } });
+      const st = await fetchTerminalStatus(true);
+      setTerminalStatus(st);
+      setDismissedTerminalRecovery(false);
+      showToast('Switched Terminal Isolation mode to Auto.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to switch terminal mode.');
+    }
+  }, [showToast]);
 
   // Sync explicit RTL/LTR preference to document root
   useEffect(() => {
@@ -1712,7 +1772,7 @@ export default function App() {
           ttsActiveEngine={ttsActiveEngine}
           onSelectTTSVoice={setTTSVoice}
           onSelectTTSRate={setTTSRate}
-          onOpenTTSMenu={() => void ensureVoicesLoaded()}
+          onOpenTTSMenu={() => void refreshVoices()}
         />
 
         {/* M4.2 Graceful Degradation Inline Banners & Fail-Closed Terminal Recovery Card */}
@@ -1725,12 +1785,16 @@ export default function App() {
           />
         )}
         {terminalStatus?.recovery_required &&
+          (terminalStatus.configured_mode === 'docker' || terminalStatus.configured_mode === 'wsl') &&
           !dismissedTerminalRecovery &&
           Boolean(activeConversation && activeConversation.messages.length > 0) && (
             <TerminalRecoveryCard
               configuredMode={terminalStatus.configured_mode}
               reason={terminalStatus.reason}
               onOpenConnectorsSettings={() => openSettingsAtTab('connectors')}
+              onReprobe={() => void handleReprobeTerminal()}
+              reprobing={reprobingTerminal}
+              onSwitchToAuto={() => void handleSwitchTerminalToAuto()}
               onDismiss={() => setDismissedTerminalRecovery(true)}
             />
           )}
@@ -2160,6 +2224,10 @@ export default function App() {
             onSetTTSRate={setTTSRate}
             onPersonasChanged={setPersonas}
             onPacksChanged={setPacks}
+            onTerminalStatusChange={(st) => {
+              setTerminalStatus(st);
+              if (!st.recovery_required) setDismissedTerminalRecovery(false);
+            }}
             onToast={showToast}
           />
         </Suspense>

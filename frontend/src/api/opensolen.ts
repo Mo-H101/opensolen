@@ -1638,6 +1638,7 @@ export interface PackItem {
   bytes_downloaded: number;
   total_bytes: number;
   progress_pct: number;
+  status_detail?: string | null;
   error?: string | null;
   updated_at?: string | null;
 }
@@ -1948,6 +1949,49 @@ export async function logoutAllRemoteDevices(): Promise<{ ok?: boolean; revoked?
     method: 'POST',
   });
   return parseJsonResponse<{ ok?: boolean; revoked?: number }>(res);
+}
+
+export interface RemoteAccessNetworkInfo {
+  remote_access_enabled: boolean;
+  passphrase_configured: boolean;
+  bind_host: string;
+  configured_bind_host?: string;
+  port: number;
+  restart_required_for_bind: boolean;
+  tailscale: {
+    installed: boolean;
+    connected: boolean;
+    ip: string | null;
+    ip_url: string | null;
+    dns_name: string | null;
+    https_url: string | null;
+    serve_active: boolean;
+  };
+  lan: {
+    ip: string | null;
+    url: string | null;
+  };
+  primary_url: string | null;
+}
+
+export interface TailscaleServeResponse {
+  ok: boolean;
+  https_url: string | null;
+  serve_active?: boolean;
+  message: string;
+  guidance?: string | null;
+}
+
+export async function fetchRemoteAccessInfo(): Promise<RemoteAccessNetworkInfo> {
+  const res = await apiFetch('/api/network/remote-access');
+  return parseJsonResponse<RemoteAccessNetworkInfo>(res);
+}
+
+export async function enableTailscaleServe(): Promise<TailscaleServeResponse> {
+  const res = await apiFetch('/api/network/tailscale-serve', {
+    method: 'POST',
+  });
+  return parseJsonResponse<TailscaleServeResponse>(res);
 }
 
 // --- Starter Personas & Custom Profiles ---

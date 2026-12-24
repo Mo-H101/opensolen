@@ -376,6 +376,7 @@ class Settings(BaseSettings):
     opensolen_tailscale_hostname: str = ""
     opensolen_lan_host: str = ""
     opensolen_allowed_hosts: str = ""
+    opensolen_remote_access_enabled: bool = False
     opensolen_trust_proxy_headers: bool = False
     opensolen_serve_frontend: bool = False
     opensolen_frontend_dist_dir: str = "../frontend/dist"

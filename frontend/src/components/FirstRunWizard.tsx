@@ -928,6 +928,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                     </button>
                     <button
                       type="button"
+                      title="Deep obsidian pine with emerald accents"
                       onClick={() => onSetPalette('doomsday-parchment')}
                       className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
                         palette === 'doomsday-parchment'
@@ -935,7 +936,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                           : 'bg-[var(--bg-l2)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
                       }`}
                     >
-                      Doomsday &amp; Parchment
+                      Emerald Pine
                     </button>
                   </div>
                 </div>

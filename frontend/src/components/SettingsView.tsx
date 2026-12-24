@@ -148,7 +148,8 @@ const SETTINGS_TABS: TabMeta[] = [
       'light',
       'palette',
       'atelier clay',
-      'doomsday',
+      'emerald pine',
+      'green',
       'density',
       'compact',
       'comfortable',
@@ -1612,13 +1613,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           <div className="flex gap-1.5">
                             {(
                               [
-                                ['atelier-clay', 'Atelier Clay'],
-                                ['doomsday-parchment', 'Doomsday & Parchment'],
-                              ] as Array<[PaletteName, string]>
-                            ).map(([id, label]) => (
+                                ['atelier-clay', 'Atelier Clay', 'Warm matte charcoal with Solar Gold accents'],
+                                ['doomsday-parchment', 'Emerald Pine', 'Deep obsidian pine with emerald accents'],
+                              ] as Array<[PaletteName, string, string]>
+                            ).map(([id, label, description]) => (
                               <button
                                 key={id}
                                 type="button"
+                                title={description}
                                 onClick={() => {
                                   onSetPalette(id);
                                   scheduleAutoSave({ general: { palette: id } });

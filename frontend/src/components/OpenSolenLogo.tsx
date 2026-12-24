@@ -1,46 +1,127 @@
 import React from 'react';
 import { BRAND } from '../config/brand';
 
+export type LogoPaletteOverride =
+  | 'auto'
+  | 'solar-gold'
+  | 'emerald-pine'
+  | 'atelier-clay'
+  | 'doomsday-parchment';
+
 export interface OpenSolenLogoProps {
   size?: number;
   variant?: 'color' | 'mono-light' | 'mono-dark';
+  palette?: LogoPaletteOverride;
+  surface?: 'dark' | 'light';
   isThinking?: boolean;
   className?: string;
   idPrefix?: string;
 }
 
+/**
+ * Interlocking "S" Solenoid Loop paths (viewBox 0 0 64 64, 180-deg symmetrical).
+ * Exported for consistent reuse in tests and favicon generation.
+ */
+export const SOLENOID_UPPER_ARC_PATH =
+  'M 46 19 C 43 12 35 10 27 11.5 C 18.5 13 13.5 19.5 15 27 C 16.5 34 23.5 36.5 33 38.2';
+export const SOLENOID_LOWER_ARC_PATH =
+  'M 18 45 C 21 52 29 54 37 52.5 C 45.5 51 50.5 44.5 49 37 C 47.5 30 40.5 27.5 31 25.8';
+export const SOLENOID_UPPER_HIGHLIGHT_PATH =
+  'M 42.5 18.2 C 39.8 14.2 33.8 12.8 27.8 14 C 21.6 15.2 17.8 19.8 18.4 25.4';
+export const SOLENOID_LOWER_HIGHLIGHT_PATH =
+  'M 21.5 45.8 C 24.2 49.8 30.2 51.2 36.2 50 C 42.4 48.8 46.2 44.2 45.6 38.6';
+
+interface ResolvedLogoPalette {
+  arcStart: string;
+  arcEnd: string;
+  highlight: string;
+  highlightOpacity: number;
+  paletteKey: string;
+}
+
+function resolveLogoColors(
+  variant: 'color' | 'mono-light' | 'mono-dark',
+  palette: LogoPaletteOverride,
+  surface: 'dark' | 'light'
+): ResolvedLogoPalette {
+  if (variant === 'mono-light') {
+    return {
+      arcStart: '#FFFFFF',
+      arcEnd: '#E5E3DE',
+      highlight: '#FFFFFF',
+      highlightOpacity: 0.72,
+      paletteKey: 'mono-light',
+    };
+  }
+  if (variant === 'mono-dark') {
+    return {
+      arcStart: '#171513',
+      arcEnd: '#2E2B28',
+      highlight: '#524E49',
+      highlightOpacity: 0.65,
+      paletteKey: 'mono-dark',
+    };
+  }
+
+  if (palette === 'solar-gold' || palette === 'atelier-clay') {
+    if (surface === 'light') {
+      return {
+        arcStart: '#B87424',
+        arcEnd: '#D4943A',
+        highlight: '#FFF1D0',
+        highlightOpacity: 0.8,
+        paletteKey: 'solar-gold',
+      };
+    }
+    return {
+      arcStart: '#D4943A',
+      arcEnd: '#F5C76B',
+      highlight: '#FFF1D0',
+      highlightOpacity: 0.88,
+      paletteKey: 'solar-gold',
+    };
+  }
+
+  if (palette === 'emerald-pine' || palette === 'doomsday-parchment') {
+    if (surface === 'light') {
+      return {
+        arcStart: '#0E5A42',
+        arcEnd: '#10B981',
+        highlight: '#6EE7B7',
+        highlightOpacity: 0.82,
+        paletteKey: 'emerald-pine',
+      };
+    }
+    return {
+      arcStart: '#10B981',
+      arcEnd: '#34D399',
+      highlight: '#D1FAE5',
+      highlightOpacity: 0.88,
+      paletteKey: 'emerald-pine',
+    };
+  }
+
+  // Default ('auto'): CSS-variable reactive to [data-palette][data-theme] in tokens.css
+  return {
+    arcStart: 'var(--logo-arc-start, #D4943A)',
+    arcEnd: 'var(--logo-arc-end, #F5C76B)',
+    highlight: 'var(--logo-highlight, #FFF1D0)',
+    highlightOpacity: 0.86,
+    paletteKey: 'auto',
+  };
+}
+
 export const OpenSolenLogo: React.FC<OpenSolenLogoProps> = ({
   size = 32,
   variant = 'color',
+  palette = 'auto',
+  surface = 'dark',
   isThinking = false,
   className = '',
   idPrefix = 'opensolen',
 }) => {
-  const uid = `${idPrefix}-${variant}-${size}`;
-
-  const getColors = () => {
-    if (variant === 'mono-light') {
-      return {
-        ray: '#FFFFFF',
-        ring: 'rgba(255, 255, 255, 0.88)',
-        core: '#FFFFFF',
-      };
-    }
-    if (variant === 'mono-dark') {
-      return {
-        ray: '#171513',
-        ring: 'rgba(23, 21, 19, 0.88)',
-        core: '#171513',
-      };
-    }
-    return {
-      ray: `url(#${uid}-ray)`,
-      ring: `url(#${uid}-ray)`,
-      core: `url(#${uid}-core)`,
-    };
-  };
-
-  const colors = getColors();
+  const uid = `${idPrefix}-${variant}-${palette}-${surface}-${size}`;
+  const colors = resolveLogoColors(variant, palette, surface);
 
   return (
     <svg
@@ -49,36 +130,70 @@ export const OpenSolenLogo: React.FC<OpenSolenLogoProps> = ({
       viewBox="0 0 64 64"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
+      data-logo-mark="solenoid-s"
+      data-logo-palette={colors.paletteKey}
       className={`select-none transition-transform duration-500 ${
         isThinking ? 'opensolen-thinking-pulse' : ''
       } ${className}`}
       aria-label={`${BRAND.display_name} Logo`}
     >
       <defs>
-        <linearGradient id={`${uid}-ray`} x1="12" y1="12" x2="52" y2="52" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#F2B880" />
-          <stop offset="55%" stopColor="#D97757" />
-          <stop offset="100%" stopColor="#B85A3A" />
+        <linearGradient
+          id={`${uid}-upper`}
+          x1="14"
+          y1="10"
+          x2="48"
+          y2="40"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" stopColor={colors.arcStart} />
+          <stop offset="100%" stopColor={colors.arcEnd} />
         </linearGradient>
-        <radialGradient id={`${uid}-core`} cx="32" cy="30" r="10" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FDE4C8" />
-          <stop offset="55%" stopColor="#F2B880" />
-          <stop offset="100%" stopColor="#D97757" />
-        </radialGradient>
+        <linearGradient
+          id={`${uid}-lower`}
+          x1="50"
+          y1="54"
+          x2="16"
+          y2="24"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" stopColor={colors.arcStart} />
+          <stop offset="100%" stopColor={colors.arcEnd} />
+        </linearGradient>
       </defs>
 
-      <g stroke={colors.ray} strokeWidth="3.4" strokeLinecap="round">
-        <line x1="32" y1="7.5" x2="32" y2="14.5" />
-        <line x1="32" y1="49.5" x2="32" y2="56.5" />
-        <line x1="7.5" y1="32" x2="14.5" y2="32" />
-        <line x1="49.5" y1="32" x2="56.5" y2="32" />
-        <line x1="14.7" y1="14.7" x2="19.6" y2="19.6" />
-        <line x1="44.4" y1="44.4" x2="49.3" y2="49.3" />
-        <line x1="49.3" y1="14.7" x2="44.4" y2="19.6" />
-        <line x1="19.6" y1="44.4" x2="14.7" y2="49.3" />
-      </g>
-      <circle cx="32" cy="32" r="13" stroke={colors.ring} strokeWidth="3.2" />
-      <circle cx="32" cy="32" r="6.5" fill={colors.core} />
+      <path
+        data-logo-part="upper-arc"
+        d={SOLENOID_UPPER_ARC_PATH}
+        stroke={`url(#${uid}-upper)`}
+        strokeWidth="7.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        data-logo-part="lower-arc"
+        d={SOLENOID_LOWER_ARC_PATH}
+        stroke={`url(#${uid}-lower)`}
+        strokeWidth="7.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        data-logo-part="upper-highlight"
+        d={SOLENOID_UPPER_HIGHLIGHT_PATH}
+        stroke={colors.highlight}
+        strokeOpacity={colors.highlightOpacity}
+        strokeWidth="1.8"
+        strokeLinecap="round"
+      />
+      <path
+        data-logo-part="lower-highlight"
+        d={SOLENOID_LOWER_HIGHLIGHT_PATH}
+        stroke={colors.highlight}
+        strokeOpacity={colors.highlightOpacity}
+        strokeWidth="1.8"
+        strokeLinecap="round"
+      />
     </svg>
   );
 };

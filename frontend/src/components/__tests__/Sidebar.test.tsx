@@ -10,7 +10,6 @@ const makeProps = () => ({
   onCloseMobileDrawer: vi.fn(),
   isGenerating: false,
   routerOnline: true,
-  onOpenLogoModal: vi.fn(),
   onToggleTheme: vi.fn(),
   onNewChat: vi.fn(),
   onOpenCommandPalette: vi.fn(),

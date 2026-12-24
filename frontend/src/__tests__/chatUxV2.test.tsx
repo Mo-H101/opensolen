@@ -224,7 +224,6 @@ describe('M3.3 OpenChat UX, Streaming Markdown, AA-Patched Shiki & Focus Guards'
         onCloseMobileDrawer={vi.fn()}
         isGenerating={false}
         routerOnline={true}
-        onOpenLogoModal={vi.fn()}
         onToggleTheme={vi.fn()}
         onNewChat={vi.fn()}
         onOpenCommandPalette={vi.fn()}

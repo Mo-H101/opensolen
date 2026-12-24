@@ -76,7 +76,6 @@ import {
   TerminalRecoveryCard,
 } from './components/GracefulDegradationBanner';
 import { KnowledgeDrawer } from './components/KnowledgeDrawer';
-import { LogoShowcaseModal } from './components/LogoShowcaseModal';
 import { MemoryDrawer } from './components/MemoryDrawer';
 import { MemoryExtractModal } from './components/MemoryExtractModal';
 import { NotebookModal } from './components/NotebookModal';
@@ -139,7 +138,6 @@ export default function App() {
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const [logoModalOpen, setLogoModalOpen] = useState(false);
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('general');
@@ -695,7 +693,6 @@ export default function App() {
     settingsOpen ||
     shortcutsModalOpen ||
     commandPaletteOpen ||
-    logoModalOpen ||
     memoryExtractModalOpen ||
     memoryDrawerOpen ||
     knowledgeDrawerOpen ||
@@ -1521,10 +1518,6 @@ export default function App() {
       setMemoryExtractModalOpen(false);
       return;
     }
-    if (logoModalOpen) {
-      setLogoModalOpen(false);
-      return;
-    }
     if (tasksDrawerOpen) {
       setTasksDrawerOpen(false);
       return;
@@ -1551,7 +1544,6 @@ export default function App() {
     commandPaletteOpen,
     notebookModalOpen,
     memoryExtractModalOpen,
-    logoModalOpen,
     tasksDrawerOpen,
     connectorsDrawerOpen,
     knowledgeDrawerOpen,
@@ -1620,7 +1612,6 @@ export default function App() {
         onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
         isGenerating={isGenerating}
         routerOnline={routerOnline}
-        onOpenLogoModal={() => setLogoModalOpen(true)}
         onOpenDashboard={handleOpenDashboard}
         onToggleTheme={toggleTheme}
         onNewChat={handleNewChat}
@@ -1696,6 +1687,7 @@ export default function App() {
           sidebarOpen={sidebarOpen}
           onOpenSidebar={() => setSidebarOpen(true)}
           onOpenMobileDrawer={() => setMobileDrawerOpen(true)}
+          routerOnline={routerOnline}
           models={models}
           selectedModelId={selectedModelId}
           onSelectModel={handleSelectModel}
@@ -1758,7 +1750,6 @@ export default function App() {
                   memoryRefreshKey
                 }
                 fallbackRouterOnline={routerOnline}
-                onOpenLogoModal={() => setLogoModalOpen(true)}
                 onStartAgentMode={() => {
                   setShowDashboard(false);
                   handleStartAgentMode();
@@ -1785,14 +1776,23 @@ export default function App() {
               />
             </div>
           ) : (
-            <div className="flex-1 flex flex-col items-center justify-center px-4 pb-12 overflow-y-auto opensolen-scrollbar">
-              <div className="w-full max-w-[740px] flex flex-col items-center gap-6">
-                <div className="flex flex-col items-center gap-3 text-center">
-                  <OpenSolenLogo size={38} variant="color" idPrefix="empty-canvas" />
-                  <h1 className="text-2xl sm:text-3xl font-medium tracking-tight text-[var(--text-primary)]">
+            <div
+              data-testid="empty-chat-canvas"
+              className="flex-1 flex flex-col items-center justify-center px-6 pb-12 overflow-y-auto opensolen-scrollbar"
+            >
+              <div className="w-full max-w-[740px] mx-auto flex flex-col items-center gap-6">
+                <div className="flex flex-col items-center gap-3.5 text-center">
+                  <div className="relative flex items-center justify-center">
+                    <div
+                      aria-hidden="true"
+                      className="absolute -inset-3 rounded-full bg-[radial-gradient(circle,var(--accent-tint),transparent_72%)] blur-md opacity-90"
+                    />
+                    <OpenSolenLogo size={38} variant="color" idPrefix="empty-canvas" className="relative" />
+                  </div>
+                  <h1 className="text-[26px] sm:text-[30px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
                     {currentNotebook
                       ? currentNotebook.name
-                      : 'What are we working on today?'}
+                      : 'What can I help you with?'}
                   </h1>
                   {currentNotebook?.description && (
                     <p className="text-sm text-[var(--text-secondary)] max-w-md">
@@ -1849,6 +1849,30 @@ export default function App() {
                   }}
                   onStop={() => void handleStopGenerating()}
                 />
+
+                <div
+                  data-testid="empty-suggestion-chips"
+                  className="flex flex-wrap items-center justify-center gap-2 pt-1"
+                >
+                  {[
+                    'Write & run a Python script',
+                    "Search the web for today's news",
+                    'Summarize a PDF document',
+                    'Plan a project architecture',
+                  ].map((promptText) => (
+                    <button
+                      key={promptText}
+                      type="button"
+                      onClick={() => {
+                        handleInputChange(promptText);
+                        textareaRef.current?.focus();
+                      }}
+                      className="px-3 py-1.5 rounded-full text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-l1)] hover:bg-[var(--bg-l2)] hover:border-[var(--border-interactive)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all hover:-translate-y-0.5"
+                    >
+                      {promptText}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           )
@@ -1887,54 +1911,56 @@ export default function App() {
               onLoadEarlierMessages={() => void handleLoadEarlierMessages()}
             />
 
-            <Composer
-              isDark={isDark}
-              input={input}
-              onInputChange={handleInputChange}
-              textareaRef={textareaRef}
-              isGenerating={isGenerating}
-              uploadingKnowledge={uploadingKnowledge}
-              agentMode={agentMode}
-              onToggleAgentMode={() => setAgentMode((prev) => !prev)}
-              webSearch={webSearch}
-              onToggleWebSearch={handleToggleWebSearch}
-              deepResearch={deepResearch}
-              onToggleDeepResearch={handleToggleDeepResearch}
-              deepThink={deepThink}
-              onToggleDeepThink={() => setDeepThink((prev) => !prev)}
-              escalate={escalate}
-              onToggleEscalate={() => setEscalate((prev) => !prev)}
-              searchAllDocs={searchAllDocs}
-              onToggleSearchAllDocs={() => setSearchAllDocs((prev) => !prev)}
-              attachedSourceIds={attachedSourceIds}
-              knowledgeSources={knowledgeSources}
-              currentNotebook={currentNotebook}
-              currentNotebookSources={currentNotebookSources}
-              ttlDays={ttlDays}
-              assistants={assistants}
-              selectedAssistant={selectedAssistant}
-              onSelectAssistant={setSelectedAssistant}
-              onToggleAttachSource={handleToggleAttachSource}
-              onUploadKnowledgeFiles={(files) => void handleUploadKnowledgeFiles(files, false)}
-              onRefreshKnowledgeSources={() => void refreshKnowledgeSources()}
-              onOpenKnowledgeDrawer={openKnowledgeDrawer}
-              pendingImages={pendingImages}
-              uploadingImages={uploadingImages}
-              onUploadImages={(files) => void handleUploadImages(files)}
-              onRemoveImage={handleRemoveImage}
-              models={models}
-              selectedModelId={selectedModelId}
-              onSelectModel={handleSelectModel}
-              personas={personas}
-              onOpenPersonasSettings={() => openSettingsAtTab('general')}
-              simplifyChatControls={simplifyChatControls}
-              contextFillPct={Math.min(100, Math.round((activeConversation.messages.length / 40) * 100))}
-              onSend={() => {
-                clearDraftForConversation(activeConvId);
-                void handleSendMessage();
-              }}
-              onStop={() => void handleStopGenerating()}
-            />
+            <div className="relative shrink-0 bg-gradient-to-t from-[var(--bg-l0)] via-[var(--bg-l0)] to-transparent pt-2">
+              <Composer
+                isDark={isDark}
+                input={input}
+                onInputChange={handleInputChange}
+                textareaRef={textareaRef}
+                isGenerating={isGenerating}
+                uploadingKnowledge={uploadingKnowledge}
+                agentMode={agentMode}
+                onToggleAgentMode={() => setAgentMode((prev) => !prev)}
+                webSearch={webSearch}
+                onToggleWebSearch={handleToggleWebSearch}
+                deepResearch={deepResearch}
+                onToggleDeepResearch={handleToggleDeepResearch}
+                deepThink={deepThink}
+                onToggleDeepThink={() => setDeepThink((prev) => !prev)}
+                escalate={escalate}
+                onToggleEscalate={() => setEscalate((prev) => !prev)}
+                searchAllDocs={searchAllDocs}
+                onToggleSearchAllDocs={() => setSearchAllDocs((prev) => !prev)}
+                attachedSourceIds={attachedSourceIds}
+                knowledgeSources={knowledgeSources}
+                currentNotebook={currentNotebook}
+                currentNotebookSources={currentNotebookSources}
+                ttlDays={ttlDays}
+                assistants={assistants}
+                selectedAssistant={selectedAssistant}
+                onSelectAssistant={setSelectedAssistant}
+                onToggleAttachSource={handleToggleAttachSource}
+                onUploadKnowledgeFiles={(files) => void handleUploadKnowledgeFiles(files, false)}
+                onRefreshKnowledgeSources={() => void refreshKnowledgeSources()}
+                onOpenKnowledgeDrawer={openKnowledgeDrawer}
+                pendingImages={pendingImages}
+                uploadingImages={uploadingImages}
+                onUploadImages={(files) => void handleUploadImages(files)}
+                onRemoveImage={handleRemoveImage}
+                models={models}
+                selectedModelId={selectedModelId}
+                onSelectModel={handleSelectModel}
+                personas={personas}
+                onOpenPersonasSettings={() => openSettingsAtTab('general')}
+                simplifyChatControls={simplifyChatControls}
+                contextFillPct={Math.min(100, Math.round((activeConversation.messages.length / 40) * 100))}
+                onSend={() => {
+                  clearDraftForConversation(activeConvId);
+                  void handleSendMessage();
+                }}
+                onStop={() => void handleStopGenerating()}
+              />
+            </div>
           </>
         )}
       </main>
@@ -1991,11 +2017,6 @@ export default function App() {
         onOpenTasksDrawer={openTasksDrawer}
       />
 
-      <LogoShowcaseModal
-        isOpen={logoModalOpen}
-        onClose={() => setLogoModalOpen(false)}
-        isDark={isDark}
-      />
 
       <MemoryExtractModal
         isOpen={memoryExtractModalOpen}

@@ -21,7 +21,7 @@ export const TabsTab = React.forwardRef<
 >(({ className = '', ...props }, ref) => (
   <BaseTabs.Tab
     ref={ref}
-    className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] data-[selected]:bg-[var(--accent-tint)] data-[selected]:text-[var(--accent-text)] ${className}`}
+    className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] data-[active]:bg-[var(--accent-tint)] data-[active]:text-[var(--text-primary)] aria-selected:bg-[var(--accent-tint)] aria-selected:text-[var(--text-primary)] ${className}`}
     {...props}
   />
 ));

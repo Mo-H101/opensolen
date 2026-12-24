@@ -122,7 +122,6 @@ describe('AuthLockScreen & Mobile Ergonomics (v1.6)', () => {
             onCloseMobileDrawer={() => setMobileOpen(false)}
             isGenerating={false}
             routerOnline
-            onOpenLogoModal={vi.fn()}
             onToggleTheme={vi.fn()}
             onNewChat={vi.fn()}
             onOpenCommandPalette={vi.fn()}

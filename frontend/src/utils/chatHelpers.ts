@@ -33,7 +33,7 @@ export function shouldShowLoadingShimmer({
   return !hasText && !hasReasoning;
 }
 
-export type DateBucketLabel = 'Today' | 'Previous 7 days' | 'Older';
+export type DateBucketLabel = 'Today' | 'Yesterday' | 'Previous 7 days' | 'Older';
 
 export function classifyConversationDateBucket(
   iso?: string | null,
@@ -44,6 +44,8 @@ export function classifyConversationDateBucket(
   if (Number.isNaN(date.getTime())) return 'Today';
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   if (date >= startOfToday) return 'Today';
+  const startOfYesterday = new Date(startOfToday.getTime() - 24 * 60 * 60 * 1000);
+  if (date >= startOfYesterday) return 'Yesterday';
   const sevenDaysAgo = new Date(startOfToday.getTime() - 7 * 24 * 60 * 60 * 1000);
   if (date >= sevenDaysAgo) return 'Previous 7 days';
   return 'Older';
@@ -54,6 +56,7 @@ export function groupConversationsByDate<
 >(items: T[], now: Date = new Date()): Record<DateBucketLabel, T[]> {
   const buckets: Record<DateBucketLabel, T[]> = {
     Today: [],
+    Yesterday: [],
     'Previous 7 days': [],
     Older: [],
   };
@@ -62,6 +65,8 @@ export function groupConversationsByDate<
     let bucket: DateBucketLabel;
     if (item.updatedAtIso) {
       bucket = classifyConversationDateBucket(item.updatedAtIso, now);
+    } else if (item.group === 'Yesterday') {
+      bucket = 'Yesterday';
     } else if (item.group === 'Previous 7 Days' || item.group === 'Previous 7 days') {
       bucket = 'Previous 7 days';
     } else if (item.group === 'Older') {

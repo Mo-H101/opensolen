@@ -323,7 +323,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               {msg.content && (
                 <div
                   dir="auto"
-                  className="px-4 py-3 rounded-xl text-[var(--prose-font-size,15px)] leading-relaxed whitespace-pre-wrap border border-[var(--user-bubble-border)] bg-[var(--user-bubble-bg)] text-[var(--text-primary)]"
+                  className="px-4 py-2.5 rounded-2xl text-[var(--prose-font-size,15px)] leading-[1.6] whitespace-pre-wrap border border-[var(--user-bubble-border)] bg-[var(--user-bubble-bg)] text-[var(--text-primary)]"
                 >
                   {msg.content}
                 </div>
@@ -377,15 +377,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
         </div>
       ) : (
         <div className="flex items-start gap-3.5 w-full">
-          <div
-            className={`mt-0.5 w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border ${
-              isDark
-                ? 'bg-[#121216] border-white/[0.09]'
-                : 'bg-white border-slate-200 shadow-sm'
-            }`}
-          >
+          <div className="mt-0.5 w-7 h-7 rounded-xl flex items-center justify-center shrink-0 border border-[var(--border-subtle)] bg-[var(--bg-l1)]">
             <OpenSolenLogo
-              size={20}
+              size={18}
               variant="color"
               isThinking={isLastStreaming}
               idPrefix={`msg-${msg.id}`}
@@ -495,7 +489,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 </span>
               </div>
             ) : (
-              <div className="text-[var(--text-primary)]">
+              <div className="text-[var(--text-primary)] text-[var(--prose-font-size,15px)] leading-[1.68]">
                 {msg.content && (
                   <MarkdownMessage
                     content={msg.content}
@@ -639,7 +633,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       </PopoverPortal>
                     </PopoverRoot>
                   )}
-                <div className={`flex items-center gap-1 transition-opacity ${isSpeaking || isLoadingSpeech ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100'}`}>
+                <div className={`flex items-center gap-1 transition-opacity ${isSpeaking || isLoadingSpeech || isLatestAssistant ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100'}`}>
                 <button
                   type="button"
                   onClick={() => onCopy(msg.id, msg.content)}

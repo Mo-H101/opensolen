@@ -287,13 +287,17 @@ export const Composer: React.FC<ComposerProps> = ({
     !selectedModelId || selectedModelId === 'auto' ? 'Auto' : selectedModelId;
 
   return (
-    <div className={centered ? 'w-full px-3 sm:px-6' : 'px-3 sm:px-6 pt-2 opensolen-composer-safe'}>
+    <div className={centered ? 'w-full' : 'px-3 sm:px-6 pt-1 opensolen-composer-safe'}>
       <div className="opensolen-prose-column">
         <div
           onDragOver={handleComposerDragOver}
           onDragLeave={handleComposerDragLeave}
           onDrop={handleComposerDrop}
-          className={`composer-shell relative rounded-2xl border shadow-sm ${
+          className={`composer-shell relative rounded-2xl border ${
+            isDark
+              ? 'shadow-[0_8px_30px_rgba(0,0,0,0.24)]'
+              : 'shadow-[0_6px_24px_rgba(24,23,21,0.08)]'
+          } ${
             isDraggingFiles
               ? 'border-[var(--accent-fill)] ring-2 ring-[var(--focus-ring)]'
               : ''
@@ -1272,12 +1276,12 @@ export const Composer: React.FC<ComposerProps> = ({
                 type="button"
                 disabled={!voiceSupported || isGenerating}
                 onClick={toggleListening}
-                className={`flex items-center justify-center w-9 h-9 rounded-xl border transition-all ${
+                className={`flex items-center justify-center w-8 h-8 rounded-xl border transition-all ${
                   isListening
                     ? 'bg-[var(--accent-tint)] border-[var(--danger)] text-[var(--danger)] animate-pulse'
                     : !voiceSupported
-                    ? 'bg-[var(--bg-l1)] border-[var(--border-subtle)] text-[var(--text-muted)] opacity-50 cursor-not-allowed'
-                    : 'bg-[var(--bg-l1)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
+                    ? 'bg-transparent border-transparent text-[var(--text-muted)] opacity-50 cursor-not-allowed'
+                    : 'bg-transparent border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
                 }`}
                 aria-label={isListening ? 'Stop voice dictation' : 'Start voice dictation'}
                 aria-pressed={isListening}
@@ -1300,7 +1304,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 <button
                   type="button"
                   onClick={onStop}
-                  className="flex items-center justify-center w-11 h-11 sm:w-9 sm:h-9 rounded-xl bg-[var(--accent-tint)] border border-[var(--danger)] text-[var(--danger)] hover:brightness-110 transition-all"
+                  className="flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl bg-[var(--accent-tint)] border border-[var(--danger)] text-[var(--danger)] hover:brightness-110 transition-all"
                   aria-label="Stop generating"
                   title="Stop generating"
                 >
@@ -1311,14 +1315,14 @@ export const Composer: React.FC<ComposerProps> = ({
                   type="button"
                   onClick={handleSendClick}
                   disabled={!canSend}
-                  className={`flex items-center justify-center w-11 h-11 sm:w-9 sm:h-9 rounded-xl transition-all ${
+                  className={`flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl transition-all ${
                     canSend
-                      ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 active:scale-95'
+                      ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 active:scale-95 shadow-sm'
                       : 'bg-[var(--bg-l3)] text-[var(--text-muted)] cursor-not-allowed'
                   }`}
                   aria-label="Send message"
                 >
-                  <Send className="w-4 h-4 rtl:-scale-x-100" />
+                  <Send className="w-3.5 h-3.5 rtl:-scale-x-100" />
                 </button>
               )}
             </div>

@@ -34,7 +34,7 @@ export interface DashboardViewProps {
   refreshTrigger?: number;
   fallbackRouterOnline?: boolean;
   onOpenMobileDrawer?: () => void;
-  onOpenLogoModal: () => void;
+  onOpenLogoModal?: () => void;
   onStartAgentMode: () => void;
   onStartDeepResearch: () => void;
   onCreateNotebook: () => void;
@@ -133,7 +133,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   refreshTrigger = 0,
   fallbackRouterOnline = false,
   onOpenMobileDrawer,
-  onOpenLogoModal,
   onStartAgentMode,
   onStartDeepResearch,
   onCreateNotebook,
@@ -309,24 +308,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <Menu className="w-5 h-5" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={onOpenLogoModal}
-            className="relative group focus:outline-none shrink-0"
-            title={`Inspect the ${BRAND.display_name} Emblem`}
-            aria-label={`Inspect ${BRAND.display_name} emblem`}
-          >
-            <div className="absolute -inset-2.5 rounded-2xl bg-gradient-to-tr from-sky-500/20 via-indigo-500/20 to-purple-500/20 blur-xl opacity-70 group-hover:opacity-100 transition-opacity duration-300" />
-            <div
-              className={`relative p-2.5 rounded-2xl border transition-transform duration-200 group-hover:scale-105 ${
-                isDark
-                  ? 'bg-[#121216]/90 border-white/[0.1] shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
-                  : 'bg-white border-slate-200/90 shadow-sm'
-              }`}
-            >
+          <div className="relative shrink-0" aria-hidden="true">
+            <div className="absolute -inset-2.5 rounded-2xl bg-[radial-gradient(circle,var(--accent-tint),transparent_72%)] blur-lg opacity-80" />
+            <div className="relative p-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-l2)]">
               <OpenSolenLogo size={36} variant="color" idPrefix="dashboard-hero" />
             </div>
-          </button>
+          </div>
 
           <div>
             <h1 className="text-xl sm:text-2xl font-semibold tracking-tight">

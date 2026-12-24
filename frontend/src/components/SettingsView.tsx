@@ -110,6 +110,7 @@ export type SettingsTabId =
 interface TabMeta {
   id: SettingsTabId;
   label: string;
+  subtitle: string;
   icon: React.ComponentType<{ className?: string }>;
   standardKeywords: string[];
   advancedKeywords: string[];
@@ -119,6 +120,7 @@ const SETTINGS_TABS: TabMeta[] = [
   {
     id: 'general',
     label: 'General & Appearance',
+    subtitle: 'Theme, palette, density, text direction, and starter personas.',
     icon: Palette,
     standardKeywords: [
       'theme',
@@ -145,6 +147,7 @@ const SETTINGS_TABS: TabMeta[] = [
   {
     id: 'models',
     label: 'AI Models & Providers',
+    subtitle: 'Configure free-tier API keys, local runtimes, and routing.',
     icon: Cpu,
     standardKeywords: [
       'groq',
@@ -175,6 +178,7 @@ const SETTINGS_TABS: TabMeta[] = [
   {
     id: 'voice',
     label: 'Voice & Speech',
+    subtitle: 'Neural text-to-speech engine, voices, and playback speed.',
     icon: Volume2,
     standardKeywords: [
       'tts',
@@ -198,6 +202,7 @@ const SETTINGS_TABS: TabMeta[] = [
   {
     id: 'packs',
     label: 'Optional Packs',
+    subtitle: 'Downloadable offline voice, RAG embedding, and browser packs.',
     icon: Download,
     standardKeywords: [
       'packs',
@@ -219,6 +224,7 @@ const SETTINGS_TABS: TabMeta[] = [
   {
     id: 'connectors',
     label: 'Connectors & Tools',
+    subtitle: 'Web search providers, MCP connectors, and terminal isolation.',
     icon: Plug,
     standardKeywords: [
       'search',
@@ -246,6 +252,7 @@ const SETTINGS_TABS: TabMeta[] = [
   {
     id: 'privacy',
     label: 'Privacy & Remote Access',
+    subtitle: 'Local-first privacy guarantees, passphrase lock, and Tailscale.',
     icon: Shield,
     standardKeywords: [
       'telemetry',
@@ -273,6 +280,7 @@ const SETTINGS_TABS: TabMeta[] = [
   {
     id: 'data',
     label: 'Data & Backup',
+    subtitle: 'Workspace path, DPAPI secret vault, encrypted backups, and diagnostics.',
     icon: Database,
     standardKeywords: [
       'workspace',
@@ -296,6 +304,7 @@ const SETTINGS_TABS: TabMeta[] = [
   {
     id: 'about',
     label: 'About & Licenses',
+    subtitle: 'Version info, open-source notices, and model card provenance.',
     icon: Info,
     standardKeywords: [
       'about',
@@ -1075,15 +1084,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <DialogBackdrop />
           <DialogPopup
             data-testid="settings-view-dialog"
-            className="max-w-4xl h-[86dvh] flex flex-col"
+            className="max-w-4xl h-[86dvh] flex flex-col overflow-hidden"
           >
             {/* Top Bar */}
-            <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 flex-wrap">
-              <div className="flex items-center gap-2">
-                <Settings className="w-4 h-4 text-[var(--accent-text)]" />
+            <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-l1)] flex items-center justify-between gap-3 flex-wrap shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-7 h-7 rounded-lg bg-[var(--accent-tint)] border border-[var(--border-subtle)] flex items-center justify-center">
+                  <Settings className="w-4 h-4 text-[var(--accent-text)]" />
+                </div>
                 <div>
-                  <DialogTitle>Settings</DialogTitle>
-                  <DialogDescription>
+                  <DialogTitle className="text-[15px] font-semibold leading-tight">Settings</DialogTitle>
+                  <DialogDescription className="text-[11px] text-[var(--text-muted)]">
                     Manage appearance, models, optional packs, connectors, privacy, and backups.
                   </DialogDescription>
                 </div>
@@ -1099,12 +1110,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Search settings (Ctrl+F)…"
                     aria-label="Search settings"
-                    className="w-52 sm:w-64 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] ps-8 pe-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+                    className="w-52 sm:w-64 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] ps-8 pe-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
                   />
                 </div>
                 <DialogClose
                   aria-label="Close settings"
-                  className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]"
+                  className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
                 >
                   <X className="w-4 h-4" />
                 </DialogClose>
@@ -1116,7 +1127,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div
                 role="alert"
                 data-testid="restart-required-banner"
-                className="px-5 py-2.5 border-b border-[var(--warning)] bg-[var(--bg-l1)] flex items-center justify-between gap-3 flex-wrap"
+                className="px-5 py-2.5 border-b border-[var(--warning)] bg-[var(--bg-l1)] flex items-center justify-between gap-3 flex-wrap shrink-0"
               >
                 <div className="flex items-start gap-2 min-w-0">
                   <AlertTriangle className="w-4 h-4 text-[var(--warning)] shrink-0 mt-0.5" />
@@ -1148,14 +1159,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               value={activeTab}
               onValueChange={(val) => setActiveTab(val as SettingsTabId)}
               orientation="vertical"
-              className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden"
+              className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden bg-[var(--bg-l0)]"
             >
               <TabsList
                 aria-label="Settings sections"
-                className="flex md:flex-col items-stretch gap-1 overflow-x-auto md:overflow-y-auto md:w-56 shrink-0 rounded-none border-0 border-b md:border-b-0 md:border-e border-[var(--border-subtle)] bg-[var(--bg-l1)] p-2.5"
+                className="flex md:flex-col items-stretch gap-1 overflow-x-auto md:overflow-y-auto md:w-[228px] shrink-0 rounded-none border-0 border-b md:border-b-0 md:border-e border-[var(--border-subtle)] bg-[var(--bg-l1)] p-2.5"
               >
                 {SETTINGS_TABS.map((tab) => {
                   const Icon = tab.icon;
+                  const isActive = activeTab === tab.id;
                   const matchCount = tabMatchCounts[tab.id]?.total || 0;
                   const dimmed = Boolean(normalizedQuery) && matchCount === 0;
                   return (
@@ -1163,13 +1175,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       key={tab.id}
                       value={tab.id}
                       data-testid={`settings-tab-${tab.id}`}
-                      className={`justify-between px-2.5 py-2 text-start whitespace-nowrap ${
-                        dimmed ? 'text-[var(--text-muted)]' : ''
+                      aria-selected={isActive}
+                      className={`group relative justify-between ps-3 pe-2.5 py-2 rounded-lg text-start whitespace-nowrap border transition-all ${
+                        isActive
+                          ? 'bg-[var(--accent-tint)] border-[var(--border-subtle)] text-[var(--text-primary)] font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]'
+                          : dimmed
+                          ? 'border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-l2)] hover:text-[var(--text-primary)]'
+                          : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-l2)] hover:text-[var(--text-primary)]'
                       }`}
                     >
-                      <span className="inline-flex items-center gap-2 min-w-0">
-                        <Icon className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{tab.label}</span>
+                      {isActive && (
+                        <span
+                          aria-hidden="true"
+                          data-testid={`settings-tab-indicator-${tab.id}`}
+                          className="absolute start-0 top-1.5 bottom-1.5 w-[3px] rounded-full bg-[var(--accent-fill)]"
+                        />
+                      )}
+                      <span className="inline-flex items-center gap-2.5 min-w-0">
+                        <Icon
+                          className={`w-4 h-4 shrink-0 transition-colors ${
+                            isActive
+                              ? 'text-[var(--accent-text)]'
+                              : 'text-[var(--text-muted)] group-hover:text-[var(--text-primary)]'
+                          }`}
+                        />
+                        <span className="truncate text-[13px]">{tab.label}</span>
                       </span>
                       {matchCount > 0 && (
                         <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--accent-tint)] text-[var(--accent-text)]">
@@ -1181,7 +1211,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 })}
               </TabsList>
 
-              <div className="flex-1 overflow-y-auto opensolen-scrollbar p-5 space-y-5">
+              <div className="flex-1 overflow-y-auto opensolen-scrollbar flex flex-col min-w-0">
+                {(() => {
+                  const activeMeta = SETTINGS_TABS.find((t) => t.id === activeTab);
+                  if (!activeMeta) return null;
+                  return (
+                    <div
+                      data-testid="settings-section-header"
+                      className="sticky top-0 z-10 px-6 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-l0)]/95 backdrop-blur-sm"
+                    >
+                      <div className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                        {activeMeta.label}
+                      </div>
+                      <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                        {activeMeta.subtitle}
+                      </p>
+                    </div>
+                  );
+                })()}
+                <div className="px-6 py-5 space-y-5 flex-1">
                 {loading && !settingsData ? (
                   <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--text-secondary)]">
                     <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-text)]" />
@@ -1191,7 +1239,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <>
                     {/* TAB 1: General & Appearance */}
                     <TabsPanel value="general" className="space-y-4">
-                      <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                      <h2 className="sr-only">
                         General &amp; Appearance
                       </h2>
 
@@ -2574,6 +2622,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </TabsPanel>
                   </>
                 )}
+                </div>
               </div>
             </TabsRoot>
 

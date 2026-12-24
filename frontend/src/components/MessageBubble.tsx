@@ -341,6 +341,27 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   })}
                 </div>
               )}
+              {msg.attachedFiles && msg.attachedFiles.length > 0 && (
+                <div className="flex flex-wrap justify-end gap-1.5 mb-2">
+                  {msg.attachedFiles.map((file) => (
+                    <div
+                      key={file.source_id || file.file_id || file.filename}
+                      data-testid="user-attached-file-card"
+                      className={`inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs ${
+                        isDark
+                          ? 'bg-[#18181F] border-white/[0.12] text-zinc-100'
+                          : 'bg-white border-slate-200/90 text-slate-800 shadow-sm'
+                      }`}
+                      title={file.filename}
+                    >
+                      <FileText className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                      <span className="font-medium max-w-[240px] truncate">
+                        {file.filename}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
               {msg.content && (
                 <div
                   dir="auto"

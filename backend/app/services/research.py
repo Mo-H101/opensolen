@@ -26,7 +26,7 @@ import logging
 import re
 import sqlite3
 from typing import Any, AsyncIterator, Optional
-from urllib.parse import parse_qs, unquote, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlunparse
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -563,6 +563,79 @@ def _parse_ddg_html_results(raw_html: str, max_results: int = 5) -> list[dict[st
     return results
 
 
+_DEFINE_INTENT_RE = re.compile(
+    r"\b(?:define|definition\s+of|meaning\s+of|what\s+does\s+\S+\s+mean)\b",
+    re.IGNORECASE,
+)
+
+_DICTIONARY_NOISE_HOSTS: frozenset[str] = frozenset(
+    {
+        "merriam-webster.com",
+        "dictionary.cambridge.org",
+        "dictionary.com",
+        "collinsdictionary.com",
+        "oxfordlearnersdictionaries.com",
+        "lexico.com",
+        "vocabulary.com",
+        "thefreedictionary.com",
+    }
+)
+
+
+def _sanitize_search_query(query: str) -> str:
+    """
+    Normalize a conversational prompt into a clean multi-word web search query
+    without truncating to the first word or breaking on contractions/punctuation.
+    """
+    raw = " ".join((query or "").split()).strip()
+    if not raw:
+        return ""
+    raw = re.sub(r"\bhow's\b", "how is", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\bwhat's\b", "what is", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\bwhere's\b", "where is", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\bwho's\b", "who is", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\bit's\b", "it is", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\bdoesn't\b", "does not", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\bdon't\b", "do not", raw, flags=re.IGNORECASE)
+    raw = raw.strip(" ?!\"'`")
+    return " ".join(raw.split())[:240]
+
+
+def _is_dictionary_noise_result(item: dict[str, Any], query: str) -> bool:
+    """
+    Reject generic single-word dictionary/wikiHow noise (e.g. Merriam-Webster /dictionary/how,
+    Cambridge /dictionary/english/try, wikiHow Main-Page) unless the user explicitly asked
+    for a word definition.
+    """
+    if _DEFINE_INTENT_RE.search(query or ""):
+        return False
+    url = str(item.get("url") or "").strip().lower()
+    domain = str(item.get("domain") or _extract_domain(url)).strip().lower()
+    title = str(item.get("title") or "").strip().lower()
+
+    if domain in _DICTIONARY_NOISE_HOSTS or any(
+        domain.endswith("." + h) for h in _DICTIONARY_NOISE_HOSTS
+    ):
+        if "/dictionary/" in url or "/definition/" in url or "/browse/" in url or "definition" in title or "meaning" in title:
+            return True
+
+    if domain == "wikihow.com" and (
+        "/main-page" in url
+        or "/use-wikihow" in url
+        or title.startswith("wikihow:")
+        or title.startswith("how to use wikihow")
+    ):
+        return True
+
+    return False
+
+
+def _filter_search_noise(results: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    if not results:
+        return []
+    return [r for r in results if not _is_dictionary_noise_result(r, query)]
+
+
 async def direct_python_web_search(
     query: str,
     *,
@@ -572,10 +645,9 @@ async def direct_python_web_search(
 ) -> list[dict[str, str]]:
     """
     Built-in direct Python search chain (configured Tavily / Brave / You / SearXNG
-    + DuckDuckGo HTML/Lite fallback). Used automatically whenever MCP web_search
-    is unavailable or quarantined.
+    + DuckDuckGo HTML/Lite + Bing RSS + DuckDuckGo IA + Wikipedia fallback).
     """
-    cleaned = (query or "").strip()[:240]
+    cleaned = _sanitize_search_query(query)
     if not cleaned:
         return []
 
@@ -686,11 +758,12 @@ async def direct_python_web_search(
             except Exception:
                 continue
 
-        # 6. Bing RSS keyless live web search fallback (standard XML feed, zero bot-challenge)
+        # 6. Bing RSS keyless live web search fallback (percent-20 encoded full query)
         try:
+            encoded_q = quote(cleaned, safe="")
+            bing_base = "https://" + "www.bing.com/search"
             rss_resp = await client.get(
-                "https://www.bing.com/search",
-                params={"q": cleaned, "format": "rss"},
+                f"{bing_base}?q={encoded_q}&format=rss",
             )
             if rss_resp.status_code == 200 and "<item>" in rss_resp.text:
                 root = ET.fromstring(rss_resp.text)
@@ -708,14 +781,15 @@ async def direct_python_web_search(
                     desc = html_lib.unescape(
                         _HTML_TAG_STRIP_RE.sub("", (item.findtext("description") or "").strip())
                     ).strip()
-                    rss_results.append(
-                        {
-                            "title": _normalize_source_title(title, link),
-                            "domain": _extract_domain(link),
-                            "url": link,
-                            "snippet": _clean_text(desc, max_len=260),
-                        }
-                    )
+                    entry = {
+                        "title": _normalize_source_title(title, link),
+                        "domain": _extract_domain(link),
+                        "url": link,
+                        "snippet": _clean_text(desc, max_len=260),
+                    }
+                    if _is_dictionary_noise_result(entry, cleaned):
+                        continue
+                    rss_results.append(entry)
                     if len(rss_results) >= max_results:
                         break
                 if rss_results:
@@ -1018,7 +1092,7 @@ async def run_fast_web_search(
     Open-Meteo observations and falls back to OpenSolen's built-in direct Python
     search chain whenever MCP search is unavailable or quarantined.
     """
-    cleaned_query = (query or "").strip()[:240]
+    cleaned_query = _sanitize_search_query(query)
     if not cleaned_query:
         return [], []
 
@@ -1032,6 +1106,7 @@ async def run_fast_web_search(
         timeout_seconds=timeout_seconds,
         max_concurrency=1,
     )
+    sources = _filter_search_noise(sources, cleaned_query)
     if not sources and not (cancel_event is not None and cancel_event.is_set()):
         try:
             direct_hits = await asyncio.wait_for(
@@ -1043,7 +1118,7 @@ async def run_fast_web_search(
                 timeout=min(timeout_seconds, 13.0),
             )
             if direct_hits:
-                sources = direct_hits
+                sources = _filter_search_noise(direct_hits, cleaned_query)
                 warnings = []
         except Exception as exc:
             logger.warning(

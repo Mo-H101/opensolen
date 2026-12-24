@@ -428,6 +428,8 @@ export default function App() {
     deepResearch,
     escalate,
     attachedSourceIds,
+    knowledgeSources,
+    clearAttachedSources: () => setAttachedSourceIds([]),
     searchAllDocs,
     pendingImages,
     clearPendingImages,
@@ -1535,7 +1537,7 @@ export default function App() {
                 ? `Attached existing document: ${res.display_name}`
                 : targetNbId != null
                 ? `Added permanent Notebook doc: ${res.display_name}`
-                : `Indexed ${res.display_name} (${res.chunk_count} chunks)`
+                : `Ready: ${res.display_name}`
             );
           } catch (err) {
             showToast(`Upload failed (${file.name}): ${(err as Error).message}`);

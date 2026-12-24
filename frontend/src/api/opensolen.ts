@@ -296,6 +296,14 @@ export interface ImageAttachment {
   previewUrl?: string;
 }
 
+export interface AttachedFileMeta {
+  file_id: string;
+  source_id?: string;
+  filename: string;
+  size_bytes?: number;
+  mime_type?: string;
+}
+
 export interface MemoryExtractionProposal {
   conversation_id: string;
   title: string;
@@ -318,6 +326,7 @@ export interface BackendMessage {
   routed_via?: string | null;
   created_at?: string | null;
   images?: ImageAttachment[];
+  attached_files?: AttachedFileMeta[];
   parent_id?: number | null;
   branch_index?: number;
   branch_count?: number;
@@ -398,6 +407,7 @@ export interface StreamCallbacks {
     user_message_id: number;
     notebook_id?: number | null;
     images?: ImageAttachment[];
+    attached_files?: AttachedFileMeta[];
   }) => void;
   onNewThreadCreated?: (data: {
     conversation_id: string;
@@ -1175,6 +1185,7 @@ async function consumeSSE(
           user_message_id: number;
           notebook_id?: number | null;
           images?: ImageAttachment[];
+          attached_files?: AttachedFileMeta[];
         }
       );
     } else if (eventName === 'sources') {
@@ -1544,6 +1555,7 @@ export async function streamChat(
     deep_research_plan_only?: boolean;
     escalate?: boolean;
     knowledge_source_ids?: string[];
+    attached_files?: AttachedFileMeta[];
     search_all_documents?: boolean;
     image_file_ids?: string[];
   },

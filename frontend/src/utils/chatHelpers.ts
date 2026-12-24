@@ -16,21 +16,17 @@ export interface LoadingShimmerInput {
 
 /**
  * Keeps the loading shimmer visible whenever a turn is `submitted` OR `streaming`
- * with zero non-empty text and zero non-empty reasoning content — eliminating
- * the blank gap between HTTP SSE headers and the first token.
+ * with zero non-empty visible answer text — even when hidden reasoning chunks
+ * are streaming while collapsed — eliminating the blank gap before answer tokens begin.
  */
 export function shouldShowLoadingShimmer({
   status,
   latestAssistantContent,
-  latestAssistantReasoning,
 }: LoadingShimmerInput): boolean {
   if (status === 'submitted') return true;
   if (status !== 'streaming') return false;
   const hasText = Boolean(latestAssistantContent && latestAssistantContent.trim().length > 0);
-  const hasReasoning = Boolean(
-    latestAssistantReasoning && latestAssistantReasoning.trim().length > 0
-  );
-  return !hasText && !hasReasoning;
+  return !hasText;
 }
 
 export type DateBucketLabel = 'Today' | 'Yesterday' | 'Previous 7 days' | 'Older';

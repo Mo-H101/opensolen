@@ -33,7 +33,10 @@ from app.services.chat.regeneration_service import (
     prepare_regeneration,
     regenerate_response,
 )
-from app.services.chat.smart_intent import needs_auto_web_search
+from app.services.chat.smart_intent import (
+    build_contextual_search_query,
+    needs_auto_web_search,
+)
 from app.services.auth import active_remote_streams
 from app.services.chat.stop_generation_service import stop_generation
 from app.services.chat.stream_buffer import active_stream_registry
@@ -46,7 +49,11 @@ from app.services.generation.generation_manager import (
     start_generation,
 )
 from app.services.knowledge.rag import abuild_rag_context
-from app.services.knowledge.repository import list_sources_by_notebook
+from app.services.knowledge.repository import (
+    bind_sources_to_conversation,
+    list_sources_by_conversation,
+    list_sources_by_notebook,
+)
 from app.services.llm.freellmapi_client import FreeLLMAPIError, freellmapi_client
 from app.services.mcp.manager import mcp_manager
 from app.services.mcp.policy import approval_broker
@@ -166,6 +173,7 @@ def _normalize_source_ids(
 def _merge_notebook_source_ids(
     explicit_ids: list[str],
     notebook_id: Optional[int],
+    conversation_id: Optional[str] = None,
 ) -> list[str]:
     merged = list(explicit_ids)
     seen = set(merged)
@@ -175,7 +183,21 @@ def _merge_notebook_source_ids(
             if sid not in seen:
                 merged.append(sid)
                 seen.add(sid)
+    if conversation_id:
+        for src in list_sources_by_conversation(conversation_id):
+            sid = str(src["id"])
+            if sid not in seen:
+                merged.append(sid)
+                seen.add(sid)
     return merged
+
+
+class AttachedFileMeta(BaseModel):
+    file_id: str = Field(..., min_length=1, max_length=128)
+    source_id: Optional[str] = Field(default=None, max_length=128)
+    filename: str = Field(..., min_length=1, max_length=260)
+    size_bytes: Optional[int] = None
+    mime_type: Optional[str] = Field(default=None, max_length=128)
 
 
 class ChatStreamRequest(BaseModel):
@@ -191,6 +213,7 @@ class ChatStreamRequest(BaseModel):
     deep_research_plan_only: bool = False
     escalate: bool = False
     knowledge_source_ids: Optional[list[Union[str, int]]] = Field(default=None, max_length=100)
+    attached_files: Optional[list[AttachedFileMeta]] = Field(default=None, max_length=20)
     search_all_documents: bool = False
     image_file_ids: Optional[list[str]] = Field(default=None, max_length=4)
 
@@ -241,9 +264,12 @@ async def _retrieve_rag_if_requested(
     knowledge_source_ids: Optional[list[Union[str, int]]],
     search_all_documents: bool,
     notebook_id: Optional[int] = None,
+    conversation_id: Optional[str] = None,
 ) -> tuple[str, list[dict]]:
     explicit_ids = _normalize_source_ids(knowledge_source_ids)
-    source_ids = _merge_notebook_source_ids(explicit_ids, notebook_id)
+    source_ids = _merge_notebook_source_ids(
+        explicit_ids, notebook_id, conversation_id=conversation_id
+    )
     if not source_ids and not search_all_documents:
         return "", []
     try:
@@ -269,13 +295,30 @@ async def chat_stream_endpoint(
     ]
     # Deduplicate preserving order (max 4 images)
     image_ids: list[str] = list(dict.fromkeys(raw_image_ids))[:4]
+    attached_files_payload: list[dict[str, Any]] = [
+        item.model_dump(exclude_none=True) for item in (body.attached_files or [])
+    ]
+    explicit_source_ids = _normalize_source_ids(body.knowledge_source_ids)
+    for item in attached_files_payload:
+        sid = str(item.get("source_id") or "").strip()
+        if sid and sid not in explicit_source_ids:
+            explicit_source_ids.append(sid)
     message_text = body.message or ""
 
-    if not message_text.strip() and not image_ids:
+    if not message_text.strip() and not image_ids and not attached_files_payload and not explicit_source_ids:
         raise HTTPException(
             status_code=422,
-            detail="Message text or at least one image attachment is required.",
+            detail="Message text or at least one file or image attachment is required.",
         )
+    effective_message_text = (
+        message_text.strip()
+        if message_text.strip()
+        else (
+            "Summarize and explain the key contents of the attached file(s)."
+            if (attached_files_payload or explicit_source_ids)
+            else message_text
+        )
+    )
 
     # Validate referenced image files exist and are allowed images
     current_image_records: list[dict[str, Any]] = []
@@ -345,12 +388,21 @@ async def chat_stream_endpoint(
                 request=request,
             )
 
+    # Bind newly attached documents to this conversation so follow-up turns keep full access
+    if explicit_source_ids:
+        await asyncio.to_thread(bind_sources_to_conversation, explicit_source_ids, conv_id)
+
+    user_metadata: dict[str, Any] = {}
+    if attached_files_payload:
+        user_metadata["attached_files"] = attached_files_payload
+
     # Persist user message to SQLite BEFORE starting LLM/agent turn so a refresh never loses it
     user_message_id = add_message(
         conv_id,
         body.assistant,
         "user",
         message_text,
+        metadata=user_metadata or None,
     )
     linked_images = (
         await asyncio.to_thread(
@@ -384,20 +436,22 @@ async def chat_stream_endpoint(
                 )
 
     current_message_payload = await aformat_multimodal_content(
-        message_text,
+        effective_message_text,
         current_image_records,
     )
 
     knowledge_context, rag_sources = await _retrieve_rag_if_requested(
-        message_text,
-        body.knowledge_source_ids,
+        effective_message_text,
+        explicit_source_ids or body.knowledge_source_ids,
         body.search_all_documents,
         notebook_id=resolved_notebook_id,
+        conversation_id=conv_id,
     )
 
     has_attachments = bool(
         rag_sources
-        or body.knowledge_source_ids
+        or explicit_source_ids
+        or attached_files_payload
         or body.search_all_documents
         or image_ids
     )
@@ -405,7 +459,7 @@ async def chat_stream_endpoint(
 
     profile, resolved_mode, is_auto_mode, mode_reason = resolve_mode_and_profile(
         body.assistant,
-        message=message_text,
+        message=effective_message_text,
         recent_messages=prior_history,
         has_attachments=has_attachments,
     )
@@ -414,13 +468,13 @@ async def chat_stream_endpoint(
         not body.web_search
         and not body.deep_research
         and not body.agent_mode
-        and message_text.strip()
-        and needs_auto_web_search(message_text)
+        and effective_message_text.strip()
+        and needs_auto_web_search(effective_message_text)
     )
     should_run_web_search = bool(
         (body.web_search or auto_web_search)
         and not body.deep_research
-        and message_text.strip()
+        and effective_message_text.strip()
     )
 
     live_models = await freellmapi_client.aget_cached_model_ids(refresh_if_stale=True)
@@ -463,6 +517,7 @@ async def chat_stream_endpoint(
                     "user_message_id": user_message_id,
                     "notebook_id": resolved_notebook_id,
                     "images": linked_images,
+                    "attached_files": attached_files_payload,
                 },
             )
             if is_new_chat:
@@ -489,10 +544,15 @@ async def chat_stream_endpoint(
                     },
                 )
                 try:
-                    web_search_sources, _ws_warnings = await run_fast_web_search(message_text)
+                    search_query = build_contextual_search_query(
+                        effective_message_text, prior_history
+                    )
+                    web_search_sources, _ws_warnings = await run_fast_web_search(
+                        search_query or effective_message_text
+                    )
                     structured_web_sources = format_web_sources_payload(web_search_sources, used=True)
                     web_search_context = build_fast_web_search_context(
-                        message_text, web_search_sources
+                        search_query or effective_message_text, web_search_sources
                     )
                     _publish(
                         "status",
@@ -667,8 +727,21 @@ async def chat_stream_endpoint(
         # Auto-title whenever the conversation is still untitled after a reply
         if (is_new_chat or _needs_auto_title(get_conversation(conv_id))) and not outcome.stopped:
             try:
-                title_seed = _extract_first_user_seed(conv_id, fallback=message_text)
-                title = await generate_title(title_seed, model=selected_model)
+                title_seed = _extract_first_user_seed(conv_id, fallback=effective_message_text)
+                attached_names = [
+                    str(f.get("filename") or "").strip()
+                    for f in attached_files_payload
+                    if f.get("filename")
+                ]
+                try:
+                    title = await generate_title(
+                        title_seed,
+                        model=selected_model,
+                        assistant_reply=outcome.final_text,
+                        attached_filenames=attached_names or None,
+                    )
+                except TypeError:
+                    title = await generate_title(title_seed, model=selected_model)
                 update_title(conv_id, title)
                 title_payload = {"conversation_id": conv_id, "title": title}
                 _publish("conversation_title", title_payload)

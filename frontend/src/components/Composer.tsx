@@ -250,7 +250,11 @@ export const Composer: React.FC<ComposerProps> = ({
     onSend();
   };
 
-  const canSend = Boolean(input.trim() || pendingImages.length > 0);
+  const canSend = Boolean(
+    (input.trim() || pendingImages.length > 0 || attachedSourceIds.length > 0) &&
+      !uploadingKnowledge &&
+      !uploadingImages
+  );
 
   const CORE_MODE_IDS = new Set(['auto', 'general', 'coding', 'research', 'tutor']);
   const activeCustomPersona =
@@ -337,6 +341,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
               {uploadingKnowledge && (
                 <div
+                  data-testid="composer-file-reading-chip"
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
                     isDark
                       ? 'bg-sky-500/10 border-sky-500/30 text-sky-300'
@@ -344,7 +349,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   }`}
                 >
                   <Loader2 className="w-3 h-3 animate-spin" />
-                  <span>Indexing document...</span>
+                  <span>Reading…</span>
                 </div>
               )}
 
@@ -516,46 +521,42 @@ export const Composer: React.FC<ComposerProps> = ({
                 return (
                   <div
                     key={sid}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
+                    data-testid="composer-pending-file-chip"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs border ${
                       isDark
-                        ? 'bg-indigo-500/10 border-indigo-500/25 text-indigo-200'
-                        : 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                        ? 'bg-white/[0.05] border-white/[0.12] text-zinc-100'
+                        : 'bg-slate-100/90 border-slate-200 text-slate-800'
                     }`}
                   >
-                    <FileText className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                    <span className="font-medium max-w-[160px] truncate" title={label}>
+                    <FileText className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                    <span className="font-medium max-w-[180px] truncate" title={label}>
                       {label}
                     </span>
-                    {doc && (
-                      <span
-                        className={`inline-flex items-center gap-0.5 text-[10px] px-1 py-0.2 rounded ${
-                          isPermanent
-                            ? isDark
-                              ? 'bg-emerald-500/15 text-emerald-300'
-                              : 'bg-emerald-100 text-emerald-700'
-                            : isDark
-                            ? 'bg-amber-500/15 text-amber-300'
-                            : 'bg-amber-100 text-amber-700'
-                        }`}
-                        title={
-                          isPermanent
-                            ? 'Permanent document'
-                            : `Auto-cleans after ${ttlDays}d idle`
-                        }
-                      >
-                        {isPermanent ? (
-                          <ShieldCheck className="w-2.5 h-2.5" />
-                        ) : (
-                          <Clock className="w-2.5 h-2.5" />
-                        )}
-                        <span>{isPermanent ? 'Permanent' : `${ttlDays}d`}</span>
-                      </span>
-                    )}
+                    <span
+                      className={`inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full ${
+                        isDark
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'bg-emerald-100 text-emerald-700'
+                      }`}
+                      title={
+                        isPermanent
+                          ? 'Ready · Permanent document'
+                          : `Ready · Auto-cleans after ${ttlDays}d idle`
+                      }
+                    >
+                      {isPermanent ? (
+                        <ShieldCheck className="w-2.5 h-2.5" />
+                      ) : (
+                        <Check className="w-2.5 h-2.5" />
+                      )}
+                      <span>Ready</span>
+                    </span>
                     <button
                       type="button"
                       onClick={() => onToggleAttachSource(sid)}
                       className="ms-0.5 opacity-60 hover:opacity-100"
-                      aria-label={`Detach ${label}`}
+                      aria-label={`Remove ${label} from draft`}
+                      title="Remove from draft"
                     >
                       <X className="w-3 h-3" />
                     </button>

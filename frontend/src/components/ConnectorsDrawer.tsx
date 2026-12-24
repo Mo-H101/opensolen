@@ -436,14 +436,17 @@ export const ConnectorsDrawer: React.FC<ConnectorsDrawerProps> = ({
 
                         {server.blocked_tool_count > 0 && (
                           <span
+                            title={`${server.blocked_tool_count} unsafe ${
+                              server.blocked_tool_count === 1 ? 'tool' : 'tools'
+                            } blocked by safety policy`}
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border ${
                               isDark
-                                ? 'bg-rose-500/10 border-rose-500/25 text-rose-300'
-                                : 'bg-rose-50 border-rose-200 text-rose-700'
+                                ? 'bg-white/[0.04] border-white/[0.1] text-zinc-400'
+                                : 'bg-slate-100 border-slate-200 text-slate-600'
                             }`}
                           >
-                            <ShieldAlert className="w-3 h-3" />
-                            {server.blocked_tool_count} unsafe blocked
+                            <ShieldCheck className="w-3 h-3 text-emerald-500" />
+                            {server.blocked_tool_count} blocked by safety policy
                           </span>
                         )}
                       </div>

@@ -275,6 +275,8 @@ def _row_to_message(
                     msg["research_plan"] = parsed_meta["research_plan"]
                 if isinstance(parsed_meta.get("research_report"), dict):
                     msg["research_report"] = parsed_meta["research_report"]
+                if isinstance(parsed_meta.get("attached_files"), list):
+                    msg["attached_files"] = parsed_meta["attached_files"]
         except Exception:
             pass
     if branch_index is not None:

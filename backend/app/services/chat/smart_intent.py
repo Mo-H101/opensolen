@@ -34,7 +34,10 @@ _PURE_CODING_OR_MATH_RE = re.compile(
 
 # Strong explicit search / URL signals (always trigger web search)
 _EXPLICIT_WEB_SEARCH_RE = re.compile(
-    r"(?:https?://\S+|\b(?:search\s+(?:the\s+web|online|for\b|google)|"
+    r"(?:https?://\S+|\b(?:search\s+(?:the\s+web|online|for\b|google|(?:a\s+few|some|multiple|several)\s+(?:websites?|sites?|sources?))|"
+    r"do\s+a\s+(?:web\s+)?search(?:\s+on\s+(?:a\s+few|some|multiple|several)\s+(?:websites?|sites?)|\s+online|\s+for\b)?|"
+    r"try\s+(?:a\s+)?web\s+search|"
+    r"look\s+(?:it|that|this)\s+up(?:\s+online)?|"
     r"look\s+up(?:\s+online)?|check\s+online|find\s+online|google\s+(?:for\s+)?|"
     r"browse\s+the\s+web|web\s+search)\b)",
     re.IGNORECASE,
@@ -72,6 +75,11 @@ _BROWSER_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NEGATIVE_PLAYWRIGHT_RE = re.compile(
+    r"\b(?:doesn'?t|does\s+not|don'?t|do\s+not|no|without|skip)\s+(?:really\s+)?(?:need|use|want|require)\s+playwright\b",
+    re.IGNORECASE,
+)
+
 _TERMINAL_INTENT_RE = re.compile(
     r"\b(?:run\s+(?:a\s+|the\s+|this\s+)?(?:python|node|npm|pip|pytest|bash|powershell|shell|script|command|test|tests|build)|"
     r"execute\s+(?:a\s+|the\s+|this\s+)?(?:script|command|code|python|shell)|"
@@ -85,6 +93,27 @@ _MEMORY_INTENT_RE = re.compile(
     r"what\s+do\s+you\s+remember|do\s+you\s+remember|recall\s+(?:my|what)|"
     r"in\s+my\s+memory|forget\s+(?:that|my)|my\s+saved\s+(?:notes?|preferences?|memory))\b",
     re.IGNORECASE,
+)
+
+# Meta-search follow-ups that do not name a concrete topic on their own
+_META_SEARCH_FOLLOWUP_RE = re.compile(
+    r"\b(?:try\s+(?:a\s+)?web\s+search|do\s+a\s+(?:web\s+)?search(?:\s+on\s+(?:a\s+few|some|multiple|several)\s+(?:websites?|sites?))?|"
+    r"search\s+(?:a\s+few|some|multiple|several)\s+(?:websites?|sites?|sources?)|"
+    r"search\s+(?:online|the\s+web)(?:\s+for\s+(?:it|that|this))?|"
+    r"look\s+(?:it|that|this)\s+up)\b",
+    re.IGNORECASE,
+)
+
+_META_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "try", "a", "an", "the", "web", "search", "do", "on", "few", "some", "multiple",
+        "several", "website", "websites", "site", "sites", "source", "sources", "and",
+        "return", "with", "results", "result", "it", "that", "this", "doesnt", "doesn't",
+        "does", "not", "really", "need", "playwright", "but", "if", "you", "think", "thats",
+        "that's", "best", "then", "go", "online", "look", "up", "please", "can", "could",
+        "just", "use", "for", "me", "about", "topic", "to", "of", "in", "is", "are",
+        "write", "essay", "article", "report", "explain", "tell", "give",
+    }
 )
 
 
@@ -124,6 +153,82 @@ def _extract_text(content: Any) -> str:
             if isinstance(part, dict) and part.get("type") == "text"
         )
     return ""
+
+
+def _extract_substantive_keywords(text: str) -> list[str]:
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-']{1,32}", text or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for w in words:
+        low = w.lower().strip("'")
+        if len(low) < 2 or low in _META_STOPWORDS or low in seen:
+            continue
+        seen.add(low)
+        out.append(w.strip("'"))
+    return out
+
+
+def build_contextual_search_query(
+    prompt: str,
+    recent_messages: list[dict[str, Any]] | None = None,
+) -> str:
+    """
+    Build a clean, topic-focused web search query.
+    When the user writes a meta-follow-up like "try a web search it doesn't really
+    need playwright" or "do a search on a few websites and return with the results",
+    automatically derive the actual subject from preceding conversation turns.
+    """
+    raw = " ".join((prompt or "").split()).strip()
+    if not raw:
+        return ""
+
+    is_meta_followup = bool(_META_SEARCH_FOLLOWUP_RE.search(raw))
+    own_keywords = _extract_substantive_keywords(raw)
+
+    # If the user already specified a concrete multi-word topic (not just meta search words),
+    # clean conversational prefixes/contractions and return it.
+    if not is_meta_followup or len(own_keywords) >= 2:
+        cleaned = re.sub(
+            r"^\s*(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
+            r"(?:try\s+(?:a\s+)?web\s+search(?:\s+for|\s+about)?|"
+            r"do\s+a\s+(?:web\s+)?search(?:\s+on\s+(?:a\s+few|some)\s+websites?)?(?:\s+for|\s+about)?|"
+            r"search\s+(?:the\s+web|online)(?:\s+for|\s+about)?|"
+            r"look\s+up)\s+",
+            "",
+            raw,
+            flags=re.IGNORECASE,
+        ).strip(" ?!.,;:")
+        return (cleaned or raw)[:200]
+
+    # Meta follow-up without an explicit topic -> prefer the most recent substantive user message first,
+    # then fall back to an assistant Markdown heading if no user topic was found.
+    if recent_messages:
+        for msg in reversed(recent_messages):
+            if str(msg.get("role") or "").lower() != "user":
+                continue
+            txt = _extract_text(msg.get("content")).strip()
+            if not txt:
+                continue
+            if _META_SEARCH_FOLLOWUP_RE.search(txt) and len(_extract_substantive_keywords(txt)) < 2:
+                continue
+            kws = _extract_substantive_keywords(txt)
+            if kws:
+                topic = " ".join(kws[:6])
+                return f"{topic} trends 2026" if len(kws) <= 2 else topic[:200]
+
+        for msg in reversed(recent_messages):
+            if str(msg.get("role") or "").lower() != "assistant":
+                continue
+            txt = _extract_text(msg.get("content")).strip()
+            if not txt:
+                continue
+            heading_match = re.search(r"^#{1,3}\s+(.+)$", txt, flags=re.MULTILINE)
+            if heading_match:
+                heading_kws = _extract_substantive_keywords(heading_match.group(1))
+                if heading_kws:
+                    return " ".join(heading_kws[:6])[:200]
+
+    return raw[:200]
 
 
 def detect_smart_tool_groups(
@@ -188,7 +293,7 @@ def detect_smart_tool_groups(
     if _FILESYSTEM_INTENT_RE.search(window_text):
         groups["filesystem"] = True
         groups["any_mcp"] = True
-    if _BROWSER_INTENT_RE.search(window_text):
+    if _BROWSER_INTENT_RE.search(latest_text) and not _NEGATIVE_PLAYWRIGHT_RE.search(latest_text):
         groups["playwright"] = True
         groups["any_mcp"] = True
     if _TERMINAL_INTENT_RE.search(window_text):

@@ -54,7 +54,7 @@ describe('M3.3 OpenChat UX, Streaming Markdown, AA-Patched Shiki & Focus Guards'
         latestAssistantContent: '',
         latestAssistantReasoning: 'Step 1: analyze input',
       })
-    ).toBe(false);
+    ).toBe(true);
 
     expect(
       shouldShowLoadingShimmer({

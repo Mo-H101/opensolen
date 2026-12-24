@@ -2,6 +2,7 @@ import { BarChart3, Layers, PenTool, Zap } from 'lucide-react';
 import {
   AgentPlanStep,
   AssistantProfile,
+  AttachedFileMeta,
   BackendMessage,
   ConversationSummary,
   ImageAttachment,
@@ -23,6 +24,7 @@ export interface UIMessage {
   role: 'user' | 'assistant';
   content: string;
   images?: ImageAttachment[];
+  attachedFiles?: AttachedFileMeta[];
   reasoning?: string | null;
   routedVia?: string | null;
   mode?: string | null;
@@ -202,6 +204,11 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
       pendingTools = [];
       pendingPlanSteps = [];
       pendingBranchMeta = null;
+      const metaAttached = Array.isArray(m.attached_files)
+        ? m.attached_files
+        : Array.isArray((m.metadata as { attached_files?: AttachedFileMeta[] } | undefined)?.attached_files)
+        ? ((m.metadata as { attached_files?: AttachedFileMeta[] }).attached_files || [])
+        : [];
       result.push({
         id: `db-${m.id}`,
         dbId: m.id,
@@ -212,6 +219,7 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
         role: 'user',
         content: m.content || '',
         images: m.images && m.images.length > 0 ? m.images : undefined,
+        attachedFiles: metaAttached.length > 0 ? metaAttached : undefined,
         timestamp: formatTime(m.created_at),
       });
     } else if (m.role === 'assistant' && m.tool_calls_json) {

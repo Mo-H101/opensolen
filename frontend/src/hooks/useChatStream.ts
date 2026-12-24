@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AttachedFileMeta,
   ImageAttachment,
+  KnowledgeSource,
   MemoryStatus,
   NotebookSummary,
   ResearchPlanStep,
@@ -58,6 +60,8 @@ interface UseChatStreamOptions {
   deepResearch?: boolean;
   escalate: boolean;
   attachedSourceIds: string[];
+  knowledgeSources?: KnowledgeSource[];
+  clearAttachedSources?: () => void;
   searchAllDocs: boolean;
   pendingImages?: ImageAttachment[];
   clearPendingImages?: () => void;
@@ -83,6 +87,8 @@ export function useChatStream({
   deepResearch = false,
   escalate,
   attachedSourceIds,
+  knowledgeSources = [],
+  clearAttachedSources,
   searchAllDocs,
   pendingImages = [],
   clearPendingImages,
@@ -165,7 +171,19 @@ export function useChatStream({
     async (overridePrompt: string | null = null) => {
       const textToSend = (overridePrompt !== null ? overridePrompt : input).trim();
       const imagesToSend = overridePrompt !== null ? [] : pendingImages;
-      if ((!textToSend && imagesToSend.length === 0) || isGenerating) return;
+      const sourceIdsToSend = overridePrompt !== null ? [] : attachedSourceIds;
+      if ((!textToSend && imagesToSend.length === 0 && sourceIdsToSend.length === 0) || isGenerating) {
+        return;
+      }
+
+      const attachedFilesToSend: AttachedFileMeta[] = sourceIdsToSend.map((sid) => {
+        const doc = knowledgeSources.find((s) => s.id === sid);
+        return {
+          file_id: doc?.file_id || sid,
+          source_id: sid,
+          filename: doc?.display_name || 'Attached document',
+        };
+      });
 
       const fullUserText = textToSend;
       const imageFileIds = imagesToSend.map((img) => img.file_id);
@@ -179,6 +197,7 @@ export function useChatStream({
         role: 'user',
         content: fullUserText,
         images: imagesToSend.length > 0 ? imagesToSend : undefined,
+        attachedFiles: attachedFilesToSend.length > 0 ? attachedFilesToSend : undefined,
         timestamp: nowTime,
       };
 
@@ -199,7 +218,8 @@ export function useChatStream({
 
       const nowIso = new Date().toISOString();
       if (!activeConvId) {
-        const titleSeed = textToSend || 'Image analysis';
+        const titleSeed =
+          textToSend || attachedFilesToSend[0]?.filename || 'Image analysis';
         const tempTitle = titleSeed.length > 36 ? `${titleSeed.slice(0, 36)}…` : titleSeed;
         const newConv: UIConversation = {
           id: tempConvId,
@@ -235,6 +255,9 @@ export function useChatStream({
       if (imagesToSend.length > 0) {
         clearPendingImages?.();
       }
+      if (sourceIdsToSend.length > 0) {
+        clearAttachedSources?.();
+      }
       setIsGenerating(true);
       setStreamStatus('submitted');
 
@@ -259,12 +282,13 @@ export function useChatStream({
             deep_research: deepResearch,
             deep_research_plan_only: deepResearch,
             escalate,
-            knowledge_source_ids: attachedSourceIds.length > 0 ? attachedSourceIds : undefined,
+            knowledge_source_ids: sourceIdsToSend.length > 0 ? sourceIdsToSend : undefined,
+            attached_files: attachedFilesToSend.length > 0 ? attachedFilesToSend : undefined,
             search_all_documents: searchAllDocs,
             image_file_ids: imageFileIds.length > 0 ? imageFileIds : undefined,
           },
           {
-            onConversation: ({ conversation_id, user_message_id, notebook_id, images }) => {
+            onConversation: ({ conversation_id, user_message_id, notebook_id, images, attached_files }) => {
               const prevId = resolvedConvId;
               resolvedConvId = conversation_id;
               setStreamingConvId(conversation_id);
@@ -275,6 +299,10 @@ export function useChatStream({
                       ...m,
                       dbId: user_message_id,
                       images: images && images.length > 0 ? images : m.images,
+                      attachedFiles:
+                        attached_files && attached_files.length > 0
+                          ? attached_files
+                          : m.attachedFiles,
                     }
                   : m;
               if (prevId !== conversation_id) {
@@ -792,12 +820,14 @@ export function useChatStream({
       activeNotebookId,
       agentMode,
       attachedSourceIds,
+      clearAttachedSources,
       clearPendingImages,
       deepResearch,
       deepThink,
       escalate,
       input,
       isGenerating,
+      knowledgeSources,
       pendingImages,
       searchAllDocs,
       selectedAssistant,
@@ -1634,6 +1664,35 @@ export function useChatStream({
       let rawContent = '';
       let streamReasoning = '';
 
+      // Immediately enter generating state and place an in-flight assistant placeholder
+      // BEFORE waiting for the first SSE event so Ctrl+R never hides Thinking… or the Stop button.
+      setIsGenerating(true);
+      setStreamStatus('submitted');
+      setStreamingConvId(convId);
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (c.id !== convId) return c;
+          const last = c.messages[c.messages.length - 1];
+          if (last?.id === assistantMsgId) return c;
+          if (last?.role === 'assistant' && !last.content && !last.dbId) return c;
+          return {
+            ...c,
+            messages: [
+              ...c.messages,
+              {
+                id: assistantMsgId,
+                role: 'assistant',
+                model: 'OpenSolen',
+                content: '',
+                reasoning: null,
+                timestamp: formatTime(),
+                feedback: null,
+              },
+            ],
+          };
+        })
+      );
+
       try {
         const ensureAssistantBubble = () => {
           if (attached) return;
@@ -1986,28 +2045,43 @@ export function useChatStream({
           },
           controller.signal
         );
-        if (didAttach && attached) {
-          fetchConversation(convId)
-            .then((detail) => {
-              if (!detail || !Array.isArray(detail.messages)) return;
-              setConversations((prev) =>
-                prev.map((c) =>
-                  c.id === convId
-                    ? { ...c, messages: mapBackendMessages(detail.messages), loaded: true }
-                    : c
-                )
-              );
-            })
-            .catch(() => {});
+        if (!didAttach) {
+          // Stream finished just before we attached — remove empty placeholder and refresh DB
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === convId
+                ? { ...c, messages: c.messages.filter((m) => m.id !== assistantMsgId) }
+                : c
+            )
+          );
         }
+        fetchConversation(convId)
+          .then((detail) => {
+            if (!detail || !Array.isArray(detail.messages)) return;
+            setConversations((prev) =>
+              prev.map((c) =>
+                c.id === convId
+                  ? { ...c, messages: mapBackendMessages(detail.messages), loaded: true }
+                  : c
+              )
+            );
+          })
+          .catch(() => {});
       } catch {
         // Ignore aborted or 404 resume attempts
-      } finally {
-        if (attached) {
-          setIsGenerating(false);
-          setStreamStatus('idle');
-          setStreamingConvId(null);
+        if (!attached) {
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === convId
+                ? { ...c, messages: c.messages.filter((m) => m.id !== assistantMsgId) }
+                : c
+            )
+          );
         }
+      } finally {
+        setIsGenerating(false);
+        setStreamStatus('idle');
+        setStreamingConvId(null);
         abortControllerRef.current = null;
       }
     },

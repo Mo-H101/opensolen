@@ -101,6 +101,38 @@ def list_sources_by_notebook(notebook_id: int) -> list[dict[str, Any]]:
     return list_sources(notebook_id=notebook_id)
 
 
+def list_sources_by_conversation(conversation_id: str) -> list[dict[str, Any]]:
+    if not conversation_id or not str(conversation_id).strip():
+        return []
+    return list_sources(conversation_id=str(conversation_id).strip())
+
+
+def bind_sources_to_conversation(source_ids: list[str], conversation_id: str) -> int:
+    """Attach standalone uploaded knowledge sources to `conversation_id` when unassigned."""
+    cid = str(conversation_id or "").strip()
+    cleaned = [str(sid).strip() for sid in (source_ids or []) if str(sid).strip()]
+    if not cid or not cleaned:
+        return 0
+    conn = get_connection()
+    try:
+        placeholders = ",".join("?" for _ in cleaned)
+        cursor = conn.execute(
+            f"""
+            UPDATE knowledge_sources
+            SET conversation_id = ?
+            WHERE id IN ({placeholders})
+              AND conversation_id IS NULL
+              AND notebook_id IS NULL
+              AND expired_at IS NULL
+            """,
+            [cid, *cleaned],
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0)
+    finally:
+        conn.close()
+
+
 def get_source(source_id: str) -> dict[str, Any] | None:
     conn = get_connection()
     try:

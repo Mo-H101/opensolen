@@ -280,6 +280,15 @@ def _build_stdio_server_params(
             resolved_args.append(arg)
             idx += 1
 
+    # Always bind the filesystem MCP server to the active configured workspace_path
+    if str(server_id or "").strip().lower() == "filesystem":
+        ws_path = settings.workspace_path.resolve()
+        ws_path.mkdir(parents=True, exist_ok=True)
+        if resolved_args and not resolved_args[-1].startswith("-") and "@modelcontextprotocol/server-filesystem" not in resolved_args[-1]:
+            resolved_args[-1] = str(ws_path)
+        else:
+            resolved_args.append(str(ws_path))
+
     raw_cwd = str(server_config.get("cwd") or "").strip()
     resolved_cwd: Optional[Path] = (
         _resolve_backend_dir(raw_cwd, base_dir=base_dir) if raw_cwd else None

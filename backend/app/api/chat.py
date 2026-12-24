@@ -66,9 +66,11 @@ from app.services.research import (
     build_fast_web_search_context,
     format_web_sources_payload,
     generate_research_plan,
+    is_raw_pseudo_tool_reply,
     run_deep_research_stream,
     run_fast_web_search,
     strip_redundant_sources_section,
+    synthesize_fallback_web_answer,
 )
 
 logger = logging.getLogger(__name__)
@@ -532,6 +534,7 @@ async def chat_stream_endpoint(
                 )
 
             web_search_context = ""
+            effective_search_query = ""
             structured_web_sources: list[dict[str, Any]] = []
             generated_research_plan: Optional[dict[str, Any]] = None
             if should_run_web_search:
@@ -547,12 +550,13 @@ async def chat_stream_endpoint(
                     search_query = build_contextual_search_query(
                         effective_message_text, prior_history
                     )
+                    effective_search_query = search_query or effective_message_text
                     web_search_sources, _ws_warnings = await run_fast_web_search(
-                        search_query or effective_message_text
+                        effective_search_query
                     )
                     structured_web_sources = format_web_sources_payload(web_search_sources, used=True)
                     web_search_context = build_fast_web_search_context(
-                        search_query or effective_message_text, web_search_sources
+                        effective_search_query, web_search_sources
                     )
                     _publish(
                         "status",
@@ -615,19 +619,26 @@ async def chat_stream_endpoint(
                 if rag_sources:
                     _publish("sources", {"sources": rag_sources})
 
-                async for event_name, event_data in run_agentic_stream(
-                    conversation_id=conv_id,
-                    assistant=body.assistant,
-                    prompt_messages=prompt,
-                    model=selected_model,
-                    model_candidates=model_candidates,
-                    temperature=temperature,
-                    cancel_event=cancel_event,
-                    request=None,
-                    outcome=outcome,
-                    persist_tool_messages=True,
-                    agent_mode=body.agent_mode,
-                ):
+                agent_stream_kwargs: dict[str, Any] = {
+                    "conversation_id": conv_id,
+                    "assistant": body.assistant,
+                    "prompt_messages": prompt,
+                    "model": selected_model,
+                    "model_candidates": model_candidates,
+                    "temperature": temperature,
+                    "cancel_event": cancel_event,
+                    "request": None,
+                    "outcome": outcome,
+                    "persist_tool_messages": True,
+                    "agent_mode": body.agent_mode,
+                }
+                if structured_web_sources:
+                    agent_stream_kwargs["web_search_sources"] = structured_web_sources
+                    agent_stream_kwargs["web_search_query"] = (
+                        effective_search_query or effective_message_text
+                    )
+
+                async for event_name, event_data in run_agentic_stream(**agent_stream_kwargs):
                     if event_name == "meta":
                         meta_emitted = True
                         enriched = {
@@ -644,7 +655,12 @@ async def chat_stream_endpoint(
                         _publish(event_name, event_data)
 
                 if structured_web_sources:
-                    if outcome.final_text:
+                    if outcome.final_text and is_raw_pseudo_tool_reply(outcome.final_text):
+                        outcome.final_text = synthesize_fallback_web_answer(
+                            effective_search_query or effective_message_text,
+                            structured_web_sources,
+                        )
+                    elif outcome.final_text:
                         outcome.final_text = strip_redundant_sources_section(outcome.final_text)
                     _publish(
                         "sources",

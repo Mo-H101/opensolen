@@ -323,6 +323,34 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
   return result;
 }
 
+const PLACEHOLDER_CONVERSATION_TITLES = new Set([
+  'new conversation',
+  'new chat',
+  'untitled',
+  'untitled conversation',
+]);
+
+export function isPlaceholderConversationTitle(title?: string | null): boolean {
+  const normalized = (title || '').trim().toLowerCase();
+  return !normalized || PLACEHOLDER_CONVERSATION_TITLES.has(normalized);
+}
+
+/**
+ * Preserve an existing non-placeholder/optimistic sidebar title when an
+ * intermediate refresh or SSE event still carries a generic placeholder title.
+ */
+export function mergeConversationTitle(
+  existingTitle: string | undefined,
+  incomingTitle: string | undefined
+): string {
+  const existing = (existingTitle || '').trim();
+  const incoming = (incomingTitle || '').trim();
+  if (!isPlaceholderConversationTitle(existing) && isPlaceholderConversationTitle(incoming)) {
+    return existing;
+  }
+  return incoming || existing || 'New Conversation';
+}
+
 export function mapSummary(c: ConversationSummary): UIConversation {
   const refTime = c.last_activity_at || c.updated_at || c.created_at;
   return {

@@ -40,6 +40,7 @@ interface ConnectorsDrawerProps {
   onToggleServer: (serverId: string, enabled: boolean) => Promise<void>;
   onReconnectServer: (serverId: string) => Promise<void>;
   onRefresh: () => Promise<void>;
+  onChangeWorkspaceFolder?: () => void;
 }
 
 function getServerIcon(serverId: string) {
@@ -73,6 +74,7 @@ export const ConnectorsDrawer: React.FC<ConnectorsDrawerProps> = ({
   onToggleServer,
   onReconnectServer,
   onRefresh,
+  onChangeWorkspaceFolder,
 }) => {
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
@@ -269,6 +271,21 @@ export const ConnectorsDrawer: React.FC<ConnectorsDrawerProps> = ({
                           >
                             {server.description}
                           </p>
+                        )}
+                        {server.id === 'filesystem' && onChangeWorkspaceFolder && (
+                          <button
+                            type="button"
+                            data-testid="connector-change-workspace-folder"
+                            onClick={onChangeWorkspaceFolder}
+                            className={`mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium underline-offset-2 hover:underline transition-colors ${
+                              isDark
+                                ? 'text-indigo-300 hover:text-indigo-200'
+                                : 'text-indigo-600 hover:text-indigo-700'
+                            }`}
+                          >
+                            <FolderOpen className="w-3 h-3" />
+                            <span>Change folder</span>
+                          </button>
                         )}
                       </div>
                     </div>

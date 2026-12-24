@@ -292,6 +292,63 @@ function Copy-NativeAddonPackage {
     }
 }
 
+function Apply-RouterSseFlushPatch {
+    param(
+        [string]$RouterServerRoot
+    )
+    $proxyTsPath = Join-Path $RouterServerRoot "src\routes\proxy.ts"
+    if (-not (Test-Path -LiteralPath $proxyTsPath)) {
+        Write-StageLog "WARN: Router proxy.ts not found at $proxyTsPath; skipping SSE flush patch." "Yellow"
+        return $false
+    }
+
+    $original = [System.IO.File]::ReadAllText($proxyTsPath, [System.Text.UTF8Encoding]::new($false))
+    $pattern = '(?s)(const sendSseHeaders = \(\) => \{)(.*?)(\r?\n\s*\};)'
+    $regex = [System.Text.RegularExpressions.Regex]::new($pattern)
+
+    $patched = $regex.Replace($original, {
+        param($m)
+        $head = $m.Groups[1].Value
+        $body = $m.Groups[2].Value
+        $tail = $m.Groups[3].Value
+
+        # 1. Ensure Cache-Control includes no-transform
+        $body = [System.Text.RegularExpressions.Regex]::Replace(
+            $body,
+            "res\.setHeader\('Cache-Control',\s*'no-cache'\);",
+            "res.setHeader('Cache-Control', 'no-cache, no-transform');"
+        )
+
+        # 2. Ensure X-Accel-Buffering: no is set
+        if ($body -notmatch "X-Accel-Buffering") {
+            $body = [System.Text.RegularExpressions.Regex]::Replace(
+                $body,
+                "(res\.setHeader\('Connection',\s*'keep-alive'\);)",
+                "`$1`n          res.setHeader('X-Accel-Buffering', 'no');"
+            )
+        }
+
+        # 3. Ensure res.flushHeaders?.() is invoked before marking sseHeadersFlushed = true
+        if ($body -notmatch "flushHeaders") {
+            $body = [System.Text.RegularExpressions.Regex]::Replace(
+                $body,
+                "([ \t]*sseHeadersFlushed = true;)",
+                "          res.flushHeaders?.();`n`$1"
+            )
+        }
+
+        return $head + $body + $tail
+    })
+
+    if ($patched -ne $original) {
+        [System.IO.File]::WriteAllText($proxyTsPath, $patched, [System.Text.UTF8Encoding]::new($false))
+        Write-StageLog "Applied idempotent SSE flushHeaders() patch to $proxyTsPath." "Green"
+        return $true
+    }
+    Write-StageLog "Verified SSE flushHeaders() patch already present in $proxyTsPath." "Green"
+    return $false
+}
+
 function Test-StagedRouterSmoke {
     param(
         [string]$NodeExePath,
@@ -478,6 +535,7 @@ if ($DryRun) {
     Write-StageLog "  2. Copy unmodified MSVC CRT DLLs ($($RequiredCrtDlls -join ', ')) beside python.exe (msvcp140.dll >= 14.42)" "Gray"
     Write-StageLog "  3. Stage Node.js v$NodeVersion win-x64/node.exe + LICENSE -> $NodeStageDir" "Gray"
     Write-StageLog "     - Ensure FreeLLMAPI router (pinned commit $RouterCommitSha) is fetched & built" "Gray"
+    Write-StageLog "     - Apply idempotent SSE flush patch (Cache-Control: no-cache, no-transform; X-Accel-Buffering: no; res.flushHeaders?.()) to server/src/routes/proxy.ts" "Gray"
     Write-StageLog "     - esbuild router.cjs (--external:better-sqlite3 --external:sharp) + recursively copy native addons & transitive deps + LICENSE" "Gray"
     Write-StageLog "     - Smoke gate: staged node.exe from isolated temp dir (better-sqlite3 :memory: + router.cjs startup on random port)" "Gray"
     Write-StageLog "     - esbuild mcp/server-filesystem.cjs (@modelcontextprotocol/server-filesystem)" "Gray"
@@ -676,9 +734,18 @@ if (-not (Test-Path -LiteralPath $RouterNodeModules) -and -not (Test-Path -Liter
     }
 }
 
+# Apply idempotent SSE flushHeaders() patch to router/freellmapi/server/src/routes/proxy.ts before building/bundling
+$RouterSsePatched = Apply-RouterSseFlushPatch -RouterServerRoot $RouterServerDir
+
 # Bundle FreeLLMAPI Model Router via esbuild (--external native addons better-sqlite3 & sharp)
 $RouterEntry = Join-Path $RouterServerDir "dist\index.js"
-if (-not (Test-Path -LiteralPath $RouterEntry)) {
+$RouterProxyTs = Join-Path $RouterServerDir "src\routes\proxy.ts"
+$RouterProxyJs = Join-Path $RouterServerDir "dist\routes\proxy.js"
+$NeedsRouterBuild = (-not (Test-Path -LiteralPath $RouterEntry)) -or $RouterSsePatched -or (
+    (Test-Path -LiteralPath $RouterProxyTs) -and (Test-Path -LiteralPath $RouterProxyJs) -and
+    ((Get-Item -LiteralPath $RouterProxyTs).LastWriteTimeUtc -gt (Get-Item -LiteralPath $RouterProxyJs).LastWriteTimeUtc)
+)
+if ($NeedsRouterBuild) {
     Write-StageLog "Building FreeLLMAPI router server TypeScript (npm run build -w server)..."
     Push-Location $RouterRootDir
     try {

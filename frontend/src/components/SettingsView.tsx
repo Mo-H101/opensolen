@@ -10,6 +10,7 @@ import {
   Database,
   Download,
   FileArchive,
+  FolderOpen,
   Globe,
   Info,
   KeyRound,
@@ -794,6 +795,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onToast?.(err instanceof Error ? err.message : 'Failed to save settings.');
     } finally {
       setSavingHighImpact(false);
+    }
+  };
+
+  const [savingWorkspaceDir, setSavingWorkspaceDir] = useState(false);
+  const handleSaveWorkspaceDir = async () => {
+    const nextPath = highImpactDraft.workspace_dir.trim();
+    if (!nextPath) {
+      onToast?.('Workspace folder path cannot be empty.');
+      return;
+    }
+    setSavingWorkspaceDir(true);
+    try {
+      const res = await patchSettings({
+        general: { workspace_dir: nextPath },
+      });
+      setSettingsData(res.settings);
+      syncDraftFromSettings(res.settings);
+      onToast?.('Workspace folder updated and reconnected.');
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Failed to update workspace folder.');
+    } finally {
+      setSavingWorkspaceDir(false);
     }
   };
 
@@ -3176,17 +3199,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </h2>
 
                       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] p-3.5 space-y-3">
-                        <div className="space-y-1">
-                          <label htmlFor="settings-workspace-dir" className="block text-[11px] text-[var(--text-secondary)]">
-                            Workspace Directory
+                        <div className="space-y-1.5">
+                          <label htmlFor="settings-workspace-dir" className="block text-[11px] font-medium text-[var(--text-primary)]">
+                            Workspace Folder
                           </label>
-                          <input
-                            id="settings-workspace-dir"
-                            type="text"
-                            value={highImpactDraft.workspace_dir}
-                            onChange={(e) => updateHighImpactField('workspace_dir', e.target.value)}
-                            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-1.5 text-xs font-mono text-[var(--text-primary)]"
-                          />
+                          <p className="text-[11px] text-[var(--text-secondary)]">
+                            AI file &amp; terminal tools stay safely sandboxed inside this folder.
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <input
+                              id="settings-workspace-dir"
+                              type="text"
+                              value={highImpactDraft.workspace_dir}
+                              onChange={(e) => updateHighImpactField('workspace_dir', e.target.value)}
+                              placeholder="e.g. D:\Projects\OpenSolen\workspace"
+                              className="flex-1 min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-1.5 text-xs font-mono text-[var(--text-primary)]"
+                            />
+                            <button
+                              type="button"
+                              data-testid="settings-workspace-save-btn"
+                              disabled={savingWorkspaceDir || !highImpactDraft.workspace_dir.trim()}
+                              onClick={() => void handleSaveWorkspaceDir()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-[var(--border-interactive)] bg-[var(--bg-l2)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] disabled:opacity-50 shrink-0 transition-colors"
+                            >
+                              {savingWorkspaceDir ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <FolderOpen className="w-3.5 h-3.5" />
+                              )}
+                              <span>{savingWorkspaceDir ? 'Saving…' : 'Change Folder / Save'}</span>
+                            </button>
+                          </div>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 pt-1">

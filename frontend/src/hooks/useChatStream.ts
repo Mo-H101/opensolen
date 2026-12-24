@@ -29,6 +29,7 @@ import {
   UIMessage,
   formatTime,
   mapBackendMessages,
+  mergeConversationTitle,
   splitThinkingTags,
 } from '../types/chat';
 
@@ -338,7 +339,14 @@ export function useChatStream({
             onNewThreadCreated: ({ conversation_id, title, assistant, notebook_id }) => {
               if (!conversation_id) return;
               setConversations((prev) => {
-                if (prev.some((c) => c.id === conversation_id)) return prev;
+                const existing = prev.find((c) => c.id === conversation_id);
+                if (existing) {
+                  const nextTitle = mergeConversationTitle(existing.title, title);
+                  if (nextTitle === existing.title) return prev;
+                  return prev.map((c) =>
+                    c.id === conversation_id ? { ...c, title: nextTitle } : c
+                  );
+                }
                 return [
                   {
                     id: conversation_id,
@@ -687,7 +695,11 @@ export function useChatStream({
             },
             onTitle: ({ conversation_id, title }) => {
               setConversations((prev) =>
-                prev.map((c) => (c.id === conversation_id ? { ...c, title } : c))
+                prev.map((c) =>
+                  c.id === conversation_id
+                    ? { ...c, title: mergeConversationTitle(c.title, title) }
+                    : c
+                )
               );
             },
             onDone: ({
@@ -1914,7 +1926,11 @@ export function useChatStream({
             },
             onTitle: ({ conversation_id, title }) => {
               setConversations((prev) =>
-                prev.map((c) => (c.id === conversation_id ? { ...c, title } : c))
+                prev.map((c) =>
+                  c.id === conversation_id
+                    ? { ...c, title: mergeConversationTitle(c.title, title) }
+                    : c
+                )
               );
             },
             onPartialSaved: ({ message_id, incomplete, incomplete_reason, resume_available }) => {

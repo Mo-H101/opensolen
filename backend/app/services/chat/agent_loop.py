@@ -565,6 +565,21 @@ async def achat_messages_with_fallback(
     raise last_exc
 
 
+def _could_be_pseudo_tool_prefix(text: str) -> bool:
+    stripped = (text or "").lstrip()
+    if not stripped:
+        return True
+    if len(stripped) > 260 or "\n\n" in stripped:
+        return False
+    low = stripped.lower()
+    return (
+        low.startswith("<")
+        or low.startswith("```")
+        or low.startswith("web_search")
+        or "web_search".startswith(low)
+    )
+
+
 async def run_agentic_stream(
     *,
     conversation_id: str,
@@ -584,6 +599,8 @@ async def run_agentic_stream(
     run_id: Optional[str] = None,
     task_title: Optional[str] = None,
     approval_timeout_seconds: Optional[float] = None,
+    web_search_sources: Optional[list[dict[str, Any]]] = None,
+    web_search_query: Optional[str] = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """
     Yield `(event_name, payload_dict)` pairs for SSE streaming while running
@@ -666,6 +683,8 @@ async def run_agentic_stream(
 
         outcome.rounds = round_idx
         round_text_parts: list[str] = []
+        buffered_pseudo_parts: list[str] = []
+        holding_pseudo_buffer = bool(web_search_sources)
         tool_call_acc: dict[int, dict[str, Any]] = {}
         finish_reason: Optional[str] = None
 
@@ -738,6 +757,7 @@ async def run_agentic_stream(
                         if delta_tool_calls and isinstance(delta_tool_calls, list):
                             _merge_tool_call_delta(tool_call_acc, delta_tool_calls)
 
+                        emit_content = ""
                         if content:
                             if need_overlap_trim:
                                 content = _strip_continuation_overlap("".join(round_text_parts), content)
@@ -745,12 +765,21 @@ async def run_agentic_stream(
                             if content:
                                 round_text_parts.append(content)
                                 outcome.final_text = "".join(round_text_parts)
+                                if holding_pseudo_buffer:
+                                    buffered_pseudo_parts.append(content)
+                                    buffered_str = "".join(buffered_pseudo_parts)
+                                    if not _could_be_pseudo_tool_prefix(buffered_str):
+                                        emit_content = buffered_str
+                                        buffered_pseudo_parts.clear()
+                                        holding_pseudo_buffer = False
+                                else:
+                                    emit_content = content
                         if reasoning:
                             outcome.accumulated_reasoning += str(reasoning)
 
                         delta_payload: dict[str, Any] = {}
-                        if content:
-                            delta_payload["content"] = content
+                        if emit_content:
+                            delta_payload["content"] = emit_content
                         if reasoning:
                             delta_payload["reasoning"] = reasoning
                         if delta_payload:
@@ -859,11 +888,24 @@ async def run_agentic_stream(
         round_text = "".join(round_text_parts)
         tool_calls = _finalize_tool_calls(tool_call_acc)
 
-        if not tool_calls and finish_reason != "tool_calls":
-            outcome.final_text = round_text
-            return
-
         if not tool_calls:
+            if web_search_sources:
+                from app.services.research import (
+                    is_raw_pseudo_tool_reply,
+                    synthesize_fallback_web_answer,
+                )
+
+                if is_raw_pseudo_tool_reply(round_text):
+                    synthesized = synthesize_fallback_web_answer(
+                        web_search_query or "",
+                        web_search_sources,
+                    )
+                    outcome.final_text = synthesized
+                    yield ("delta", {"content": synthesized})
+                    return
+            if buffered_pseudo_parts:
+                yield ("delta", {"content": "".join(buffered_pseudo_parts)})
+                buffered_pseudo_parts.clear()
             outcome.final_text = round_text
             return
 

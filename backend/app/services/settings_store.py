@@ -99,6 +99,36 @@ def validate_custom_base_url(value: Any) -> str:
         )
     return cleaned
 
+
+def validate_workspace_dir(value: Any) -> str:
+    """Validate a user-selected sandboxed Workspace Folder path and ensure it exists."""
+    cleaned = str(value or "").strip().strip('"').strip("'")
+    if not cleaned:
+        raise ValueError("Workspace folder path cannot be empty.")
+    if "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+        raise ValueError("Workspace folder path contains invalid control characters.")
+    raw_path = Path(cleaned).expanduser()
+    if not raw_path.is_absolute():
+        raise ValueError("Workspace folder path must be an absolute directory path.")
+    if ".." in raw_path.parts:
+        raise ValueError("Workspace folder path must not contain '..' traversal segments.")
+    try:
+        resolved = raw_path.resolve()
+    except OSError as exc:
+        raise ValueError(f"Invalid workspace folder path: {exc}") from exc
+    # Refuse bare drive/filesystem roots (e.g. C:\ or /) to keep AI tools safely sandboxed
+    if resolved == resolved.parent:
+        raise ValueError(
+            "Workspace folder cannot be a drive or filesystem root; choose a dedicated subfolder."
+        )
+    if resolved.exists() and not resolved.is_dir():
+        raise ValueError("Workspace folder path points to a file, not a directory.")
+    try:
+        resolved.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"Cannot access or create workspace folder: {exc}") from exc
+    return str(resolved)
+
 # Changes to these dotted paths or secret fields require a backend/router service restart
 RESTART_REQUIRED_PATHS: dict[str, str] = {
     "privacy.opensolen_host": "Bind host changed (requires server restart).",
@@ -305,6 +335,12 @@ class SettingsStore:
 
     def _apply_live_runtime_settings(self, data: dict[str, Any]) -> None:
         """Apply runtime-safe settings immediately to the active `settings` singleton."""
+        general_cfg = data.get("general") or {}
+        if general_cfg.get("workspace_dir"):
+            ws_str = str(general_cfg["workspace_dir"]).strip()
+            if ws_str:
+                settings.opensolen_workspace_dir = ws_str
+
         models_cfg = data.get("models") or {}
         if models_cfg.get("default_model"):
             settings.default_model = str(models_cfg["default_model"]).strip() or "auto"
@@ -422,6 +458,21 @@ class SettingsStore:
 
         # 2. Merge & validate non-secret preferences into settings.json
         non_secret_patch = _strip_secret_keys_from_dict(patch)
+        # Support top-level `workspace_dir` alias as well as nested `general.workspace_dir`
+        workspace_dir_requested = False
+        if "workspace_dir" in non_secret_patch:
+            ws_alias = non_secret_patch.pop("workspace_dir")
+            general_patch = dict(non_secret_patch.get("general") or {}) if isinstance(non_secret_patch.get("general"), dict) else {}
+            general_patch["workspace_dir"] = ws_alias
+            non_secret_patch["general"] = general_patch
+        if isinstance(non_secret_patch.get("general"), dict) and "workspace_dir" in non_secret_patch["general"]:
+            raw_ws = non_secret_patch["general"].get("workspace_dir")
+            if raw_ws is not None:
+                workspace_dir_requested = True
+                non_secret_patch["general"]["workspace_dir"] = validate_workspace_dir(raw_ws)
+            else:
+                non_secret_patch["general"].pop("workspace_dir", None)
+
         # Support top-level or nested `custom_openai_base_url` alias and validate strictly
         if "custom_openai_base_url" in non_secret_patch:
             alias_val = non_secret_patch.pop("custom_openai_base_url")
@@ -436,9 +487,14 @@ class SettingsStore:
                 models_patch["custom_base_url"] = validate_custom_base_url(
                     models_patch.get("custom_base_url")
                 )
+        workspace_changed = False
         with self._lock:
             current = self.load_raw()
+            old_workspace_dir = str((current.get("general") or {}).get("workspace_dir") or "").strip()
             updated = _deep_merge(current, non_secret_patch)
+            new_workspace_dir = str((updated.get("general") or {}).get("workspace_dir") or "").strip()
+            if workspace_dir_requested and new_workspace_dir and new_workspace_dir != old_workspace_dir:
+                workspace_changed = True
             if isinstance(updated.get("models"), dict) and "custom_base_url" in updated["models"]:
                 updated["models"]["custom_base_url"] = validate_custom_base_url(
                     updated["models"].get("custom_base_url")
@@ -489,6 +545,20 @@ class SettingsStore:
             encoded = json.dumps(updated, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
             atomic_write_bytes(self.path, encoded, apply_dacl=False)
             self._apply_live_runtime_settings(updated)
+
+        # Reconnect the filesystem MCP server cleanly when workspace_dir changes
+        if workspace_changed:
+            try:
+                from app.services.mcp.manager import mcp_manager
+
+                fs_cfg = mcp_manager.get_server_config("filesystem")
+                if fs_cfg and fs_cfg.get("enabled", True):
+                    await mcp_manager.reconnect_server("filesystem")
+            except Exception as exc:
+                logger.warning(
+                    "Failed to reconnect filesystem MCP server after workspace change: %s",
+                    exc,
+                )
 
         result: dict[str, Any] = {
             "saved": True,

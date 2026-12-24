@@ -102,6 +102,7 @@ import {
   UIConversation,
   mapBackendMessages,
   mapSummary,
+  mergeConversationTitle,
 } from './types/chat';
 import {
   canAutoFocusComposer,
@@ -549,7 +550,19 @@ export default function App() {
         ]);
         if (!cancelled) {
           const mappedList = list.map(mapSummary);
-          setConversations(mappedList);
+          setConversations((prev) => {
+            const prevById = new Map(prev.map((c) => [c.id, c]));
+            return mappedList.map((incoming) => {
+              const existing = prevById.get(incoming.id);
+              if (!existing) return incoming;
+              return {
+                ...incoming,
+                title: mergeConversationTitle(existing.title, incoming.title),
+                messages: existing.loaded ? existing.messages : incoming.messages,
+                loaded: existing.loaded || incoming.loaded,
+              };
+            });
+          });
           setActiveStreamIds(liveStreamIds);
 
           // Restore active conversation from URL (?chat=<id>) or localStorage on refresh
@@ -577,7 +590,7 @@ export default function App() {
                     c.id === persistedId
                       ? {
                           ...c,
-                          title: detail.title || c.title,
+                          title: mergeConversationTitle(c.title, detail.title),
                           assistant: detail.assistant || c.assistant,
                           notebookId: detail.notebook_id ?? c.notebookId,
                           messages: mapBackendMessages(detail.messages || []),
@@ -958,7 +971,7 @@ export default function App() {
             c.id === convId
               ? {
                   ...c,
-                  title: detail.title || c.title,
+                  title: mergeConversationTitle(c.title, detail.title),
                   assistant: detail.assistant || c.assistant,
                   notebookId: detail.notebook_id ?? c.notebookId,
                   messages: mapBackendMessages(detail.messages || []),
@@ -2279,6 +2292,10 @@ export default function App() {
         onToggleServer={handleToggleToolServer}
         onReconnectServer={handleReconnectToolServer}
         onRefresh={refreshToolServers}
+        onChangeWorkspaceFolder={() => {
+          setConnectorsDrawerOpen(false);
+          openSettingsAtTab('data');
+        }}
       />
 
       <TasksDrawer

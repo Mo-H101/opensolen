@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -7,11 +7,24 @@ import {
   Download,
   Eye,
   Loader2,
+  Maximize2,
+  Minus,
+  Plus,
+  RotateCcw,
   X,
 } from 'lucide-react';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { showAppToast } from './ui/Toast';
 import { sanitizeMermaidSvg } from '../utils/sanitizeSvg';
+
+const ZOOM_MIN = 0.25;
+const ZOOM_MAX = 4.0;
+const ZOOM_STEP = 0.15;
+
+function clampZoom(value: number): number {
+  const clamped = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, value));
+  return Math.round(clamped * 100) / 100;
+}
 
 export type ArtifactLanguage = 'html' | 'svg' | 'mermaid';
 
@@ -62,6 +75,7 @@ function sanitizeDownloadFilename(title: string | undefined, lang: ArtifactLangu
 
 function buildSvgSrcDoc(svgCode: string, isDark: boolean): string {
   const bg = isDark ? '#0B0B0F' : '#FFFFFF';
+  const safeSvg = sanitizeMermaidSvg(svgCode || '') || svgCode || '';
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -78,6 +92,7 @@ ${CSP_META_TAG}
     align-items: center;
     justify-content: center;
     background: ${bg};
+    overflow: hidden;
   }
   svg {
     max-width: 100%;
@@ -85,7 +100,7 @@ ${CSP_META_TAG}
   }
 </style>
 </head>
-<body>${svgCode}</body>
+<body>${safeSvg}</body>
 </html>`;
 }
 
@@ -101,11 +116,169 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
   const [mermaidError, setMermaidError] = useState<string | null>(null);
   const [mermaidLoading, setMermaidLoading] = useState(false);
 
+  // Interactive zoom & pan state for Mermaid diagrams and SVG previews
+  const [zoom, setZoom] = useState<number>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+
   const uniqueId = useId().replace(/[^a-zA-Z0-9]/g, '');
   const copyTimerRef = useRef<number | null>(null);
   const downloadPhaseTimerRef = useRef<number | null>(null);
   const downloadResetTimerRef = useRef<number | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const diagramViewportRef = useRef<HTMLDivElement | null>(null);
+  const diagramContentRef = useRef<HTMLDivElement | null>(null);
+  const zoomRef = useRef<number>(1);
+  const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const panDragRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null);
+
+  zoomRef.current = zoom;
+  panRef.current = pan;
+
+  const isZoomablePreview =
+    activeTab === 'preview' && (artifact.language === 'mermaid' || artifact.language === 'svg');
+
+  const computeFitScale = useCallback((): number => {
+    const viewport = diagramViewportRef.current;
+    const content = diagramContentRef.current;
+    if (!viewport || !content) return 1;
+    const vw = Math.max(0, viewport.clientWidth - 32);
+    const vh = Math.max(0, viewport.clientHeight - 32);
+    if (vw <= 0 || vh <= 0) return 1;
+    const svgEl = content.querySelector('svg');
+    if (!svgEl) return 1;
+    let intrinsicW = 0;
+    let intrinsicH = 0;
+    const vb = svgEl.getAttribute('viewBox');
+    if (vb) {
+      const parts = vb.trim().split(/[\s,]+/).map(Number);
+      if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+        intrinsicW = parts[2];
+        intrinsicH = parts[3];
+      }
+    }
+    if (!intrinsicW || !intrinsicH) {
+      const rect = svgEl.getBoundingClientRect();
+      const currentScale = zoomRef.current || 1;
+      intrinsicW = rect.width / currentScale;
+      intrinsicH = rect.height / currentScale;
+    }
+    if (intrinsicW <= 0 || intrinsicH <= 0) return 1;
+    const fit = Math.min(vw / intrinsicW, vh / intrinsicH, 1);
+    return clampZoom(fit);
+  }, []);
+
+  const handleFitToView = useCallback(() => {
+    setZoom(computeFitScale());
+    setPan({ x: 0, y: 0 });
+  }, [computeFitScale]);
+
+  const handleResetZoom = useCallback(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, []);
+
+  const handleStepZoom = useCallback((delta: number) => {
+    setZoom((prev) => clampZoom(prev + delta));
+  }, []);
+
+  // Auto-fit when a new artifact opens or Mermaid SVG finishes rendering
+  useEffect(() => {
+    if (!isZoomablePreview) return;
+    const rafId = window.requestAnimationFrame(() => {
+      setZoom(computeFitScale());
+      setPan({ x: 0, y: 0 });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [artifact.code, artifact.language, isZoomablePreview, mermaidSvg, computeFitScale]);
+
+  // Native non-passive wheel listener for smooth trackpad pinch-zoom (ctrlKey) & two-finger pan
+  useEffect(() => {
+    const viewport = diagramViewportRef.current;
+    if (!viewport || !isZoomablePreview) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) {
+        const rect = viewport.getBoundingClientRect();
+        const cx = e.clientX - (rect.left + rect.width / 2);
+        const cy = e.clientY - (rect.top + rect.height / 2);
+        const prevZoom = zoomRef.current;
+        const factor = Math.exp(-e.deltaY * 0.008);
+        const nextZoom = clampZoom(prevZoom * factor);
+        if (nextZoom !== prevZoom) {
+          const ratio = nextZoom / prevZoom;
+          const nextPan = {
+            x: Math.round((cx - (cx - panRef.current.x) * ratio) * 100) / 100,
+            y: Math.round((cy - (cy - panRef.current.y) * ratio) * 100) / 100,
+          };
+          setZoom(nextZoom);
+          setPan(nextPan);
+        }
+      } else {
+        setPan((prev) => ({
+          x: prev.x - e.deltaX,
+          y: prev.y - e.deltaY,
+        }));
+      }
+    };
+
+    viewport.addEventListener('wheel', handleWheel, { passive: false });
+    return () => viewport.removeEventListener('wheel', handleWheel);
+  }, [isZoomablePreview]);
+
+  // Click-and-drag panning listeners
+  useEffect(() => {
+    const handleMouseMove = (e: MouseEvent) => {
+      const drag = panDragRef.current;
+      if (!drag) return;
+      setPan({
+        x: drag.originX + (e.clientX - drag.startX),
+        y: drag.originY + (e.clientY - drag.startY),
+      });
+    };
+    const handleMouseUp = () => {
+      if (panDragRef.current) {
+        panDragRef.current = null;
+        setIsPanning(false);
+      }
+    };
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, []);
+
+  const handleDiagramKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const step = e.shiftKey ? 120 : 48;
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        handleStepZoom(ZOOM_STEP);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        handleStepZoom(-ZOOM_STEP);
+      } else if (e.key === '0') {
+        e.preventDefault();
+        handleFitToView();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setPan((prev) => ({ x: prev.x, y: prev.y + step }));
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setPan((prev) => ({ x: prev.x, y: prev.y - step }));
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setPan((prev) => ({ x: prev.x + step, y: prev.y }));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setPan((prev) => ({ x: prev.x - step, y: prev.y }));
+      }
+    },
+    [handleFitToView, handleStepZoom]
+  );
 
   // Strict postMessage origin/source validation (only accept messages from our sandboxed iframe)
   useEffect(() => {
@@ -485,7 +658,7 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
       </div>
 
       {/* Body */}
-      <div className="flex-1 min-h-0 overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         {activeTab === 'code' ? (
           <pre
             dir="ltr"
@@ -495,43 +668,161 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
           >
             <code>{artifact.code}</code>
           </pre>
-        ) : artifact.language === 'mermaid' ? (
-          <div className="h-full w-full overflow-auto opensolen-scrollbar p-6 flex items-center justify-center">
-            {mermaidLoading ? (
-              <div className="text-xs text-zinc-400 animate-pulse">
-                Rendering Mermaid diagram...
-              </div>
-            ) : mermaidError ? (
-              <div
-                className={`max-w-md rounded-2xl border p-4 space-y-2.5 text-xs ${
-                  isDark
-                    ? 'bg-rose-500/10 border-rose-500/25 text-rose-200'
-                    : 'bg-rose-50 border-rose-200 text-rose-800'
-                }`}
-              >
-                <div className="flex items-center gap-2 font-semibold">
-                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-                  <span>Invalid Mermaid Syntax</span>
-                </div>
-                <p className="leading-relaxed opacity-90 break-words">{mermaidError}</p>
+        ) : artifact.language === 'mermaid' || artifact.language === 'svg' ? (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            {/* Opaque sticky zoom & pan toolbar */}
+            <div
+              role="toolbar"
+              aria-label="Diagram zoom controls"
+              className="sticky top-0 z-10 flex items-center justify-between gap-2 px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-primary)] shrink-0"
+            >
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => setActiveTab('code')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                    isDark
-                      ? 'bg-white/[0.06] border-white/[0.1] hover:bg-white/[0.1] text-white'
-                      : 'bg-white border-rose-200 hover:bg-rose-100 text-rose-900'
-                  }`}
+                  onClick={() => handleStepZoom(-ZOOM_STEP)}
+                  disabled={zoom <= ZOOM_MIN}
+                  data-testid="artifact-zoom-out"
+                  aria-label="Zoom out"
+                  title="Zoom out (-)"
+                  className="p-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l1)] hover:bg-[var(--bg-l3)] disabled:opacity-40 transition-colors"
                 >
-                  Inspect Code
+                  <Minus className="w-3.5 h-3.5" />
+                </button>
+                <span
+                  data-testid="artifact-zoom-level"
+                  aria-live="polite"
+                  className="min-w-[46px] text-center text-[11px] font-mono tabular-nums text-[var(--text-secondary)]"
+                >
+                  {Math.round(zoom * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleStepZoom(ZOOM_STEP)}
+                  disabled={zoom >= ZOOM_MAX}
+                  data-testid="artifact-zoom-in"
+                  aria-label="Zoom in"
+                  title="Zoom in (+)"
+                  className="p-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l1)] hover:bg-[var(--bg-l3)] disabled:opacity-40 transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" />
                 </button>
               </div>
-            ) : (
-              <div
-                className="w-full flex items-center justify-center [&_svg]:max-w-full [&_svg]:h-auto"
-                dangerouslySetInnerHTML={{ __html: mermaidSvg }}
-              />
-            )}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleFitToView}
+                  data-testid="artifact-zoom-fit"
+                  aria-label="Fit to view"
+                  title="Fit to view (0)"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l1)] hover:bg-[var(--bg-l3)] transition-colors"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  <span>Fit</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetZoom}
+                  data-testid="artifact-zoom-reset"
+                  aria-label="Reset zoom to 1:1"
+                  title="Reset 1:1"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l1)] hover:bg-[var(--bg-l3)] transition-colors"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>1:1</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Interactive zoom/pan diagram viewport */}
+            {/* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Keyboard-navigable zoom and pan diagram preview region */}
+            <div
+              ref={diagramViewportRef}
+              role="region"
+              // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Keyboard-navigable zoom and pan diagram preview region
+              tabIndex={0}
+              aria-label="Diagram preview"
+              data-testid="artifact-diagram-viewport"
+              onKeyDown={handleDiagramKeyDown}
+              onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                diagramViewportRef.current?.focus();
+                panDragRef.current = {
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  originX: panRef.current.x,
+                  originY: panRef.current.y,
+                };
+                setIsPanning(true);
+              }}
+              className={`relative flex-1 min-h-0 overflow-hidden select-none flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
+                isPanning ? 'cursor-grabbing' : 'cursor-grab'
+              } ${isDark ? 'bg-[#0B0B0F]' : 'bg-white'}`}
+            >
+              {artifact.language === 'mermaid' ? (
+                mermaidLoading ? (
+                  <div className="text-xs text-zinc-400 animate-pulse">
+                    Rendering Mermaid diagram...
+                  </div>
+                ) : mermaidError ? (
+                  <div
+                    className={`max-w-md rounded-2xl border p-4 space-y-2.5 text-xs ${
+                      isDark
+                        ? 'bg-rose-500/10 border-rose-500/25 text-rose-200'
+                        : 'bg-rose-50 border-rose-200 text-rose-800'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-semibold">
+                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span>Invalid Mermaid Syntax</span>
+                    </div>
+                    <p className="leading-relaxed opacity-90 break-words">{mermaidError}</p>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('code')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                        isDark
+                          ? 'bg-white/[0.06] border-white/[0.1] hover:bg-white/[0.1] text-white'
+                          : 'bg-white border-rose-200 hover:bg-rose-100 text-rose-900'
+                      }`}
+                    >
+                      Inspect Code
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    ref={diagramContentRef}
+                    data-testid="artifact-diagram-stage"
+                    style={{
+                      transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                      transformOrigin: 'center center',
+                    }}
+                    className="p-4 transition-transform duration-75 ease-out will-change-transform [&_svg]:max-w-none [&_svg]:h-auto"
+                    dangerouslySetInnerHTML={{ __html: mermaidSvg }}
+                  />
+                )
+              ) : (
+                <div
+                  ref={diagramContentRef}
+                  data-testid="artifact-diagram-stage"
+                  style={{
+                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                    transformOrigin: 'center center',
+                  }}
+                  className="w-full h-full transition-transform duration-75 ease-out will-change-transform"
+                >
+                  <iframe
+                    ref={iframeRef}
+                    title={`${languageLabel} Artifact Preview`}
+                    sandbox="allow-scripts"
+                    srcDoc={iframeSrcDoc}
+                    className={`w-full h-full border-0 pointer-events-none ${
+                      isDark ? 'bg-[#0B0B0F]' : 'bg-white'
+                    }`}
+                  />
+                </div>
+              )}
+            </div>
           </div>
         ) : (
           <iframe

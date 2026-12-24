@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import shutil
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -155,6 +156,39 @@ def _resolve_backend_dir(raw_path: str, base_dir: Optional[Path] = None) -> Path
     return resolved
 
 
+def _resolve_stdio_command(command: str) -> str:
+    """Resolve bundled Node/npx binaries when not installed globally on PATH."""
+    cleaned = (command or "").strip()
+    if not cleaned:
+        return cleaned
+    if shutil.which(cleaned):
+        return cleaned
+
+    lower = cleaned.lower()
+    if lower in ("node", "node.exe", "npx", "npx.cmd"):
+        roots = [
+            Path(os.environ.get("OPENSOLEN_ROOT", "")).resolve()
+            if os.environ.get("OPENSOLEN_ROOT")
+            else None,
+            BACKEND_ROOT.parent,
+            BACKEND_ROOT.parent.parent,
+        ]
+        exe_names = (
+            ("node.exe", "node")
+            if lower.startswith("node")
+            else ("npx.cmd", "npx.exe", "npx")
+        )
+        for root in roots:
+            if root is None:
+                continue
+            node_dir = root / "runtime" / "node"
+            for exe_name in exe_names:
+                candidate = node_dir / exe_name
+                if candidate.is_file():
+                    return str(candidate)
+    return cleaned
+
+
 def _build_stdio_server_params(
     server_config: dict[str, Any],
     *,
@@ -171,7 +205,7 @@ def _build_stdio_server_params(
     For Playwright MCP servers, enforces SSRF proxy routing, `--isolated`,
     `--proxy-bypass-list=<-loopback>`, and an isolated downloads quarantine dir.
     """
-    command = str(server_config.get("command") or "").strip()
+    command = _resolve_stdio_command(str(server_config.get("command") or "").strip())
     if not command:
         raise ValueError(f"Server '{server_id}' is missing a stdio command.")
 
@@ -514,8 +548,16 @@ def _format_connection_error(
             return f"Cannot connect to {target} — start the local server first."
         return f"Cannot connect to '{server_id}' — local server is not running."
 
-    if isinstance(current, FileNotFoundError):
-        return f"Command not found: {detail or target}"
+    if isinstance(current, FileNotFoundError) or "[WinError 2]" in detail:
+        cmd_name = Path((target or "").strip()).name.lower() if target else ""
+        sid = (server_id or "").strip().lower()
+        if sid == "playwright":
+            return "Install Web Browser Pack in Optional Packs (or install Node.js / npx)"
+        if cmd_name in ("npx", "npx.cmd", "npx.exe", "node", "node.exe", "npm", "npm.cmd"):
+            return "Requires Node.js / npx"
+        if cmd_name in ("uvx", "uvx.exe", "uv", "uv.exe"):
+            return "Requires uv / uvx"
+        return f"Requires '{cmd_name or sid or 'command'}' on PATH"
 
     return detail or cls_name
 

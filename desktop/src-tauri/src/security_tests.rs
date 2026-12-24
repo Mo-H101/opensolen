@@ -114,6 +114,7 @@ fn capabilities_bind_strictly_to_main_with_least_privilege() {
             "allow-get-desktop-bootstrap",
             "allow-get-startup-status",
             "allow-retry-services",
+            "allow-restart-services",
             "allow-open-logs-folder",
             "allow-set-window-theme",
             "allow-set-desktop-active-work",
@@ -192,6 +193,7 @@ fn build_rs_registers_app_manifest_commands_for_tauri_acl() {
         "get_desktop_bootstrap",
         "get_startup_status",
         "retry_services",
+        "restart_services",
         "open_logs_folder",
         "set_window_theme",
         "set_desktop_active_work",
@@ -446,4 +448,16 @@ fn nsis_english_lang_file_defines_create_desktop_and_delete_app_data() {
         raw.contains("LangString deleteAppData ${LANG_ENGLISH}"),
         "English.nsh must define deleteAppData for the opt-in uninstall checkbox"
     );
+}
+
+#[test]
+fn restart_services_enforces_main_window_and_trusted_origin() {
+    let loopback = format!("{}://127.0.0.1:8080/", "http");
+    let bundled = format!("{}://tauri.localhost/", "http");
+    let untrusted = format!("{}://evil.example/", "https");
+
+    assert!(crate::validate_restart_services_caller("main", Some(&loopback), 8080).is_ok());
+    assert!(crate::validate_restart_services_caller("main", Some(&bundled), 8080).is_ok());
+    assert!(crate::validate_restart_services_caller("pdf-export", Some(&loopback), 8080).is_err());
+    assert!(crate::validate_restart_services_caller("main", Some(&untrusted), 8080).is_err());
 }

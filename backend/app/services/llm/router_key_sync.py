@@ -1,0 +1,386 @@
+"""
+Deterministic provider API key synchronization from OpenSolen's DPAPI vault
+into the local Model Router (FreeLLMAPI) SQLite database (`freeapi.db`).
+
+Matches Model Router's exact cryptographic & schema contract verified against:
+- `router/freellmapi/server/src/lib/crypto.ts`:
+  - AES-256-GCM (`aes-256-gcm`), 32-byte key (64 hex chars), 16-byte random IV,
+    16-byte GCM authentication tag (`AUTH_TAG_BYTES = 16`), no AAD.
+  - `encrypted_key`, `iv`, `auth_tag` stored as lowercase hex strings.
+- `router/freellmapi/server/src/routes/keys.ts`:
+  - `api_keys` table columns: `(platform, label, encrypted_key, iv, auth_tag, status, enabled)`.
+  - Exact platform slugs: `'groq'`, `'google'`, `'openrouter'`, `'nvidia'`,
+    `'mistral'`, `'cohere'`, `'cerebras'`, `'huggingface'`.
+
+Security invariants:
+- NEVER logs raw API keys or raw encryption keys.
+- Registers every touched API key and encryption key with `secret_redactor`.
+- Only inserts/updates/deletes rows tagged with `label = 'opensolen-vault:<platform>'`,
+  leaving any operator-managed keys in `freeapi.db` untouched.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+import sqlite3
+from typing import Any, Iterable
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from app.core.config import REPO_ROOT, settings
+from app.core.redaction import secret_redactor
+from app.core.vault import SecretsVault, get_vault
+
+logger = logging.getLogger("opensolen.router_key_sync")
+
+SYNC_LABEL_PREFIX = "opensolen-vault:"
+_PLACEHOLDER_ENCRYPTION_KEY = "your-64-char-hex-key-here"
+_KEY_HEX_LEN = 64
+
+# Canonical mapping: OpenSolen vault key -> Model Router `api_keys.platform` slug.
+# Primary keys appear before fallback aliases so primary keys always take precedence.
+VAULT_KEY_TO_ROUTER_PLATFORM: tuple[tuple[str, str], ...] = (
+    ("GROQ_API_KEY", "groq"),
+    ("GOOGLE_API_KEY", "google"),
+    ("GEMINI_API_KEY", "google"),
+    ("OPENROUTER_API_KEY", "openrouter"),
+    ("NVIDIA_API_KEY", "nvidia"),
+    ("MISTRAL_API_KEY", "mistral"),
+    ("COHERE_API_KEY", "cohere"),
+    ("CEREBRAS_API_KEY", "cerebras"),
+    ("HUGGINGFACE_API_KEY", "huggingface"),
+    ("HF_TOKEN", "huggingface"),
+)
+
+# Settings field names whose keys are live-synced directly to Model Router.
+ROUTER_SYNCED_SECRET_FIELDS: dict[str, str] = {
+    "groq_api_key": "groq",
+    "google_api_key": "google",
+    "openrouter_api_key": "openrouter",
+}
+
+MANAGED_ROUTER_PLATFORMS: tuple[str, ...] = tuple(
+    dict.fromkeys(platform for _, platform in VAULT_KEY_TO_ROUTER_PLATFORM)
+)
+
+
+class RouterKeySyncError(Exception):
+    """Raised when encryption key parsing or DB sync fails."""
+
+
+def _parse_hex_encryption_key(raw_hex: str, source: str) -> bytes:
+    cleaned = (raw_hex or "").strip()
+    if len(cleaned) != _KEY_HEX_LEN:
+        raise RouterKeySyncError(
+            f"Invalid router ENCRYPTION_KEY ({source}): expected {_KEY_HEX_LEN} hex chars."
+        )
+    try:
+        key_bytes = bytes.fromhex(cleaned)
+    except ValueError as exc:
+        raise RouterKeySyncError(
+            f"Invalid router ENCRYPTION_KEY ({source}): non-hex characters."
+        ) from exc
+    if len(key_bytes) != 32:
+        raise RouterKeySyncError(
+            f"Invalid router ENCRYPTION_KEY ({source}): expected 32 bytes."
+        )
+    secret_redactor.register(cleaned)
+    return key_bytes
+
+
+def encrypt_router_api_key(plaintext: str, key_bytes: bytes) -> tuple[str, str, str]:
+    """
+    Encrypt a provider API key using Model Router's exact AES-256-GCM format:
+    16-byte random IV, 16-byte auth tag, no AAD, lowercase hex outputs.
+
+    Returns `(encrypted_hex, iv_hex, auth_tag_hex)`.
+    """
+    if len(key_bytes) != 32:
+        raise ValueError("AES-256-GCM key must be exactly 32 bytes.")
+    secret_redactor.register(plaintext)
+    iv = os.urandom(16)
+    ct_and_tag = AESGCM(key_bytes).encrypt(iv, plaintext.encode("utf-8"), None)
+    ciphertext = ct_and_tag[:-16]
+    auth_tag = ct_and_tag[-16:]
+    return ciphertext.hex(), iv.hex(), auth_tag.hex()
+
+
+def decrypt_router_api_key(
+    encrypted_hex: str,
+    iv_hex: str,
+    auth_tag_hex: str,
+    key_bytes: bytes,
+) -> str:
+    """Decrypt a Model Router `api_keys` row (primarily for verification & tests)."""
+    if len(key_bytes) != 32:
+        raise ValueError("AES-256-GCM key must be exactly 32 bytes.")
+    ciphertext = bytes.fromhex(encrypted_hex)
+    iv = bytes.fromhex(iv_hex)
+    auth_tag = bytes.fromhex(auth_tag_hex)
+    plaintext = AESGCM(key_bytes).decrypt(iv, ciphertext + auth_tag, None).decode("utf-8")
+    secret_redactor.register(plaintext)
+    return plaintext
+
+
+def resolve_router_db_path(db_path: Path | None = None) -> Path | None:
+    """Locate the active Model Router SQLite database (`freeapi.db`) if present."""
+    if db_path is not None:
+        resolved = Path(db_path).resolve()
+        return resolved if resolved.is_file() else None
+
+    env_path = (os.environ.get("FREEAPI_DB_PATH") or "").strip()
+    if env_path:
+        candidate = Path(env_path).expanduser().resolve()
+        return candidate if candidate.is_file() else None
+
+    # Never touch the real repo/appdata router DB during pytest unless explicitly configured
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+
+    candidates = [
+        settings.app_data_dir / "freeapi.db",
+        REPO_ROOT / "data" / "freeapi.db",
+        REPO_ROOT / "router" / "freellmapi" / "server" / "data" / "freeapi.db",
+    ]
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            if resolved.is_file():
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
+def resolve_router_encryption_key(
+    db_path: Path,
+    *,
+    explicit_hex_key: str | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> bytes:
+    """
+    Resolve Model Router's 32-byte AES-256-GCM encryption key using exact runtime precedence:
+      1. Explicit `explicit_hex_key` argument (tests / overrides)
+      2. `ENCRYPTION_KEY` environment variable (excluding placeholder)
+      3. `<db_dir>/.router-encryption-key` (managed by Tauri desktop supervisor)
+      4. `<db_dir>/.encryption-key` (auto-generated by FreeLLMAPI dev fallback)
+      5. Legacy `settings` table `key = 'encryption_key'` inside `freeapi.db`
+    """
+    if explicit_hex_key and explicit_hex_key.strip():
+        return _parse_hex_encryption_key(explicit_hex_key, "explicit")
+
+    env_key = (os.environ.get("ENCRYPTION_KEY") or "").strip()
+    if env_key and env_key != _PLACEHOLDER_ENCRYPTION_KEY:
+        return _parse_hex_encryption_key(env_key, "env")
+
+    db_dir = Path(db_path).resolve().parent
+    for key_filename in (".router-encryption-key", ".encryption-key"):
+        key_file = db_dir / key_filename
+        if key_file.is_file():
+            try:
+                raw = key_file.read_text(encoding="utf-8").strip()
+                if raw:
+                    return _parse_hex_encryption_key(raw, key_filename)
+            except OSError as exc:
+                logger.warning("Could not read router key file %s: %s", key_filename, exc)
+
+    if conn is not None:
+        try:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'encryption_key'"
+            ).fetchone()
+            if row and isinstance(row[0], str) and row[0].strip():
+                return _parse_hex_encryption_key(row[0], "db:settings")
+        except sqlite3.Error:
+            pass
+
+    raise RouterKeySyncError(
+        "Model Router encryption key not found (checked ENCRYPTION_KEY, .router-encryption-key, .encryption-key)."
+    )
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _collect_vault_router_keys(vault_data: dict[str, str]) -> dict[str, str]:
+    """Extract `platform -> plaintext_key` from vault data (primary keys win over aliases)."""
+    resolved: dict[str, str] = {}
+    for vault_key, platform in VAULT_KEY_TO_ROUTER_PLATFORM:
+        if platform in resolved:
+            continue
+        raw_val = (vault_data.get(vault_key) or "").strip()
+        if raw_val:
+            secret_redactor.register(raw_val)
+            resolved[platform] = raw_val
+    return resolved
+
+
+def sync_vault_keys_to_router(
+    *,
+    vault: SecretsVault | None = None,
+    db_path: Path | None = None,
+    encryption_key_hex: str | None = None,
+    platforms: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Synchronize provider API keys from OpenSolen's DPAPI vault into Model Router's
+    `freeapi.db` `api_keys` table using Model Router's exact AES-256-GCM format.
+
+    - Upserts OpenSolen-managed rows (`label = 'opensolen-vault:<platform>'`) with
+      `status = 'healthy', enabled = 1`.
+    - Deletes OpenSolen-managed rows for platforms whose key was removed from the vault.
+    - Leaves non-OpenSolen rows in `api_keys` untouched.
+    - Never logs raw API keys or encryption keys.
+    """
+    active_vault = vault or get_vault()
+    vault_data = active_vault.load()
+    desired_keys = _collect_vault_router_keys(vault_data)
+
+    target_db = resolve_router_db_path(db_path)
+    if target_db is None:
+        return {
+            "synced": False,
+            "reason": "router_db_unavailable",
+            "synced_platforms": [],
+            "removed_platforms": [],
+        }
+
+    if platforms is not None:
+        target_platforms = tuple(
+            dict.fromkeys(
+                str(p).strip().lower()
+                for p in platforms
+                if str(p).strip().lower() in MANAGED_ROUTER_PLATFORMS
+            )
+        )
+    else:
+        target_platforms = MANAGED_ROUTER_PLATFORMS
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(target_db), timeout=5.0)
+        conn.execute("PRAGMA busy_timeout = 5000")
+
+        if not _table_exists(conn, "api_keys"):
+            return {
+                "synced": False,
+                "reason": "api_keys_table_missing",
+                "synced_platforms": [],
+                "removed_platforms": [],
+            }
+
+        key_bytes = resolve_router_encryption_key(
+            target_db,
+            explicit_hex_key=encryption_key_hex,
+            conn=conn,
+        )
+
+        synced_platforms: list[str] = []
+        removed_platforms: list[str] = []
+
+        with conn:
+            for platform in target_platforms:
+                label = f"{SYNC_LABEL_PREFIX}{platform}"
+                plaintext = desired_keys.get(platform)
+                if plaintext:
+                    encrypted_hex, iv_hex, auth_tag_hex = encrypt_router_api_key(
+                        plaintext, key_bytes
+                    )
+                    existing = conn.execute(
+                        "SELECT id FROM api_keys WHERE platform = ? AND label = ? ORDER BY id ASC LIMIT 1",
+                        (platform, label),
+                    ).fetchone()
+                    if existing:
+                        conn.execute(
+                            """
+                            UPDATE api_keys
+                            SET encrypted_key = ?, iv = ?, auth_tag = ?, status = 'healthy', enabled = 1
+                            WHERE id = ?
+                            """,
+                            (encrypted_hex, iv_hex, auth_tag_hex, existing[0]),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO api_keys (platform, label, encrypted_key, iv, auth_tag, status, enabled)
+                            VALUES (?, ?, ?, ?, ?, 'healthy', 1)
+                            """,
+                            (platform, label, encrypted_hex, iv_hex, auth_tag_hex),
+                        )
+                    synced_platforms.append(platform)
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM api_keys WHERE platform = ? AND label = ?",
+                        (platform, label),
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        removed_platforms.append(platform)
+
+        logger.info(
+            "Synced OpenSolen vault provider keys to Model Router (synced=%s, removed=%s).",
+            synced_platforms,
+            removed_platforms,
+        )
+        return {
+            "synced": True,
+            "db_path": str(target_db),
+            "synced_platforms": sorted(synced_platforms),
+            "removed_platforms": sorted(removed_platforms),
+        }
+    except RouterKeySyncError as exc:
+        logger.warning("Router key sync skipped: %s", secret_redactor.redact(str(exc)))
+        return {
+            "synced": False,
+            "reason": "encryption_key_unavailable",
+            "detail": secret_redactor.redact(str(exc)),
+            "synced_platforms": [],
+            "removed_platforms": [],
+        }
+    except sqlite3.Error as exc:
+        logger.warning("Router key sync SQLite error: %s", secret_redactor.redact(str(exc)))
+        return {
+            "synced": False,
+            "reason": "sqlite_error",
+            "detail": secret_redactor.redact(str(exc)),
+            "synced_platforms": [],
+            "removed_platforms": [],
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def get_router_active_platforms(*, db_path: Path | None = None) -> dict[str, Any]:
+    """Read-only inspection of enabled provider platforms in Model Router's `freeapi.db`."""
+    target_db = resolve_router_db_path(db_path)
+    if target_db is None:
+        return {"available": False, "platforms": []}
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"{target_db.as_uri()}?mode=ro", uri=True, timeout=1.0)
+        if not _table_exists(conn, "api_keys"):
+            return {"available": False, "platforms": []}
+        rows = conn.execute(
+            "SELECT DISTINCT platform FROM api_keys WHERE enabled = 1 AND length(encrypted_key) > 0"
+        ).fetchall()
+        platforms = sorted({str(r[0]).strip().lower() for r in rows if r and r[0]})
+        return {"available": True, "platforms": platforms}
+    except Exception:
+        return {"available": False, "platforms": []}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass

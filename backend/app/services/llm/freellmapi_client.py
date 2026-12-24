@@ -189,11 +189,39 @@ class FreeLLMAPIClient:
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
+    def _parse_router_error_payload(self, body: str) -> tuple[str | None, str | None]:
+        """Extract `(code, message)` from a Model Router JSON error payload if present."""
+        raw = (body or "").strip()
+        if not raw or not raw.startswith("{"):
+            return None, None
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return None, None
+        if not isinstance(parsed, dict):
+            return None, None
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, dict):
+            code = str(err_obj.get("code") or "").strip() or None
+            msg = str(err_obj.get("message") or "").strip() or None
+            return code, msg
+        if isinstance(err_obj, str) and err_obj.strip():
+            return None, err_obj.strip()
+        return None, None
+
     def _safe_error(self, status_code: int, body: str) -> str:
+        code, parsed_msg = self._parse_router_error_payload(body)
+        if code == "no_providers_configured":
+            return (
+                "No AI provider key is active in Model Router yet. "
+                "Open Settings -> AI Models & Providers to save and verify a Groq, "
+                "Google AI Studio, or OpenRouter API key."
+            )
+        effective_body = parsed_msg if parsed_msg else body
         return redact_provider_error(
             self._effective_api_key() or None,
             status_code,
-            body,
+            effective_body,
         )
 
     async def ahealth_check(self) -> tuple[bool, str]:
@@ -288,6 +316,18 @@ class FreeLLMAPIClient:
                     headers=self._headers(include_content_type=True),
                     json=request_payload,
                 )
+            if response.status_code == 503:
+                err_code, _ = self._parse_router_error_payload(response.text)
+                if err_code == "no_providers_configured":
+                    from app.services.llm.router_key_sync import sync_vault_keys_to_router
+
+                    sync_res = await asyncio.to_thread(sync_vault_keys_to_router)
+                    if sync_res.get("synced") and sync_res.get("synced_platforms"):
+                        response = await client.post(
+                            url,
+                            headers=self._headers(include_content_type=True),
+                            json=request_payload,
+                        )
         except httpx.TimeoutException as exc:
             raise FreeLLMAPITimeout("Model Router request timed out.") from exc
         except httpx.HTTPError as exc:
@@ -321,82 +361,98 @@ class FreeLLMAPIClient:
 
         try:
             client = await self._get_client()
-            async with client.stream(
-                "POST",
-                url,
-                headers=self._headers(include_content_type=True),
-                json=request_payload,
-            ) as response:
-                if response.status_code >= 400:
-                    err_body = await _stream_error_text_async(response)
-                    raise FreeLLMAPIHTTPError(
-                        response.status_code,
-                        self._safe_error(response.status_code, err_body),
-                    )
+            for attempt in range(2):
+                retry_after_sync = False
+                async with client.stream(
+                    "POST",
+                    url,
+                    headers=self._headers(include_content_type=True),
+                    json=request_payload,
+                ) as response:
+                    if response.status_code >= 400:
+                        err_body = await _stream_error_text_async(response)
+                        if attempt == 0 and response.status_code == 401 and self._read_local_router_unified_key(force_refresh=True):
+                            retry_after_sync = True
+                        elif attempt == 0 and response.status_code == 503:
+                            err_code, _ = self._parse_router_error_payload(err_body)
+                            if err_code == "no_providers_configured":
+                                from app.services.llm.router_key_sync import sync_vault_keys_to_router
 
-                routed_via = response.headers.get("x-routed-via")
-                if routed_via:
-                    yield {"type": "meta", "routed_via": routed_via.strip()}
+                                sync_res = await asyncio.to_thread(sync_vault_keys_to_router)
+                                if sync_res.get("synced") and sync_res.get("synced_platforms"):
+                                    retry_after_sync = True
+                        if not retry_after_sync:
+                            raise FreeLLMAPIHTTPError(
+                                response.status_code,
+                                self._safe_error(response.status_code, err_body),
+                            )
+                    else:
+                        routed_via = response.headers.get("x-routed-via")
+                        if routed_via:
+                            yield {"type": "meta", "routed_via": routed_via.strip()}
 
-                async for line in response.aiter_lines():
-                    if not line:
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if not data_str:
-                        continue
-                    if data_str == "[DONE]":
-                        break
+                        async for line in response.aiter_lines():
+                            if not line:
+                                continue
+                            if not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if not data_str:
+                                continue
+                            if data_str == "[DONE]":
+                                break
 
-                    try:
-                        chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
 
-                    if not isinstance(chunk, dict):
-                        continue
+                            if not isinstance(chunk, dict):
+                                continue
 
-                    # Handle mid-stream error chunks cleanly
-                    if "error" in chunk and chunk["error"]:
-                        err_obj = chunk["error"]
-                        if isinstance(err_obj, dict):
-                            err_msg = err_obj.get("message") or str(err_obj)
-                        else:
-                            err_msg = str(err_obj)
-                        yield {
-                            "type": "error",
-                            "error": self._safe_error(500, err_msg),
-                        }
-                        break
+                            # Handle mid-stream error chunks cleanly
+                            if "error" in chunk and chunk["error"]:
+                                err_obj = chunk["error"]
+                                if isinstance(err_obj, dict):
+                                    err_msg = err_obj.get("message") or str(err_obj)
+                                else:
+                                    err_msg = str(err_obj)
+                                yield {
+                                    "type": "error",
+                                    "error": self._safe_error(500, err_msg),
+                                }
+                                break
 
-                    # Handle usage chunks (final or standalone)
-                    if chunk.get("usage"):
-                        yield {"type": "usage", "usage": chunk["usage"]}
+                            # Handle usage chunks (final or standalone)
+                            if chunk.get("usage"):
+                                yield {"type": "usage", "usage": chunk["usage"]}
 
-                    choices = chunk.get("choices")
-                    if not choices or not isinstance(choices, list):
-                        continue
+                            choices = chunk.get("choices")
+                            if not choices or not isinstance(choices, list):
+                                continue
 
-                    delta = choices[0].get("delta") or {}
-                    finish_reason = choices[0].get("finish_reason") or None
-                    content = delta.get("content") or ""
-                    reasoning = (
-                        delta.get("reasoning_content")
-                        or delta.get("reasoning")
-                        or None
-                    )
-                    tool_calls = delta.get("tool_calls") or None
+                            delta = choices[0].get("delta") or {}
+                            finish_reason = choices[0].get("finish_reason") or None
+                            content = delta.get("content") or ""
+                            reasoning = (
+                                delta.get("reasoning_content")
+                                or delta.get("reasoning")
+                                or None
+                            )
+                            tool_calls = delta.get("tool_calls") or None
 
-                    if content or reasoning or tool_calls or finish_reason:
-                        yield {
-                            "type": "delta",
-                            "content": content,
-                            "reasoning": reasoning,
-                            "tool_calls": tool_calls,
-                            "finish_reason": finish_reason,
-                            "chunk": chunk,
-                        }
+                            if content or reasoning or tool_calls or finish_reason:
+                                yield {
+                                    "type": "delta",
+                                    "content": content,
+                                    "reasoning": reasoning,
+                                    "tool_calls": tool_calls,
+                                    "finish_reason": finish_reason,
+                                    "chunk": chunk,
+                                }
+                        return
+                if not retry_after_sync:
+                    return
 
         except asyncio.CancelledError:
             # Propagate cancellation cleanly on client disconnect or stop request

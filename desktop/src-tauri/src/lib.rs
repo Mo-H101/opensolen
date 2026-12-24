@@ -82,6 +82,33 @@ pub fn validate_bootstrap_window_and_origin(
     }
 }
 
+/// Validates that `restart_services` is invoked ONLY by the `main` window
+/// from a bundled Tauri origin or the verified loopback backend origin.
+pub fn validate_restart_services_caller(
+    window_label: &str,
+    window_url: Option<&str>,
+    backend_port: u16,
+) -> Result<(), String> {
+    if window_label != "main" {
+        return Err(format!(
+            "Forbidden: restart_services denied for window '{}'",
+            window_label
+        ));
+    }
+    validate_bootstrap_window_and_origin(window_label, window_url, backend_port)
+        .map_err(|err| err.replace("get_desktop_bootstrap", "restart_services"))
+}
+
+/// Structured status returned by `restart_services` to the main WebView.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartServicesResult {
+    pub restarted: bool,
+    pub backend_ready: bool,
+    pub backend_url: String,
+    pub message: String,
+}
+
 /// Validates that `set_window_theme` is invoked ONLY by the `main` window.
 pub fn validate_window_theme_caller(window_label: &str) -> Result<(), String> {
     if window_label == "main" {
@@ -290,6 +317,78 @@ fn retry_services(app: AppHandle, supervisor: State<'_, Arc<ServiceSupervisor>>)
         spawn_health_watcher(app, Arc::clone(&sup));
         sup.finish_restart();
     });
+}
+
+#[tauri::command]
+async fn restart_services(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    supervisor: State<'_, Arc<ServiceSupervisor>>,
+) -> Result<RestartServicesResult, String> {
+    let label = window.label();
+    let current_url = window.url().ok().map(|u| u.to_string());
+    let backend_port = supervisor.backend_port();
+    validate_restart_services_caller(label, current_url.as_deref(), backend_port)?;
+
+    let sup = Arc::clone(supervisor.inner());
+    if !sup.try_begin_restart() {
+        return Err("Services are already restarting. Please wait a moment.".to_string());
+    }
+
+    let sup_for_restart = Arc::clone(&sup);
+    let join_res = tauri::async_runtime::spawn_blocking(move || {
+        struct RestartGuard(Arc<ServiceSupervisor>);
+        impl Drop for RestartGuard {
+            fn drop(&mut self) {
+                self.0.finish_restart();
+            }
+        }
+        let _guard = RestartGuard(Arc::clone(&sup_for_restart));
+
+        sup_for_restart.restart_all();
+
+        // Wait up to 30s for the newly launched backend to pass HMAC health verification.
+        let mut ready = false;
+        for _ in 0..60 {
+            if sup_for_restart.is_backend_ready_now() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        (ready, sup_for_restart.backend_url())
+    })
+    .await;
+
+    let (backend_ready, backend_url) = match join_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            sup.finish_restart();
+            return Err(format!("Failed to restart services: {err}"));
+        }
+    };
+
+    if backend_ready {
+        let app_for_nav = app.clone();
+        let url_for_nav = backend_url.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            navigate_main_to_backend(&app_for_nav, &url_for_nav);
+        });
+        Ok(RestartServicesResult {
+            restarted: true,
+            backend_ready: true,
+            backend_url,
+            message: "OpenSolen Backend and Model Router restarted cleanly.".to_string(),
+        })
+    } else {
+        Ok(RestartServicesResult {
+            restarted: true,
+            backend_ready: false,
+            backend_url,
+            message: "Services were restarted, but the backend is still starting up. Check logs if it does not reconnect shortly.".to_string(),
+        })
+    }
 }
 
 #[tauri::command]
@@ -597,6 +696,7 @@ pub fn run() {
             get_desktop_bootstrap,
             get_startup_status,
             retry_services,
+            restart_services,
             open_logs_folder,
             set_window_theme,
             set_desktop_active_work,

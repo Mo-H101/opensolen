@@ -207,6 +207,13 @@ export async function syncDesktopActiveWork(
  * Returns `{ restarted: true, mode: 'desktop' }` in Tauri mode or
  * `{ restarted: false, mode: 'browser', message }` in browser mode.
  */
+export interface DesktopRestartServicesPayload {
+  restarted?: boolean;
+  backendReady?: boolean;
+  backendUrl?: string;
+  message?: string;
+}
+
 export async function restartDesktopServices(): Promise<{
   restarted: boolean;
   mode: 'desktop' | 'browser';
@@ -221,7 +228,17 @@ export async function restartDesktopServices(): Promise<{
     };
   }
   try {
-    await invoke<void>('restart_services');
+    const payload = await invoke<DesktopRestartServicesPayload | void>('restart_services');
+    // Reset cached desktop bootstrap so fresh ephemeral IPC credentials are fetched on reload
+    _bootstrapState = null;
+    _exchangeDone = false;
+    if (payload && typeof payload === 'object') {
+      return {
+        restarted: payload.restarted !== false,
+        mode: 'desktop',
+        message: payload.message || 'OpenSolen services restarted cleanly.',
+      };
+    }
     return {
       restarted: true,
       mode: 'desktop',
@@ -231,7 +248,7 @@ export async function restartDesktopServices(): Promise<{
     return {
       restarted: false,
       mode: 'desktop',
-      message: err instanceof Error ? err.message : 'Service restart failed.',
+      message: err instanceof Error ? err.message : String(err || 'Service restart failed.'),
     };
   }
 }

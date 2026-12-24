@@ -77,12 +77,11 @@
       "license": "Apache-2.0",
       "expected_bytes": 188743680,
       "unpacked_bytes": 314572800,
+      "install_method": "playwright_cli",
       "archive_format": "zip",
       "download_url": "https://github.com/microsoft/playwright",
-      "sha256": "e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6",
-      "verified_executables": {
-        "chromium/chrome.exe": "f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1"
-      },
+      "sha256": "",
+      "verified_executables": {},
       "license_notice": "Playwright is licensed under Apache-2.0; Chromium components are distributed under BSD-3-Clause and compatible open-source licenses.",
       "model_card": {
         "runtime": "Playwright Chromium (isolated profile + SSRF proxy)",

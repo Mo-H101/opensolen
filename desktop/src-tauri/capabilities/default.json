@@ -20,6 +20,7 @@
     "allow-get-desktop-bootstrap",
     "allow-get-startup-status",
     "allow-retry-services",
+    "allow-restart-services",
     "allow-open-logs-folder",
     "allow-set-window-theme",
     "allow-set-desktop-active-work",

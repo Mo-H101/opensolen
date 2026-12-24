@@ -59,6 +59,7 @@ from app.middleware.host_origin_guard import (
     build_allowed_origins,
 )
 from app.services.llm.freellmapi_client import freellmapi_client
+from app.services.llm.router_key_sync import sync_vault_keys_to_router
 from app.services.mcp.manager import mcp_manager
 from app.services.memory_engine import memory_engine
 from app.core.redaction import install_log_redaction
@@ -218,6 +219,8 @@ async def lifespan(app: FastAPI):
         logger.exception("Startup attachment retention sweep failed.")
 
     await freellmapi_client.startup()
+    # Reconcile DPAPI vault provider keys into Model Router's freeapi.db on startup
+    router_sync_res = await asyncio.to_thread(sync_vault_keys_to_router)
     await mcp_manager.startup()
     await memory_engine.startup()
     task_scheduler.startup()
@@ -225,6 +228,17 @@ async def lifespan(app: FastAPI):
     sqlite_maintenance_task = asyncio.create_task(_periodic_sqlite_maintenance())
     _background_tasks.clear()
     _background_tasks.extend([sweep_task, sqlite_maintenance_task])
+    if (
+        not router_sync_res.get("synced")
+        and not _is_pytest_runtime()
+    ):
+        async def _deferred_router_key_sync() -> None:
+            for delay in (1.0, 2.0, 3.0, 5.0):
+                await asyncio.sleep(delay)
+                res = await asyncio.to_thread(sync_vault_keys_to_router)
+                if res.get("synced"):
+                    return
+        _background_tasks.append(asyncio.create_task(_deferred_router_key_sync()))
     if (
         settings.tts_warmup_on_startup
         and "PYTEST_CURRENT_TEST" not in os.environ

@@ -5,6 +5,7 @@ fn main() {
                 "get_desktop_bootstrap",
                 "get_startup_status",
                 "retry_services",
+                "restart_services",
                 "open_logs_folder",
                 "set_window_theme",
                 "set_desktop_active_work",

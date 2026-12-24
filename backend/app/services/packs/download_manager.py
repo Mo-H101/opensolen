@@ -44,8 +44,10 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
+import sys
 import tarfile
 import threading
+import time
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urljoin, urlsplit
 import zipfile
@@ -75,12 +77,19 @@ MANIFEST_PATH = Path(__file__).resolve().parent / "packs-manifest.json"
 ALLOWED_PACK_HOSTS: frozenset[str] = frozenset(
     {
         "github.com",
+        "raw.githubusercontent.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
         "huggingface.co",
         "cdn-lfs.huggingface.co",
         "cdn-lfs-us-1.huggingface.co",
+        "cdn-lfs.hf.co",
+        "cdn-lfs-us-1.hf.co",
+        "cdn-lfs-eu-1.hf.co",
         "cas-bridge.xethub.hf.co",
+        "transfer.xethub.hf.co",
+        "cdn.playwright.dev",
+        "playwright.azureedge.net",
     }
 )
 
@@ -641,7 +650,7 @@ class PackDownloadManager:
 
         client_kwargs: dict[str, Any] = {
             "follow_redirects": False,
-            "timeout": httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0),
+            "timeout": httpx.Timeout(connect=15.0, read=120.0, write=15.0, pool=15.0),
         }
         if self._http_transport is not None:
             client_kwargs["transport"] = self._http_transport
@@ -679,6 +688,12 @@ class PackDownloadManager:
                             f"Pack download failed with HTTP {resp.status_code}."
                         )
 
+                    content_type = (resp.headers.get("content-type") or "").lower()
+                    if "text/html" in content_type:
+                        raise PackError(
+                            "Pack download URL returned an HTML webpage instead of a downloadable model or archive."
+                        )
+
                     if resp.status_code == 200 and existing_bytes > 0:
                         # Server ignored Range header; restart cleanly from 0
                         existing_bytes = 0
@@ -704,6 +719,8 @@ class PackDownloadManager:
                         error=None,
                     )
 
+                    last_persist_ts = time.monotonic()
+                    last_persist_bytes = written
                     with part_path.open(mode) as fh:
                         async for chunk in resp.aiter_bytes(STREAM_CHUNK_BYTES):
                             if cancel_event.is_set():
@@ -721,17 +738,83 @@ class PackDownloadManager:
                                 continue
                             fh.write(chunk)
                             written += len(chunk)
-                            self._update_pack_state(
-                                pack_id,
-                                status="downloading",
-                                bytes_downloaded=written,
-                                total_bytes=total_bytes,
-                            )
+                            now_ts = time.monotonic()
+                            if (now_ts - last_persist_ts) >= 0.5 or (written - last_persist_bytes) >= 1024 * 1024:
+                                self._update_pack_state(
+                                    pack_id,
+                                    status="downloading",
+                                    bytes_downloaded=written,
+                                    total_bytes=total_bytes,
+                                )
+                                last_persist_ts = now_ts
+                                last_persist_bytes = written
                         fh.flush()
 
+                    self._update_pack_state(
+                        pack_id,
+                        status="downloading",
+                        bytes_downloaded=written,
+                        total_bytes=total_bytes,
+                    )
                     return "completed", written
 
         raise PackSecurityError(f"Pack download exceeded maximum redirect hops ({MAX_REDIRECT_HOPS}).")
+
+    async def _install_via_playwright_cli(self, pack_id: str, spec: dict[str, Any]) -> dict[str, Any]:
+        """Install Playwright Chromium using the bundled Python runtime (never assuming global npx/pip)."""
+        install_dir = (self.packs_root / pack_id).resolve()
+        install_dir.mkdir(parents=True, exist_ok=True)
+        self._update_pack_state(pack_id, status="downloading", bytes_downloaded=0, error=None)
+
+        env = dict(os.environ)
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(install_dir)
+        creationflags = 0x08000000 if os.name == "nt" else 0
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "playwright",
+                "install",
+                "chromium",
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                creationflags=creationflags,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=600.0)
+        except asyncio.TimeoutError as exc:
+            raise PackError("Playwright Chromium installation timed out after 10 minutes.") from exc
+        except OSError as exc:
+            raise PackError(f"Could not launch bundled Python to install Playwright Chromium: {exc}") from exc
+
+        if proc.returncode != 0:
+            err_text = (stderr_b or stdout_b or b"").decode("utf-8", errors="replace").strip()
+            if "No module named playwright" in err_text:
+                raise PackError(
+                    "Playwright runtime is not bundled in this build yet. Install Node.js or the Python 'playwright' package to enable Web Browser Agent."
+                )
+            short_err = err_text.splitlines()[-1] if err_text else f"exit code {proc.returncode}"
+            raise PackError(f"Playwright Chromium install failed: {short_err}")
+
+        marker = {
+            "pack_id": pack_id,
+            "install_method": "playwright_cli",
+            "installed_at": _utc_now_iso(),
+            "license": spec.get("license"),
+        }
+        (install_dir / ".installed.json").write_text(
+            json.dumps(marker, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        expected_bytes = int(spec.get("expected_bytes") or 0)
+        return self._update_pack_state(
+            pack_id,
+            status="installed",
+            bytes_downloaded=expected_bytes,
+            total_bytes=expected_bytes,
+            error=None,
+        )
 
     async def download_and_install(
         self,
@@ -745,10 +828,18 @@ class PackDownloadManager:
         expected_sha256 = str(spec.get("sha256") or "").strip().lower()
         download_url = str(spec.get("download_url") or "").strip()
         archive_format = str(spec.get("archive_format") or "zip").strip().lower()
+        install_method = str(spec.get("install_method") or "").strip().lower()
         verified_exes = dict(spec.get("verified_executables") or {})
 
         # 1. Disk-space guard BEFORE starting download
         self.check_disk_space(expected_bytes)
+
+        if install_method == "playwright_cli":
+            try:
+                return await self._install_via_playwright_cli(pack_id, spec)
+            except Exception as exc:
+                self._update_pack_state(pack_id, status="failed", error=str(exc))
+                raise
 
         # 2. Prepare staging paths & control events
         staging_dir = (self.staging_root / pack_id).resolve()
@@ -877,6 +968,14 @@ class PackDownloadManager:
             )
             raise
 
+    async def _run_install_task(self, pack_id: str) -> None:
+        try:
+            await self.download_and_install(pack_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Optional pack '%s' install failed: %s", pack_id, exc)
+
     def start_install(self, pack_id: str) -> dict[str, Any]:
         """Validate pack_id + disk space and launch background download task."""
         spec = self.get_pack_spec(pack_id)
@@ -891,7 +990,7 @@ class PackDownloadManager:
             total_bytes=int(spec.get("expected_bytes") or 0),
             error=None,
         )
-        task = asyncio.create_task(self.download_and_install(pack_id))
+        task = asyncio.create_task(self._run_install_task(pack_id))
         self._active_tasks[pack_id] = task
         return state
 

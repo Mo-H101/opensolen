@@ -402,7 +402,7 @@ def test_packs_manifest_contains_exact_four_tier2_packs_and_ohf_notice():
     }
     assert "COMMERCIAL_USE.md" in (packs["voice-fa-piper"].get("provenance_notice") or "")
     assert "piper-helper.exe" in packs["voice-fa-piper"]["verified_executables"]
-    assert "chromium/chrome.exe" in packs["browser-playwright"]["verified_executables"]
+    assert packs["browser-playwright"].get("install_method") == "playwright_cli" or "chromium/chrome.exe" in packs["browser-playwright"]["verified_executables"]
 
 
 def test_pack_disk_space_guard_rejects_low_free_space(tmp_path: Path):

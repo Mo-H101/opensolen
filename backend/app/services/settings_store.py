@@ -35,6 +35,11 @@ from app.core.config import (
 from app.core.redaction import secret_redactor
 from app.core.vault import SecretsVault, atomic_write_bytes, get_vault
 from app.services.auth import hash_passphrase_async
+from app.services.llm.router_key_sync import (
+    ROUTER_SYNCED_SECRET_FIELDS,
+    get_router_active_platforms,
+    sync_vault_keys_to_router,
+)
 from app.services.packs.download_manager import download_manager
 
 logger = logging.getLogger("opensolen.settings")
@@ -250,6 +255,7 @@ class SettingsStore:
     def get_settings(self) -> dict[str, Any]:
         data = self.load_raw()
         data["secrets"] = self.get_masked_secrets()
+        data["router_sync"] = get_router_active_platforms()
         return data
 
     def _apply_live_runtime_settings(self, data: dict[str, Any]) -> None:
@@ -311,10 +317,12 @@ class SettingsStore:
 
         restart_reasons: list[str] = []
 
-        # 1. Persist secrets strictly into DPAPI secrets.vault
+        # 1. Persist secrets strictly into DPAPI secrets.vault and live-sync router keys
+        router_sync_result: dict[str, Any] | None = None
         if incoming_secrets:
             vault_updates: dict[str, str] = {}
             vault_deletes: list[str] = []
+            touched_router_platforms: list[str] = []
             for field_name, raw_val in incoming_secrets.items():
                 vault_key = SECRET_FIELD_TO_VAULT_KEY[field_name]
                 cleaned = (raw_val or "").strip()
@@ -328,13 +336,30 @@ class SettingsStore:
                     vault_updates[vault_key] = cleaned
                     secret_redactor.register(cleaned)
 
-                if field_name in RESTART_REQUIRED_SECRETS:
-                    restart_reasons.append(RESTART_REQUIRED_SECRETS[field_name])
+                if field_name in ROUTER_SYNCED_SECRET_FIELDS:
+                    touched_router_platforms.append(ROUTER_SYNCED_SECRET_FIELDS[field_name])
 
             if vault_updates:
                 self.vault.update_many(vault_updates)
             for dk in vault_deletes:
                 self.vault.delete(dk)
+
+            if touched_router_platforms:
+                router_sync_result = sync_vault_keys_to_router(
+                    vault=self.vault,
+                    platforms=touched_router_platforms,
+                )
+
+            for field_name in incoming_secrets:
+                if field_name in RESTART_REQUIRED_SECRETS:
+                    if (
+                        field_name in ROUTER_SYNCED_SECRET_FIELDS
+                        and router_sync_result is not None
+                        and router_sync_result.get("synced")
+                    ):
+                        # Key was synced live into Model Router's freeapi.db — no restart needed
+                        continue
+                    restart_reasons.append(RESTART_REQUIRED_SECRETS[field_name])
 
         # 2. Merge & validate non-secret preferences into settings.json
         non_secret_patch = _strip_secret_keys_from_dict(patch)
@@ -388,12 +413,15 @@ class SettingsStore:
             atomic_write_bytes(self.path, encoded, apply_dacl=False)
             self._apply_live_runtime_settings(updated)
 
-        return {
+        result: dict[str, Any] = {
             "saved": True,
             "restart_required": bool(restart_reasons),
             "restart_reasons": restart_reasons,
             "settings": self.get_settings(),
         }
+        if router_sync_result is not None:
+            result["router_sync"] = router_sync_result
+        return result
 
 
 settings_store = SettingsStore()

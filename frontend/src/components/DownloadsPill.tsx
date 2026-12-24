@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Download, Pause, Play, X } from 'lucide-react';
+import { AlertTriangle, Download, Pause, Play, X } from 'lucide-react';
 import type { PackItem } from '../api/opensolen';
 import { Progress } from './ui/Progress';
 
@@ -9,6 +9,7 @@ const ACTIVE_STATUSES = new Set([
   'paused',
   'verifying',
   'extracting',
+  'failed',
 ]);
 
 const INDETERMINATE_STATUSES = new Set(['queued', 'verifying', 'extracting']);
@@ -140,13 +141,16 @@ export const DownloadsPill: React.FC<DownloadsPillProps> = ({
         {activePacks.map((pack) => {
           const isIndeterminate = INDETERMINATE_STATUSES.has(pack.status);
           const isPaused = pack.status === 'paused';
+          const isFailed = pack.status === 'failed';
           const canPause = pack.status === 'downloading' || pack.status === 'queued';
 
           return (
             <div
               key={pack.id}
               data-testid={`download-item-${pack.id}`}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l1)] p-2 space-y-1.5"
+              className={`rounded-lg border bg-[var(--bg-l1)] p-2 space-y-1.5 ${
+                isFailed ? 'border-[var(--danger)]/40' : 'border-[var(--border-subtle)]'
+              }`}
             >
               <div className="flex items-center justify-between gap-1.5">
                 <span className="text-[11px] font-medium text-[var(--text-primary)] truncate">
@@ -178,8 +182,8 @@ export const DownloadsPill: React.FC<DownloadsPillProps> = ({
                   <button
                     type="button"
                     onClick={() => void onCancel(pack.id)}
-                    aria-label={`Cancel ${pack.name}`}
-                    title={`Cancel ${pack.name}`}
+                    aria-label={isFailed ? `Dismiss ${pack.name}` : `Cancel ${pack.name}`}
+                    title={isFailed ? `Dismiss ${pack.name}` : `Cancel ${pack.name}`}
                     className="p-1 rounded-md text-[var(--text-secondary)] hover:text-[var(--danger)] hover:bg-[var(--bg-l3)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-colors"
                   >
                     <X className="w-3 h-3" />
@@ -187,11 +191,20 @@ export const DownloadsPill: React.FC<DownloadsPillProps> = ({
                 </div>
               </div>
 
-              <Progress
-                value={isIndeterminate ? null : Math.round(pack.progress_pct || 0)}
-                label={formatStatusLabel(pack)}
-                aria-label={`${pack.name} download progress`}
-              />
+              {isFailed ? (
+                <div className="flex items-start gap-1.5 text-[10px] text-[var(--danger)]">
+                  <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                  <span className="line-clamp-2">
+                    {pack.error || 'Download failed. Open Optional Packs to retry.'}
+                  </span>
+                </div>
+              ) : (
+                <Progress
+                  value={isIndeterminate ? null : Math.round(pack.progress_pct || 0)}
+                  label={formatStatusLabel(pack)}
+                  aria-label={`${pack.name} download progress`}
+                />
+              )}
             </div>
           );
         })}

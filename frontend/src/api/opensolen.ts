@@ -1780,6 +1780,10 @@ export interface SettingsPayload {
     telemetry_enabled: boolean;
   };
   secrets: Record<string, MaskedSecretStatus>;
+  router_sync?: {
+    available: boolean;
+    platforms: string[];
+  };
 }
 
 export interface PatchSettingsResponse {
@@ -1787,6 +1791,13 @@ export interface PatchSettingsResponse {
   restart_required: boolean;
   restart_reasons: string[];
   settings: SettingsPayload;
+  router_sync?: {
+    synced: boolean;
+    synced_platforms?: string[];
+    removed_platforms?: string[];
+    reason?: string;
+    detail?: string;
+  };
 }
 
 export interface TestSearchResponse {

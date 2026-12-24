@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -156,11 +157,35 @@ def _resolve_backend_dir(raw_path: str, base_dir: Optional[Path] = None) -> Path
     return resolved
 
 
+def _discover_playwright_chromium_executable(packs_dir: Optional[Path] = None) -> Optional[Path]:
+    """Locate the Chromium executable installed by the `browser-playwright` optional pack."""
+    pw_root = ((packs_dir or settings.packs_path) / "browser-playwright").resolve()
+    if not pw_root.is_dir():
+        return None
+    exe_names = (
+        ("chrome.exe", "chrome-headless-shell.exe", "headless_shell.exe")
+        if os.name == "nt"
+        else ("chrome", "chromium", "chrome-headless-shell", "headless_shell")
+    )
+    for target_name in exe_names:
+        try:
+            for candidate in sorted(pw_root.rglob(target_name)):
+                if candidate.is_file():
+                    return candidate.resolve()
+        except OSError:
+            continue
+    return None
+
+
 def _resolve_stdio_command(command: str) -> str:
     """Resolve bundled Node/npx binaries when not installed globally on PATH."""
     cleaned = (command or "").strip()
     if not cleaned:
         return cleaned
+    if os.name == "nt" and cleaned.lower() == "npx":
+        npx_cmd = shutil.which("npx.cmd")
+        if npx_cmd:
+            return npx_cmd
     if shutil.which(cleaned):
         return cleaned
 
@@ -225,10 +250,11 @@ def _build_stdio_server_params(
         if is_playwright and (
             arg.startswith("--proxy-server=")
             or arg.startswith("--proxy-bypass-list=")
+            or arg.startswith("--proxy-bypass=")
         ):
             idx += 1
             continue
-        if is_playwright and arg in ("--proxy-server", "--proxy-bypass-list"):
+        if is_playwright and arg in ("--proxy-server", "--proxy-bypass-list", "--proxy-bypass"):
             idx += 2
             continue
         if arg.startswith("--output-dir="):
@@ -267,6 +293,20 @@ def _build_stdio_server_params(
     if is_playwright:
         if "--isolated" not in resolved_args:
             resolved_args.append("--isolated")
+        if "--headless" not in resolved_args:
+            resolved_args.append("--headless")
+        pw_pack_dir = (settings.packs_path / "browser-playwright").resolve()
+        if pw_pack_dir.is_dir():
+            env["PLAYWRIGHT_BROWSERS_PATH"] = str(pw_pack_dir)
+        has_exec_path = any(
+            a == "--executable-path" or a.startswith("--executable-path=")
+            for a in resolved_args
+        )
+        chrome_exe = _discover_playwright_chromium_executable()
+        if chrome_exe is not None:
+            env["PLAYWRIGHT_MCP_EXECUTABLE_PATH"] = str(chrome_exe)
+            if not has_exec_path:
+                resolved_args.append(f"--executable-path={chrome_exe}")
         qdir = (quarantine_downloads_dir or get_playwright_quarantine_dir()).resolve()
         qdir.mkdir(parents=True, exist_ok=True)
         env["OPENSOLEN_DOWNLOADS_QUARANTINE_DIR"] = str(qdir)
@@ -274,8 +314,11 @@ def _build_stdio_server_params(
             resolved_args.append(f"--output-dir={qdir}")
         active_proxy_port = proxy_port if proxy_port is not None else ssrf_proxy.port
         if active_proxy_port is not None:
-            resolved_args.append(f"--proxy-server=http://127.0.0.1:{int(active_proxy_port)}")
-            resolved_args.append("--proxy-bypass-list=<-loopback>")
+            proxy_url = f"http://127.0.0.1:{int(active_proxy_port)}"
+            resolved_args.append(f"--proxy-server={proxy_url}")
+            env["PLAYWRIGHT_MCP_PROXY_SERVER"] = proxy_url
+            # Pass bypass via env var so Windows cmd.exe (npx.cmd) never interprets '<' or '>' as redirection
+            env["PLAYWRIGHT_MCP_PROXY_BYPASS"] = "<-loopback>"
 
     from mcp.client.stdio import StdioServerParameters
 
@@ -1029,10 +1072,12 @@ class MCPManager:
 
     async def _connect_single_server_unlocked(self, server: ManagedServer) -> bool:
         from mcp import Client
+        from mcp.client.stdio import stdio_client
         from mcp.client.streamable_http import streamable_http_client
 
         transport_type = server.transport
         stack = AsyncExitStack()
+        stdio_errlog: Any = None
         try:
             if transport_type == "streamable-http":
                 target_url = str(server.config.get("url") or "").strip()
@@ -1059,8 +1104,13 @@ class MCPManager:
                     server_id=server.id,
                     proxy_port=proxy_port,
                 )
+                stdio_errlog = tempfile.TemporaryFile(
+                    mode="w+", encoding="utf-8", errors="replace"
+                )
+                stack.callback(stdio_errlog.close)
+                transport = stdio_client(params, errlog=stdio_errlog)
                 client = await asyncio.wait_for(
-                    stack.enter_async_context(Client(params, mode="auto")),
+                    stack.enter_async_context(Client(transport, mode="auto")),
                     timeout=45.0,
                 )
             else:
@@ -1176,6 +1226,16 @@ class MCPManager:
             return True
 
         except Exception as exc:
+            stderr_tail = ""
+            if stdio_errlog is not None:
+                try:
+                    stdio_errlog.flush()
+                    stdio_errlog.seek(0)
+                    raw_err = stdio_errlog.read()
+                    if isinstance(raw_err, str) and raw_err.strip():
+                        stderr_tail = redact_text(raw_err.strip())[-500:].strip()
+                except Exception:
+                    pass
             try:
                 await stack.aclose()
             except Exception:
@@ -1187,7 +1247,7 @@ class MCPManager:
             server.tool_name_map = {}
             server.tool_schemas = {}
             server.blocked_tool_count = 0
-            server.last_error = _format_connection_error(
+            base_err = _format_connection_error(
                 exc,
                 server_id=server.id,
                 transport_type=transport_type,
@@ -1197,6 +1257,12 @@ class MCPManager:
                     or ""
                 ).strip(),
             )
+            if stderr_tail and (base_err.lower() in {"connection closed", "mcp error"} or len(base_err) < 40):
+                server.last_error = f"{base_err}: {stderr_tail}"
+            elif stderr_tail and stderr_tail not in base_err:
+                server.last_error = f"{base_err} ({stderr_tail})"
+            else:
+                server.last_error = base_err
             logger.warning(
                 "MCP server '%s' (%s) unavailable: %s",
                 server.id,

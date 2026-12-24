@@ -1123,23 +1123,24 @@ export const Composer: React.FC<ComposerProps> = ({
                 </PopoverPortal>
               </PopoverRoot>
 
-              {/* Persona / Mode Selector (Base UI Menu) */}
+              {/* Persona / Mode Selector moved to / slash command and compact menu to avoid duplicate Auto pills */}
               <MenuRoot
                 modal={false}
                 open={personaMenuOpen}
                 onOpenChange={setPersonaMenuOpen}
               >
                 <MenuTrigger
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-all ${
+                  className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-all ${
                     selectedAssistant !== 'auto'
                       ? 'bg-[var(--accent-tint)] border-[var(--accent-fill)] text-[var(--accent-text)]'
                       : 'bg-transparent border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
                   }`}
                   title="Mode: Auto adapts per turn, or pin a specific persona"
+                  aria-label="Persona mode selector"
                 >
                   <UserCheck className="w-3.5 h-3.5" />
                   <span>
-                    {(personas.find((p) => p.id === selectedAssistant) ||
+                    Mode: {(personas.find((p) => p.id === selectedAssistant) ||
                       assistants.find((a) => a.id === selectedAssistant))?.name || 'Auto'}
                   </span>
                   <ChevronDown className="w-3 h-3 text-[var(--text-muted)]" />

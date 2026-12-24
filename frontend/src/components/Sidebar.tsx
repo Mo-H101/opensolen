@@ -340,7 +340,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <SquarePen className="w-4 h-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.75} />
             <span>New chat</span>
           </span>
-          <kbd className="hidden sm:inline-block text-[10px] font-mono text-[var(--text-muted)]">
+          <kbd className="hidden md:inline-flex text-[10px] font-mono text-[var(--text-muted)]">
             Ctrl+N
           </kbd>
         </button>
@@ -356,7 +356,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <Search className="w-4 h-4 text-[var(--text-muted)] shrink-0" strokeWidth={1.7} />
             <span>Search chats</span>
           </span>
-          <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--bg-l2)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
+          <kbd className="hidden md:inline-flex text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--bg-l2)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
             Ctrl+K
           </kbd>
         </button>
@@ -947,7 +947,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <Settings className="w-4 h-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.7} />
               <span>Settings</span>
             </span>
-            <kbd className="text-[10px] font-mono text-[var(--text-muted)]">Ctrl+,</kbd>
+            <kbd className="hidden md:inline-flex text-[10px] font-mono text-[var(--text-muted)]">Ctrl+,</kbd>
           </button>
 
           <button

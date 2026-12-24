@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -43,7 +44,7 @@ logger = logging.getLogger("opensolen.tts")
 KOKORO_TTS_VOICES: list[dict[str, Any]] = [
     {
         "id": "af_heart",
-        "sid": 0,
+        "sid": 3,
         "label": "Heart",
         "description": "Warm Natural Female (US)",
         "lang": "en-US",
@@ -52,7 +53,7 @@ KOKORO_TTS_VOICES: list[dict[str, Any]] = [
     },
     {
         "id": "af_bella",
-        "sid": 1,
+        "sid": 2,
         "label": "Bella",
         "description": "Clear Expressive Female (US)",
         "lang": "en-US",
@@ -606,8 +607,12 @@ def _resolve_kokoro_model_files() -> KokoroPackPaths | None:
         if not _is_non_empty_file(tokens_path):
             continue
 
-        lexicon_candidate = kokoro_dir / "lexicon-us-en.txt"
-        lexicon_path = lexicon_candidate if _is_non_empty_file(lexicon_candidate) else None
+        lexicon_path: Path | None = None
+        for lex_name in ("lexicon-us-en.txt", "lexicon-gb-en.txt", "lexicon.txt"):
+            lex_candidate = kokoro_dir / lex_name
+            if _is_non_empty_file(lex_candidate):
+                lexicon_path = lex_candidate
+                break
 
         fst_candidate = kokoro_dir / "english-tn.fst"
         rule_fsts_path = fst_candidate if _is_non_empty_file(fst_candidate) else None
@@ -1016,7 +1021,7 @@ def _synthesize_kokoro_sync(cleaned_text: str, voice_id: str, rate: float) -> by
     sid = int(meta.get("sid", 0))
     num_speakers = int(getattr(engine, "num_speakers", 0) or 0)
     if num_speakers > 0 and sid >= num_speakers:
-        sid = 0
+        sid = sid % num_speakers
 
     generated = engine.generate(
         normalized,
@@ -1032,6 +1037,31 @@ def _synthesize_kokoro_sync(cleaned_text: str, voice_id: str, rate: float) -> by
     if not audio_bytes:
         raise TTSSynthesisError("Kokoro TTS returned no audio data.")
     return audio_bytes
+
+
+def _prepare_piper_compat_config(config_path: Path) -> tuple[Path, bool]:
+    """
+    Standalone `piper.exe` (2023.11.14-2) rejects multi-codepoint keys in `phoneme_id_map`
+    (such as English diphthongs `aɪ`, `aʊ`, `ɔɪ`, `eɪ`, `oʊ` bundled into Piper 1.5.0
+    voice configs like `fa_IR-amir-medium.onnx.json`). When multi-codepoint keys exist,
+    write a sanitized temporary JSON config without modifying the SHA-256-verified file.
+    """
+    try:
+        cfg_data = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        return config_path, False
+
+    pmap = cfg_data.get("phoneme_id_map") if isinstance(cfg_data, dict) else None
+    if not isinstance(pmap, dict) or not any(len(str(k)) != 1 for k in pmap):
+        return config_path, False
+
+    sanitized = dict(cfg_data)
+    sanitized["phoneme_id_map"] = {k: v for k, v in pmap.items() if len(str(k)) == 1}
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".piper.compat.json", encoding="utf-8", delete=False
+    ) as tf:
+        json.dump(sanitized, tf, ensure_ascii=False)
+        return Path(tf.name), True
 
 
 def _synthesize_piper_cli_sync(
@@ -1059,42 +1089,50 @@ def _synthesize_piper_cli_sync(
     except Exception:
         pass
 
-    cmd = [
-        str(exe_path),
-        "--model",
-        str(model_path),
-        "--config",
-        str(config_path),
-        "--length_scale",
-        f"{float(length_scale):.3f}",
-        "--output_raw",
-    ]
-    espeak_data = exe_path.parent / "espeak-ng-data"
-    if espeak_data.is_dir():
-        cmd.extend(["--espeak_data", str(espeak_data)])
-
-    run_kwargs: dict[str, Any] = {
-        "input": cleaned_text.encode("utf-8"),
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "cwd": str(exe_path.parent),
-        "timeout": max(5.0, float(settings.tts_timeout_seconds)),
-    }
-    if os.name == "nt":
-        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-
+    effective_config_path, is_temp_config = _prepare_piper_compat_config(config_path)
     try:
-        completed = subprocess.run(cmd, **run_kwargs)
-    except subprocess.TimeoutExpired as exc:
-        raise TTSSynthesisError("Piper synthesis timed out.") from exc
-    except OSError as exc:
-        raise TTSPackNotInstalledError(PIPER_PACK_NOT_INSTALLED_MESSAGE) from exc
+        cmd = [
+            str(exe_path),
+            "--model",
+            str(model_path),
+            "--config",
+            str(effective_config_path),
+            "--length_scale",
+            f"{float(length_scale):.3f}",
+            "--output_raw",
+        ]
+        espeak_data = exe_path.parent / "espeak-ng-data"
+        if espeak_data.is_dir():
+            cmd.extend(["--espeak_data", str(espeak_data)])
 
-    if completed.returncode != 0 or not completed.stdout:
-        err_tail = (completed.stderr or b"").decode("utf-8", errors="replace").strip()[-240:]
-        raise TTSSynthesisError(f"Piper CLI synthesis failed (exit {completed.returncode}): {err_tail}")
+        run_kwargs: dict[str, Any] = {
+            "input": cleaned_text.encode("utf-8"),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "cwd": str(exe_path.parent),
+            "timeout": max(5.0, float(settings.tts_timeout_seconds)),
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
-    return _wrap_pcm16_wav(completed.stdout, sample_rate=sample_rate)
+        try:
+            completed = subprocess.run(cmd, **run_kwargs)
+        except subprocess.TimeoutExpired as exc:
+            raise TTSSynthesisError("Piper synthesis timed out.") from exc
+        except OSError as exc:
+            raise TTSPackNotInstalledError(PIPER_PACK_NOT_INSTALLED_MESSAGE) from exc
+
+        if completed.returncode != 0 or not completed.stdout:
+            err_tail = (completed.stderr or b"").decode("utf-8", errors="replace").strip()[-240:]
+            raise TTSSynthesisError(f"Piper CLI synthesis failed (exit {completed.returncode}): {err_tail}")
+
+        return _wrap_pcm16_wav(completed.stdout, sample_rate=sample_rate)
+    finally:
+        if is_temp_config:
+            try:
+                effective_config_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _synthesize_piper_sync(cleaned_text: str, voice_id: str, rate: float) -> bytes:

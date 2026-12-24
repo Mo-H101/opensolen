@@ -57,11 +57,82 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 
+SSE_RESPONSE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-cache, no-transform",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+SSE_KEEPALIVE_INTERVAL_SECONDS: float = 5.0
+_UNTITLED_CONVERSATION_TITLES: frozenset[str] = frozenset(
+    {"", "new conversation", "new chat"}
+)
+
+
 def _sse(event: str, data: dict) -> str:
     from app.core.redaction import secret_redactor
 
     safe_data = secret_redactor.redact_sse_payload(event, data)
     return f"event: {event}\ndata: {json.dumps(safe_data, ensure_ascii=False)}\n\n"
+
+
+def _needs_auto_title(conv_row: Optional[dict[str, Any]]) -> bool:
+    if not conv_row:
+        return False
+    current = str(conv_row.get("title") or "").strip().lower()
+    return current in _UNTITLED_CONVERSATION_TITLES
+
+
+def _extract_first_user_seed(conv_id: str, fallback: str = "") -> str:
+    seed = (fallback or "").strip()
+    if seed:
+        return seed
+    try:
+        for msg in get_messages(conv_id):
+            if msg.get("role") == "user":
+                txt = str(msg.get("content") or "").strip()
+                if txt:
+                    return txt
+    except Exception:
+        pass
+    return "Image analysis"
+
+
+async def _with_sse_keepalive(
+    source: AsyncIterator[str],
+    interval: Optional[float] = None,
+) -> AsyncIterator[str]:
+    """Wrap an SSE async generator to emit `: keepalive\n\n` comments during idle waits."""
+    keepalive_sec = float(interval if interval is not None else SSE_KEEPALIVE_INTERVAL_SECONDS)
+    ait = source.__aiter__()
+    pending: Optional[asyncio.Task[str]] = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.create_task(ait.__anext__())
+            done, _ = await asyncio.wait({pending}, timeout=keepalive_sec)
+            if not done:
+                yield ": keepalive\n\n"
+                continue
+            try:
+                chunk = pending.result()
+            except StopAsyncIteration:
+                pending = None
+                break
+            pending = None
+            yield chunk
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            try:
+                await pending
+            except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                pass
+        aclose = getattr(ait, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
 
 
 def _normalize_source_ids(
@@ -447,10 +518,10 @@ async def chat_stream_endpoint(
                         resolved_notebook_id,
                     )
 
-        # Auto-title on new chats after first exchange
-        if is_new_chat:
+        # Auto-title whenever the conversation is still untitled after a completed reply
+        if is_new_chat or _needs_auto_title(get_conversation(conv_id)):
             try:
-                title_seed = message_text.strip() or "Image analysis"
+                title_seed = _extract_first_user_seed(conv_id, fallback=message_text)
                 title = await generate_title(title_seed, model=selected_model)
                 update_title(conv_id, title)
                 title_payload = {"conversation_id": conv_id, "title": title}
@@ -473,13 +544,9 @@ async def chat_stream_endpoint(
         active_stream_registry.finish_stream(conv_id, cancelled=outcome.stopped)
 
     return StreamingResponse(
-        event_stream(),
+        _with_sse_keepalive(event_stream()),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+        headers=SSE_RESPONSE_HEADERS,
     )
 
 
@@ -510,13 +577,9 @@ async def resume_chat_stream_endpoint(
             yield f"id: {seq}\n{_sse(event_name, event_data)}"
 
     return StreamingResponse(
-        resume_stream(),
+        _with_sse_keepalive(resume_stream()),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+        headers=SSE_RESPONSE_HEADERS,
     )
 
 
@@ -671,6 +734,18 @@ async def chat_regenerate_endpoint(
                         conv_row.get("notebook_id"),
                     )
 
+        # Auto-title if this conversation is still untitled after regeneration
+        if (outcome.final_text or outcome.captured_images) and _needs_auto_title(get_conversation(body.conversation_id)):
+            try:
+                title_seed = _extract_first_user_seed(body.conversation_id)
+                title = await generate_title(title_seed, model=selected_model)
+                update_title(body.conversation_id, title)
+                title_payload = {"conversation_id": body.conversation_id, "title": title}
+                yield _sse("conversation_title", title_payload)
+                yield _sse("title", title_payload)
+            except Exception:
+                pass
+
         regen_done: dict[str, Any] = {
             "conversation_id": body.conversation_id,
             "message_id": new_assistant_msg_id if new_assistant_msg_id is not None else target["id"],
@@ -686,13 +761,9 @@ async def chat_regenerate_endpoint(
         yield _sse("done", regen_done)
 
     return StreamingResponse(
-        regen_stream(),
+        _with_sse_keepalive(regen_stream()),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+        headers=SSE_RESPONSE_HEADERS,
     )
 
 
@@ -850,6 +921,18 @@ async def chat_edit_endpoint(
                         conv_row.get("notebook_id"),
                     )
 
+        # Auto-title if this conversation is still untitled after editing a message
+        if (outcome.final_text or outcome.captured_images) and _needs_auto_title(get_conversation(body.conversation_id)):
+            try:
+                title_seed = _extract_first_user_seed(body.conversation_id, fallback=body.content)
+                title = await generate_title(title_seed, model=selected_model)
+                update_title(body.conversation_id, title)
+                title_payload = {"conversation_id": body.conversation_id, "title": title}
+                yield _sse("conversation_title", title_payload)
+                yield _sse("title", title_payload)
+            except Exception:
+                pass
+
         edit_done: dict[str, Any] = {
             "conversation_id": body.conversation_id,
             "message_id": assistant_msg_id,
@@ -863,11 +946,7 @@ async def chat_edit_endpoint(
         yield _sse("done", edit_done)
 
     return StreamingResponse(
-        edit_stream(),
+        _with_sse_keepalive(edit_stream()),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+        headers=SSE_RESPONSE_HEADERS,
     )

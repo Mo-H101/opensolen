@@ -243,6 +243,7 @@ export function useLocalTTS() {
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [loadingId, setLoadingId] = useState<string | null>(null);
   const [activeEngine, setActiveEngine] = useState<ActiveTTSEngine>(null);
+  const [lastError, setLastError] = useState<string | null>(null);
   const [ttsProvider, setTTSProvider] = useState<string>('local');
   const [modelsReady, setModelsReady] = useState<TTSModelsReady | null>(null);
   const [rate, setRateState] = useState<number>(() =>
@@ -570,6 +571,8 @@ export function useLocalTTS() {
           ) {
             return;
           }
+          const errDetail = err instanceof Error ? err.message : String(err || 'Neural TTS synthesis failed.');
+          setLastError(errDetail);
           cleanupNeuralPlayback();
           const fallbackText =
             currentIndex === 0 ? cleaned : chunks.slice(currentIndex).join(' ');
@@ -626,6 +629,7 @@ export function useLocalTTS() {
     refreshVoices,
     loadingId,
     activeEngine,
+    lastError,
     ttsProvider,
     modelsReady,
     rate,

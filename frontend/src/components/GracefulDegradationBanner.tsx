@@ -11,8 +11,9 @@ import {
 } from 'lucide-react';
 
 export interface GracefulDegradationBannerProps {
-  kind: 'pdf_direct_read' | 'tts_browser_fallback';
+  kind: 'pdf_direct_read' | 'tts_browser_fallback' | 'tts_runtime_error';
   detail?: string;
+  packInstalled?: boolean;
   onInstallPack: () => void;
   onDismiss: () => void;
 }
@@ -20,18 +21,24 @@ export interface GracefulDegradationBannerProps {
 export const GracefulDegradationBanner: React.FC<GracefulDegradationBannerProps> = ({
   kind,
   detail,
+  packInstalled = false,
   onInstallPack,
   onDismiss,
 }) => {
   const isPdf = kind === 'pdf_direct_read';
+  const isTtsRuntimeError = kind === 'tts_runtime_error' || (kind === 'tts_browser_fallback' && packInstalled);
   const Icon = isPdf ? FileText : Volume2;
   const title = isPdf
     ? 'Direct PDF Read Active (<= 12k tokens)'
+    : isTtsRuntimeError
+    ? 'Neural Voice Error — Using Browser Speech'
     : 'Using Browser Speech Fallback';
   const message =
     detail ||
     (isPdf
       ? 'Document RAG pack is not installed yet — reading this PDF directly in context. Install the optional RAG pack for multi-document semantic search.'
+      : isTtsRuntimeError
+      ? 'An installed offline neural voice pack failed during synthesis — temporarily using built-in browser speechSynthesis.'
       : 'No offline neural voice pack is installed — using built-in browser speechSynthesis. Install Kokoro EN or Piper FA for offline neural speech.');
 
   return (
@@ -53,14 +60,16 @@ export const GracefulDegradationBanner: React.FC<GracefulDegradationBannerProps>
       </div>
 
       <div className="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={onInstallPack}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-all"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Install Pack</span>
-        </button>
+        {!isTtsRuntimeError && (
+          <button
+            type="button"
+            onClick={onInstallPack}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-all"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Install Pack</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={onDismiss}

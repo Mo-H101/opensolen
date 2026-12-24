@@ -77,6 +77,7 @@ import {
   resetPersona,
   restoreBackupZip,
   resumePack,
+  synthesizeSpeech,
   testSearchProvider,
   uninstallPack,
   updatePersona,
@@ -492,6 +493,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [bulkImportError, setBulkImportError] = useState<string | null>(null);
   const [recoveringBaseUrl, setRecoveringBaseUrl] = useState(false);
   const [reapprovingServerId, setReapprovingServerId] = useState<string | null>(null);
+  const [voicePreviewBusy, setVoicePreviewBusy] = useState<'en' | 'fa' | null>(null);
+  const [voicePreviewResult, setVoicePreviewResult] = useState<{
+    ok: boolean;
+    engine?: string;
+    voice?: string;
+    message: string;
+  } | null>(null);
   const bulkFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [testingSearch, setTestingSearch] = useState(false);
@@ -933,6 +941,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const res = await patchSettings({ secrets: { remote_passphrase: raw } });
       setSettingsData(res.settings);
       setHighImpactDraft((prev) => ({ ...prev, remote_passphrase: '' }));
+      setDirtyHighImpact(false);
       setPassphraseFeedback({ ok: true, message: 'Passphrase saved securely to Windows DPAPI vault.' });
       onToast?.('Remote access passphrase saved.');
       void refreshRemoteInfo();
@@ -965,6 +974,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       setSettingsData(res.settings);
       setHighImpactDraft((prev) => ({ ...prev, opensolen_host: targetHost }));
+      setDirtyHighImpact(false);
       if (res.restart_required && res.restart_reasons.length > 0) {
         setRestartReasons(res.restart_reasons);
       }
@@ -972,6 +982,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       void refreshRemoteInfo();
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to update remote access.');
+    }
+  };
+
+  const handleTestVoicePreview = async (lang: 'en' | 'fa') => {
+    const voice = lang === 'fa' ? 'fa_IR-amir-medium' : 'af_heart';
+    const text =
+      lang === 'fa'
+        ? 'سلام، این یک تست صدای فارسی با پایپر است.'
+        : 'Hello, this is a Kokoro neural voice preview.';
+    setVoicePreviewBusy(lang);
+    setVoicePreviewResult(null);
+    try {
+      const res = await synthesizeSpeech({ text, voice, rate: ttsRate });
+      const engineLabel = res.engine === 'piper' ? 'Piper neural' : 'Kokoro neural';
+      setVoicePreviewResult({
+        ok: true,
+        engine: engineLabel,
+        voice: res.voice || voice,
+        message: `${engineLabel} ready (${res.voice || voice}, ${res.blob.size.toLocaleString()} bytes WAV)`,
+      });
+      try {
+        const url = URL.createObjectURL(res.blob);
+        const audio = new Audio(url);
+        audio.onended = () => URL.revokeObjectURL(url);
+        audio.onerror = () => URL.revokeObjectURL(url);
+        void audio.play().catch(() => {});
+      } catch {
+        // Ignore audio playback errors in headless test environments
+      }
+    } catch (err) {
+      setVoicePreviewResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Voice preview synthesis failed.',
+      });
+    } finally {
+      setVoicePreviewBusy(null);
     }
   };
 
@@ -2281,6 +2327,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               scheduleAutoSave({ voice: { tts_auto_read: checked } })
                             }
                           />
+                        </div>
+
+                        <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <button
+                              type="button"
+                              disabled={voicePreviewBusy !== null}
+                              onClick={() => void handleTestVoicePreview('en')}
+                              data-testid="test-voice-en-btn"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] disabled:opacity-50"
+                            >
+                              {voicePreviewBusy === 'en' ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Volume2 className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                              )}
+                              <span>Test English Voice (Kokoro)</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={voicePreviewBusy !== null}
+                              onClick={() => void handleTestVoicePreview('fa')}
+                              data-testid="test-voice-fa-btn"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] disabled:opacity-50"
+                            >
+                              {voicePreviewBusy === 'fa' ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Volume2 className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                              )}
+                              <span>Test Persian Voice (Piper)</span>
+                            </button>
+                          </div>
+                          {voicePreviewResult && (
+                            <div
+                              role="status"
+                              data-testid="voice-preview-result"
+                              className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+                                voicePreviewResult.ok
+                                  ? 'border-[var(--success)]/40 text-[var(--success)] bg-[var(--bg-l2)]'
+                                  : 'border-[var(--danger)]/40 text-[var(--danger)] bg-[var(--bg-l2)]'
+                              }`}
+                            >
+                              <span>{voicePreviewResult.message}</span>
+                            </div>
+                          )}
                         </div>
 
                         <p className="text-[11px] text-[var(--text-secondary)]">

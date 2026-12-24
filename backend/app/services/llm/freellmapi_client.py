@@ -63,6 +63,7 @@ class FreeLLMAPIClient:
         self._catalog_ttl_seconds: float = 300.0
         self._discovered_router_key: str = ""
         self._discovered_router_key_db_path: str = ""
+        self._first_token_timeout_seconds: float = 20.0
 
     def get_cached_model_ids(self) -> list[str]:
         """Return cached live model IDs if fresh (within 5-min TTL), else empty list."""
@@ -408,6 +409,14 @@ class FreeLLMAPIClient:
         request_payload = dict(payload)
         request_payload["stream"] = True
 
+        first_byte_timeout = max(5.0, float(self._first_token_timeout_seconds))
+        stream_timeout = httpx.Timeout(
+            connect=10.0,
+            read=min(float(settings.request_timeout), max(30.0, first_byte_timeout * 2.0)),
+            write=20.0,
+            pool=10.0,
+        )
+
         try:
             client = await self._get_client()
             for attempt in range(2):
@@ -417,6 +426,7 @@ class FreeLLMAPIClient:
                     url,
                     headers=self._headers(include_content_type=True),
                     json=request_payload,
+                    timeout=stream_timeout,
                 ) as response:
                     if response.status_code >= 400:
                         err_body = await _stream_error_text_async(response)
@@ -448,11 +458,28 @@ class FreeLLMAPIClient:
                         if routed_via:
                             yield {"type": "meta", "routed_via": routed_via.strip()}
 
-                        async for line in response.aiter_lines():
+                        lines_iter = response.aiter_lines().__aiter__()
+                        received_first_event = False
+                        while True:
+                            try:
+                                if not received_first_event:
+                                    line = await asyncio.wait_for(
+                                        lines_iter.__anext__(),
+                                        timeout=first_byte_timeout,
+                                    )
+                                else:
+                                    line = await lines_iter.__anext__()
+                            except StopAsyncIteration:
+                                break
+                            except asyncio.TimeoutError as exc:
+                                raise FreeLLMAPITimeout(
+                                    f"Model Router timed out waiting for first token ({int(first_byte_timeout)}s)."
+                                ) from exc
                             if not line:
                                 continue
                             if not line.startswith("data:"):
                                 continue
+                            received_first_event = True
                             data_str = line[5:].strip()
                             if not data_str:
                                 continue

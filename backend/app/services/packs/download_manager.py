@@ -1140,7 +1140,7 @@ class PackDownloadManager:
             json.dumps(marker, indent=2, sort_keys=True),
             encoding="utf-8",
         )
-        return self._update_pack_state(
+        updated = self._update_pack_state(
             pack_id,
             status="installed",
             bytes_downloaded=expected_bytes,
@@ -1148,6 +1148,17 @@ class PackDownloadManager:
             status_detail="Ready",
             error=None,
         )
+        # Immediately bring the Playwright MCP connector online when enabled
+        try:
+            from app.services.mcp.manager import mcp_manager
+
+            mcp_manager._ensure_loaded()
+            pw_server = mcp_manager._servers.get("playwright")
+            if pw_server is not None and pw_server.enabled:
+                await mcp_manager.reconnect_server("playwright")
+        except Exception as exc:
+            logger.debug("Auto-reconnect of Playwright MCP after pack install skipped: %s", exc)
+        return updated
 
     @staticmethod
     def _collect_extracted_executable_hashes(extracted_dir: Path) -> dict[str, str]:

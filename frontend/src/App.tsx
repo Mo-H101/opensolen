@@ -156,8 +156,9 @@ export default function App() {
   const [terminalStatus, setTerminalStatus] = useState<TerminalIsolationStatus | null>(null);
   const [reprobingTerminal, setReprobingTerminal] = useState(false);
   const [degradationBanner, setDegradationBanner] = useState<{
-    kind: 'pdf_direct_read' | 'tts_browser_fallback';
+    kind: 'pdf_direct_read' | 'tts_browser_fallback' | 'tts_runtime_error';
     detail?: string;
+    packInstalled?: boolean;
   } | null>(null);
   const [dismissedTerminalRecovery, setDismissedTerminalRecovery] = useState(false);
   const [politeAnnouncement, setPoliteAnnouncement] = useState('');
@@ -259,6 +260,7 @@ export default function App() {
     speakingMsgId,
     loadingId: ttsLoadingMsgId,
     activeEngine: ttsActiveEngine,
+    lastError: ttsLastError,
     ttsProvider,
     modelsReady: ttsModelsReady,
     voice: ttsVoice,
@@ -671,12 +673,21 @@ export default function App() {
     }
   }, [rtlMode]);
 
-  // Show soft fallback banner if TTS falls back to browser speechSynthesis
+  // Show soft fallback banner (or real runtime error when a voice pack IS installed)
   useEffect(() => {
     if (ttsActiveEngine === 'browser' && speakingMsgId) {
-      setDegradationBanner({ kind: 'tts_browser_fallback' });
+      const hasInstalledVoicePack = Boolean(ttsModelsReady?.kokoro || ttsModelsReady?.piper_fa);
+      if (hasInstalledVoicePack) {
+        setDegradationBanner({
+          kind: 'tts_runtime_error',
+          packInstalled: true,
+          detail: ttsLastError || 'An installed offline neural voice pack failed during synthesis — temporarily using browser speech.',
+        });
+      } else {
+        setDegradationBanner({ kind: 'tts_browser_fallback', packInstalled: false });
+      }
     }
-  }, [ttsActiveEngine, speakingMsgId]);
+  }, [ttsActiveEngine, speakingMsgId, ttsModelsReady, ttsLastError]);
 
   // Report active SSE stream & TTS playback transitions to Tauri power manager
   // so WebView2 TrySuspend() never interrupts live streams or spoken audio.
@@ -1780,6 +1791,7 @@ export default function App() {
           <GracefulDegradationBanner
             kind={degradationBanner.kind}
             detail={degradationBanner.detail}
+            packInstalled={degradationBanner.packInstalled}
             onInstallPack={() => openSettingsAtTab('packs')}
             onDismiss={() => setDegradationBanner(null)}
           />

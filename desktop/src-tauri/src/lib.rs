@@ -628,16 +628,44 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
                 }
                 let handle = app_handle.clone();
                 std::thread::spawn(move || {
+                    struct TrayRestartGuard(Arc<ServiceSupervisor>);
+                    impl Drop for TrayRestartGuard {
+                        fn drop(&mut self) {
+                            self.0.finish_restart();
+                        }
+                    }
+                    let _guard = TrayRestartGuard(Arc::clone(&sup));
+
+                    append_desktop_log(
+                        &sup.opensolen_root(),
+                        "Restart Services requested from system tray.",
+                    );
                     sup.restart_all();
-                    // Wait for backend HMAC health proof to succeed, then reload main window cleanly.
+                    // Wait up to 30s for backend HMAC health proof to succeed, then reload main window cleanly.
+                    let mut ready = false;
                     for _ in 0..60 {
                         if sup.is_backend_ready_now() {
-                            navigate_main_to_backend(&handle, &sup.backend_url());
+                            ready = true;
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(500));
                     }
-                    sup.finish_restart();
+                    if ready {
+                        let backend_url = sup.backend_url();
+                        append_desktop_log(
+                            &sup.opensolen_root(),
+                            &format!(
+                                "Tray Restart Services ready; reloading main window at {backend_url}"
+                            ),
+                        );
+                        std::thread::sleep(Duration::from_millis(250));
+                        navigate_main_to_backend(&handle, &backend_url);
+                    } else {
+                        append_desktop_log(
+                            &sup.opensolen_root(),
+                            "WARN: Tray Restart Services timed out waiting for backend HMAC health proof.",
+                        );
+                    }
                 });
             }
             MENU_AUTOSTART => {

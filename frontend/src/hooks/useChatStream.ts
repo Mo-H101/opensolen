@@ -684,6 +684,7 @@ export function useChatStream({
       );
 
       setIsGenerating(true);
+      setStreamStatus('submitted');
       setStreamingConvId(convId);
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -942,6 +943,7 @@ export function useChatStream({
       );
 
       setIsGenerating(true);
+      setStreamStatus('submitted');
       setStreamingConvId(convId);
       const controller = new AbortController();
       abortControllerRef.current = controller;

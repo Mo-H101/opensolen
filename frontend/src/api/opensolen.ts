@@ -105,6 +105,69 @@ export interface RagSourceCitation {
   chunks: number;
 }
 
+export interface WebSourceCitation {
+  index?: number;
+  title: string;
+  url: string;
+  domain: string;
+  snippet?: string;
+  used?: boolean;
+}
+
+export interface ResearchBudgetSummary {
+  tier: 'focused' | 'comprehensive' | 'exhaustive';
+  label: string;
+  reason: string;
+  target_sources: number;
+  max_waves: number;
+  queries_per_wave: number;
+  max_synthesis_sources: number;
+  max_output_sections: number;
+  active_providers_count: number;
+  has_dedicated_search: boolean;
+  has_paid_byok?: boolean;
+  has_local_model?: boolean;
+  recommended_tier?: 'focused' | 'comprehensive' | 'exhaustive';
+}
+
+export interface ResearchPlanStep {
+  id: string;
+  title: string;
+  queries: string[];
+}
+
+export interface ResearchPlan {
+  plan_id: string;
+  conversation_id?: string | null;
+  original_prompt: string;
+  title: string;
+  overview: string;
+  steps: ResearchPlanStep[];
+  budget: ResearchBudgetSummary;
+  status: 'awaiting_approval' | 'running' | 'completed';
+  created_at?: string;
+}
+
+export interface ResearchReportHeading {
+  id: string;
+  level: number;
+  text: string;
+}
+
+export interface ResearchReport {
+  plan_id?: string | null;
+  title: string;
+  summary: string;
+  markdown: string;
+  used_sources: WebSourceCitation[];
+  browsed_sources: WebSourceCitation[];
+  total_scanned?: number;
+  budget?: ResearchBudgetSummary;
+  completed_at?: string;
+  headings: ResearchReportHeading[];
+  warnings?: string[];
+}
+
 export interface ToolActivityItem {
   id: string;
   name: string;
@@ -262,11 +325,16 @@ export interface BackendMessage {
   incomplete?: boolean;
   incomplete_reason?: string | null;
   resume_available?: boolean;
+  web_sources?: WebSourceCitation[];
+  research_plan?: ResearchPlan | null;
+  research_report?: ResearchReport | null;
+  metadata?: Record<string, unknown>;
 }
 
 export interface ResearchSourceItem {
   index: number;
   title: string;
+  domain?: string;
   url: string;
   snippet?: string;
 }
@@ -277,6 +345,9 @@ export interface ResearchProgressEvent {
   queries: string[];
   sources: ResearchSourceItem[];
   source_count: number;
+  wave?: number;
+  max_waves?: number;
+  scanned_count?: number;
   warnings?: string[];
 }
 
@@ -340,7 +411,7 @@ export interface StreamCallbacks {
     title: string;
     summary: string;
   }) => void;
-  onSources?: (data: { sources: RagSourceCitation[] }) => void;
+  onSources?: (data: { sources: RagSourceCitation[]; web_sources?: WebSourceCitation[] }) => void;
   onMeta?: (data: {
     routed_via?: string | null;
     mode?: string;
@@ -352,6 +423,8 @@ export interface StreamCallbacks {
   onDelta?: (data: { content?: string; reasoning?: string }) => void;
   onPlanUpdate?: (data: { steps: AgentPlanStep[] }) => void;
   onResearchProgress?: (data: ResearchProgressEvent) => void;
+  onResearchPlan?: (data: ResearchPlan) => void;
+  onResearchReport?: (data: ResearchReport) => void;
   onToolApprovalRequired?: (data: ToolApprovalRequest) => void;
   onToolStart?: (data: {
     id: string;
@@ -1105,11 +1178,22 @@ async function consumeSSE(
         }
       );
     } else if (eventName === 'sources') {
-      if (Array.isArray(parsed.sources)) {
-        callbacks.onSources?.({
-          sources: parsed.sources as RagSourceCitation[],
-        });
-      }
+      const ragList = Array.isArray(parsed.sources)
+        ? (parsed.sources as RagSourceCitation[]).filter(
+            (s) => s && typeof (s as unknown as Record<string, unknown>).source_id === 'string'
+          )
+        : [];
+      const webList = Array.isArray(parsed.web_sources)
+        ? (parsed.web_sources as WebSourceCitation[])
+        : Array.isArray(parsed.sources)
+        ? (parsed.sources as unknown as WebSourceCitation[]).filter(
+            (s) => s && typeof s.url === 'string' && !('source_id' in s)
+          )
+        : [];
+      callbacks.onSources?.({
+        sources: ragList,
+        web_sources: webList.length > 0 ? webList : undefined,
+      });
     } else if (eventName === 'meta') {
       callbacks.onMeta?.({
         routed_via: typeof parsed.routed_via === 'string' ? parsed.routed_via : null,
@@ -1132,8 +1216,15 @@ async function consumeSSE(
         queries: Array.isArray(parsed.queries) ? (parsed.queries as string[]) : [],
         sources: Array.isArray(parsed.sources) ? (parsed.sources as ResearchSourceItem[]) : [],
         source_count: typeof parsed.source_count === 'number' ? parsed.source_count : 0,
+        wave: typeof parsed.wave === 'number' ? parsed.wave : undefined,
+        max_waves: typeof parsed.max_waves === 'number' ? parsed.max_waves : undefined,
+        scanned_count: typeof parsed.scanned_count === 'number' ? parsed.scanned_count : undefined,
         warnings: Array.isArray(parsed.warnings) ? (parsed.warnings as string[]) : undefined,
       });
+    } else if (eventName === 'research_plan') {
+      callbacks.onResearchPlan?.(parsed as unknown as ResearchPlan);
+    } else if (eventName === 'research_report') {
+      callbacks.onResearchReport?.(parsed as unknown as ResearchReport);
     } else if (eventName === 'tool_approval_required' || eventName === 'approval_required') {
       callbacks.onToolApprovalRequired?.({
         approval_id: String(parsed.approval_id || ''),
@@ -1450,6 +1541,7 @@ export async function streamChat(
     agent_mode?: boolean;
     web_search?: boolean;
     deep_research?: boolean;
+    deep_research_plan_only?: boolean;
     escalate?: boolean;
     knowledge_source_ids?: string[];
     search_all_documents?: boolean;
@@ -1465,6 +1557,56 @@ export async function streamChat(
     signal,
   });
   await consumeSSE(res, callbacks);
+}
+
+export async function streamExecuteResearchPlan(
+  payload: {
+    conversation_id: string;
+    plan_id: string;
+    message_id?: number | null;
+    steps?: ResearchPlanStep[];
+    additional_instructions?: string;
+    depth_tier?: 'focused' | 'comprehensive' | 'exhaustive';
+    model?: string;
+    escalate?: boolean;
+  },
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await apiFetch('/api/research/execute', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  await consumeSSE(res, callbacks);
+}
+
+export async function exportResearchReport(payload: {
+  title: string;
+  markdown: string;
+  used_sources?: WebSourceCitation[];
+  browsed_sources?: WebSourceCitation[];
+  completed_at?: string;
+  budget?: ResearchBudgetSummary;
+  format: 'md' | 'txt' | 'html';
+  pdf_mode?: boolean;
+}): Promise<{ content: string; filename: string; contentType: string }> {
+  const res = await apiFetch('/api/research/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to export research report (${res.status})`);
+  }
+  const content = await res.text();
+  const fallbackExt = payload.format === 'html' ? 'pdf' : payload.format;
+  const filename =
+    res.headers.get('X-OpenSolen-Export-Filename') ||
+    `opensolen-research-report.${fallbackExt}`;
+  const contentType = res.headers.get('Content-Type') || 'text/plain; charset=utf-8';
+  return { content, filename, contentType };
 }
 
 export async function streamRegenerate(

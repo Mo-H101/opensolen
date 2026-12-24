@@ -1,5 +1,5 @@
 import asyncio
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -201,6 +201,24 @@ async def export_conversation_endpoint(
         content=md_text.encode("utf-8"),
         media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/{conversation_id}/messages/{message_id}/report-export")
+async def export_conversation_message_research_report_endpoint(
+    conversation_id: str,
+    message_id: int,
+    format: Literal["md", "txt", "html"] = Query(default="md"),
+    pdf_mode: bool = Query(default=True),
+):
+    """Export a persisted Deep Research report attached to a conversation message."""
+    from app.api.research import export_saved_research_report_endpoint
+
+    return await export_saved_research_report_endpoint(
+        conversation_id=conversation_id,
+        message_id=message_id,
+        format=format,
+        pdf_mode=pdf_mode,
     )
 
 

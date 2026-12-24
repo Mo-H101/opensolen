@@ -12,6 +12,7 @@ import {
   PersonaItem,
   TaskItem,
   TerminalIsolationStatus,
+  ResearchReport,
   ToolApprovalRequest,
   ToolServerInfo,
   cancelPack,
@@ -114,6 +115,7 @@ import {
 import { copyTextToClipboard } from './utils/clipboard';
 
 const ArtifactPreviewPane = lazy(() => import('./components/ArtifactPreviewPane'));
+const ResearchReportPane = lazy(() => import('./components/ResearchReportPane'));
 const FirstRunWizard = lazy(() => import('./components/FirstRunWizard'));
 const SettingsView = lazy(() => import('./components/SettingsView'));
 
@@ -381,6 +383,20 @@ export default function App() {
     [showToast]
   );
 
+  const [activeResearchReport, setActiveResearchReport] = useState<ResearchReport | null>(null);
+
+  const handleOpenResearchReport = useCallback((report: ResearchReport) => {
+    setActiveArtifact(null);
+    setActiveResearchReport(report);
+  }, []);
+
+  const handleResearchReportReady = useCallback((report: ResearchReport) => {
+    if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+      setActiveArtifact(null);
+      setActiveResearchReport(report);
+    }
+  }, []);
+
   const {
     isGenerating,
     streamStatus,
@@ -399,6 +415,7 @@ export default function App() {
     handleSubmitEditMessage,
     handleContinueMessage,
     handleResumeStream,
+    handleStartResearchPlan,
   } = useChatStream({
     activeConvId,
     activeConversation,
@@ -420,6 +437,7 @@ export default function App() {
     setActiveConvId,
     setNotebooks,
     setMemoryStatus,
+    onResearchReportReady: handleResearchReportReady,
     showToast,
   });
 
@@ -2066,7 +2084,12 @@ export default function App() {
               onContinue={(m) => void handleContinueMessage(m)}
               onFeedback={handleFeedback}
               onApprovalDecision={handleToolApprovalDecision}
-              onPreviewArtifact={setActiveArtifact}
+              onPreviewArtifact={(artifact) => {
+                setActiveResearchReport(null);
+                setActiveArtifact(artifact);
+              }}
+              onStartResearch={(payload) => void handleStartResearchPlan(payload)}
+              onOpenResearchReport={handleOpenResearchReport}
               ttsSupported={ttsSupported}
               speakingMsgId={speakingMsgId}
               ttsLoadingMsgId={ttsLoadingMsgId}
@@ -2074,7 +2097,7 @@ export default function App() {
               onSwitchBranch={(messageId) => void handleSwitchBranch(messageId)}
               notebooks={notebooks}
               onSaveResearchToNotebook={handleSaveResearchToNotebook}
-              artifactOpen={Boolean(activeArtifact)}
+              artifactOpen={Boolean(activeArtifact || activeResearchReport)}
               hasMoreMessages={Boolean(activeConversation.hasMoreMessages)}
               loadingMoreMessages={loadingMoreMessages}
               onLoadEarlierMessages={() => void handleLoadEarlierMessages()}
@@ -2152,6 +2175,24 @@ export default function App() {
             artifact={activeArtifact}
             isDark={isDark}
             onClose={() => setActiveArtifact(null)}
+          />
+        </Suspense>
+      )}
+
+      {activeResearchReport && !activeArtifact && (
+        <Suspense
+          fallback={
+            <aside className="w-full lg:w-[48%] xl:w-[50%] shrink-0 border-s border-[var(--border-subtle)] bg-[var(--bg-l0)] flex items-center justify-center text-xs text-[var(--text-muted)]">
+              Loading research report…
+            </aside>
+          }
+        >
+          <ResearchReportPane
+            report={activeResearchReport}
+            isDark={isDark}
+            onClose={() => setActiveResearchReport(null)}
+            notebooks={notebooks}
+            onSaveResearchToNotebook={handleSaveResearchToNotebook}
           />
         </Suspense>
       )}

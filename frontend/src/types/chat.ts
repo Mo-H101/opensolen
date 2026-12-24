@@ -6,8 +6,11 @@ import {
   ConversationSummary,
   ImageAttachment,
   RagSourceCitation,
+  ResearchPlan,
   ResearchProgressEvent,
+  ResearchReport,
   ToolActivityItem,
+  WebSourceCitation,
 } from '../api/opensolen';
 
 export interface UIMessage {
@@ -28,10 +31,13 @@ export interface UIMessage {
   routingTier?: string | null;
   planSteps?: AgentPlanStep[];
   researchProgress?: ResearchProgressEvent | null;
+  researchPlan?: ResearchPlan | null;
+  researchReport?: ResearchReport | null;
   isDeepResearch?: boolean;
   toolActivities?: ToolActivityItem[];
   memoryUpdates?: Array<{ title: string; summary: string; tool?: string }>;
   sources?: RagSourceCitation[];
+  webSources?: WebSourceCitation[];
   model?: string;
   timestamp: string;
   feedback?: 'up' | 'down' | null;
@@ -268,6 +274,14 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
     } else if (m.role === 'assistant') {
       const parsed = splitThinkingTags(m.content || '');
       const useInherited = (m.branch_count ?? 1) <= 1 && pendingBranchMeta != null;
+      const meta = (m.metadata && typeof m.metadata === 'object' ? m.metadata : {}) as Record<string, unknown>;
+      const webSources = Array.isArray(m.web_sources)
+        ? m.web_sources
+        : Array.isArray(meta.web_sources)
+        ? (meta.web_sources as WebSourceCitation[])
+        : undefined;
+      const researchPlan = (m.research_plan ?? (meta.research_plan as ResearchPlan | undefined) ?? null) as ResearchPlan | null;
+      const researchReport = (m.research_report ?? (meta.research_report as ResearchReport | undefined) ?? null) as ResearchReport | null;
       result.push({
         id: `db-${m.id}`,
         dbId: m.id,
@@ -282,6 +296,10 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
         routedVia: m.routed_via || null,
         planSteps: pendingPlanSteps.length > 0 ? pendingPlanSteps : undefined,
         toolActivities: pendingTools.length > 0 ? pendingTools : undefined,
+        webSources: webSources && webSources.length > 0 ? webSources : undefined,
+        researchPlan,
+        researchReport,
+        isDeepResearch: Boolean(researchPlan || researchReport),
         model: 'OpenSolen',
         timestamp: formatTime(m.created_at),
         feedback: null,

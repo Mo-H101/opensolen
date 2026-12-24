@@ -269,6 +269,12 @@ def _row_to_message(
                     msg["incomplete_reason"] = str(parsed_meta["incomplete_reason"])
                 if "resume_available" in parsed_meta:
                     msg["resume_available"] = bool(parsed_meta["resume_available"])
+                if isinstance(parsed_meta.get("web_sources"), list):
+                    msg["web_sources"] = parsed_meta["web_sources"]
+                if isinstance(parsed_meta.get("research_plan"), dict):
+                    msg["research_plan"] = parsed_meta["research_plan"]
+                if isinstance(parsed_meta.get("research_report"), dict):
+                    msg["research_report"] = parsed_meta["research_report"]
         except Exception:
             pass
     if branch_index is not None:

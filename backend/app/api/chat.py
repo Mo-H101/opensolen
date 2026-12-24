@@ -57,8 +57,11 @@ from app.services.prompt_builder import aformat_multimodal_content, build_messag
 from app.services.redaction import redact_text
 from app.services.research import (
     build_fast_web_search_context,
+    format_web_sources_payload,
+    generate_research_plan,
     run_deep_research_stream,
     run_fast_web_search,
+    strip_redundant_sources_section,
 )
 
 logger = logging.getLogger(__name__)
@@ -185,6 +188,7 @@ class ChatStreamRequest(BaseModel):
     agent_mode: bool = False
     web_search: bool = False
     deep_research: bool = False
+    deep_research_plan_only: bool = False
     escalate: bool = False
     knowledge_source_ids: Optional[list[Union[str, int]]] = Field(default=None, max_length=100)
     search_all_documents: bool = False
@@ -473,6 +477,8 @@ async def chat_stream_endpoint(
                 )
 
             web_search_context = ""
+            structured_web_sources: list[dict[str, Any]] = []
+            generated_research_plan: Optional[dict[str, Any]] = None
             if should_run_web_search:
                 _publish(
                     "status",
@@ -484,6 +490,7 @@ async def chat_stream_endpoint(
                 )
                 try:
                     web_search_sources, _ws_warnings = await run_fast_web_search(message_text)
+                    structured_web_sources = format_web_sources_payload(web_search_sources, used=True)
                     web_search_context = build_fast_web_search_context(
                         message_text, web_search_sources
                     )
@@ -493,7 +500,7 @@ async def chat_stream_endpoint(
                             "stage": "web_search_done",
                             "message": "Searched the web",
                             "auto_web_search": auto_web_search,
-                            "source_count": len(web_search_sources),
+                            "source_count": len(structured_web_sources),
                         },
                     )
                 except Exception:
@@ -512,7 +519,26 @@ async def chat_stream_endpoint(
                 web_search_context=web_search_context,
             )
 
-            if body.deep_research:
+            if body.deep_research and body.deep_research_plan_only:
+                _publish(
+                    "research_progress",
+                    {
+                        "stage": "planning",
+                        "message": "Drafting adaptive research plan…",
+                        "queries": [],
+                        "sources": [],
+                        "source_count": 0,
+                    },
+                )
+                generated_research_plan = await generate_research_plan(
+                    message_text,
+                    conversation_id=conv_id,
+                    model=body.model,
+                    escalate=body.escalate,
+                )
+                outcome.final_text = generated_research_plan["overview"]
+                _publish("research_plan", generated_research_plan)
+            elif body.deep_research:
                 async for event_name, event_data in run_deep_research_stream(
                     topic=message_text,
                     model=body.model,
@@ -557,6 +583,17 @@ async def chat_stream_endpoint(
                     else:
                         _publish(event_name, event_data)
 
+                if structured_web_sources:
+                    if outcome.final_text:
+                        outcome.final_text = strip_redundant_sources_section(outcome.final_text)
+                    _publish(
+                        "sources",
+                        {
+                            "sources": rag_sources or [],
+                            "web_sources": structured_web_sources,
+                        },
+                    )
+
             if not meta_emitted:
                 _publish(
                     "meta",
@@ -593,22 +630,30 @@ async def chat_stream_endpoint(
             finish_generation(conv_id)
             approval_broker.cancel_for_conversation(conv_id)
 
-            msg_metadata: Optional[dict[str, Any]] = None
+            msg_metadata: dict[str, Any] = {}
             if outcome.incomplete:
-                msg_metadata = {
-                    "incomplete": True,
-                    "incomplete_reason": outcome.incomplete_reason or "rate_limit",
-                    "resume_available": True,
-                }
+                msg_metadata.update(
+                    {
+                        "incomplete": True,
+                        "incomplete_reason": outcome.incomplete_reason or "rate_limit",
+                        "resume_available": True,
+                    }
+                )
+            if structured_web_sources:
+                msg_metadata["web_sources"] = structured_web_sources
+                msg_metadata["sources"] = structured_web_sources
+            if generated_research_plan is not None:
+                msg_metadata["research_plan"] = generated_research_plan
+                msg_metadata["status"] = "awaiting_approval"
 
-            if (outcome.final_text or outcome.captured_images or outcome.incomplete) and get_conversation(conv_id) is not None:
+            if (outcome.final_text or outcome.captured_images or outcome.incomplete or generated_research_plan) and get_conversation(conv_id) is not None:
                 assistant_msg_id = add_message(
                     conv_id,
                     body.assistant,
                     "assistant",
                     outcome.final_text,
                     routed_via=outcome.routed_via,
-                    metadata=msg_metadata,
+                    metadata=msg_metadata or None,
                 )
                 if outcome.captured_images:
                     linked_assistant_images = await asyncio.to_thread(
@@ -647,8 +692,8 @@ async def chat_stream_endpoint(
             "conversation_id": conv_id,
             "message_id": assistant_msg_id,
             "routed_via": outcome.routed_via,
-            "mode": resolved_mode,
-            "auto_mode": is_auto_mode,
+            "mode": "research" if body.deep_research else resolved_mode,
+            "auto_mode": False if body.deep_research else is_auto_mode,
             "stopped": outcome.stopped,
             "incomplete": outcome.incomplete,
             "incomplete_reason": outcome.incomplete_reason,
@@ -656,6 +701,8 @@ async def chat_stream_endpoint(
         }
         if linked_assistant_images:
             done_payload["images"] = linked_assistant_images
+        if generated_research_plan is not None:
+            done_payload["research_plan"] = generated_research_plan
         _publish("done", done_payload)
         active_stream_registry.finish_stream(conv_id, cancelled=outcome.stopped)
 

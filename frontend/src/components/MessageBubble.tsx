@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  FileText,
   Flame,
   ImageOff,
   Loader2,
@@ -20,7 +21,14 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { ImageAttachment, NotebookSummary, ToolApprovalRequest, resolveApiUrl } from '../api/opensolen';
+import {
+  ImageAttachment,
+  NotebookSummary,
+  ResearchPlanStep,
+  ResearchReport,
+  ToolApprovalRequest,
+  resolveApiUrl,
+} from '../api/opensolen';
 import {
   DialogBackdrop,
   DialogClose,
@@ -41,6 +49,7 @@ import { AgentPlanCard } from './AgentPlanCard';
 import type { ArtifactPayload } from './ArtifactPreviewPane';
 import { MarkdownMessage } from './MarkdownMessage';
 import { ReasoningBlock } from './ReasoningBlock';
+import { ResearchPlanCard } from './ResearchPlanCard';
 import { ResearchProgressCard } from './ResearchProgressCard';
 import { SourceCitationsPills } from './SourceCitationsPills';
 import { ToolActivityPills } from './ToolActivityPills';
@@ -71,6 +80,14 @@ interface MessageBubbleProps {
   onFeedback: (msgId: string, type: 'up' | 'down') => void;
   onApprovalDecision: (approvalId: string, approved: boolean) => Promise<void>;
   onPreviewArtifact?: (artifact: ArtifactPayload) => void;
+  onStartResearch?: (payload: {
+    planId: string;
+    messageId?: number;
+    steps: ResearchPlanStep[];
+    additionalInstructions: string;
+    depthTier: 'focused' | 'comprehensive' | 'exhaustive';
+  }) => void;
+  onOpenResearchReport?: (report: ResearchReport) => void;
   isSpeaking?: boolean;
   isLoadingSpeech?: boolean;
   ttsSupported?: boolean;
@@ -109,6 +126,8 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onFeedback,
   onApprovalDecision,
   onPreviewArtifact,
+  onStartResearch,
+  onOpenResearchReport,
   isSpeaking = false,
   isLoadingSpeech = false,
   ttsSupported = false,
@@ -446,7 +465,19 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               </span>
             </div>
 
-            <ResearchProgressCard progress={msg.researchProgress} isDark={isDark} />
+            {!msg.researchPlan && !msg.researchReport && (
+              <ResearchProgressCard progress={msg.researchProgress} isDark={isDark} />
+            )}
+
+            {msg.researchPlan && !msg.researchReport && onStartResearch && (
+              <ResearchPlanCard
+                plan={msg.researchPlan}
+                messageDbId={msg.dbId}
+                progress={msg.researchProgress}
+                isGenerating={isGenerating}
+                onStartResearch={onStartResearch}
+              />
+            )}
 
             <AgentPlanCard steps={msg.planSteps} isDark={isDark} />
 
@@ -477,7 +508,51 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               </div>
             )}
 
-            {shouldShowLoadingShimmer({
+            {msg.researchReport ? (
+              <div className="space-y-3">
+                <p className="text-[var(--text-primary)] text-[var(--prose-font-size,15px)] leading-[1.68]">
+                  {msg.researchReport.summary ||
+                    msg.content ||
+                    "I've completed your research. Feel free to ask follow-up questions or request changes."}
+                </p>
+                <div
+                  data-testid="research-report-card"
+                  className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-4 py-3.5 flex items-center justify-between gap-3 hover:border-[var(--border-interactive)] transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] flex items-center justify-center shrink-0">
+                      <FileText className="w-5 h-5 text-[var(--accent-text)]" />
+                    </div>
+                    <div className="min-w-0 text-start">
+                      <div className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                        {msg.researchReport.title}
+                      </div>
+                      <div className="text-xs text-[var(--text-secondary)] mt-0.5">
+                        {msg.timestamp} · {msg.researchReport.used_sources?.length ?? 0} sources used
+                        {(msg.researchReport.total_scanned ?? 0) > (msg.researchReport.used_sources?.length ?? 0) && (
+                          <> · {msg.researchReport.total_scanned} scanned</>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  {onOpenResearchReport && (
+                    <button
+                      type="button"
+                      data-testid="open-research-report-btn"
+                      onClick={() => onOpenResearchReport(msg.researchReport!)}
+                      className="px-4 py-1.5 rounded-full text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 transition-all shrink-0"
+                    >
+                      Open
+                    </button>
+                  )}
+                </div>
+                <SourceCitationsPills
+                  sources={msg.sources}
+                  webSources={msg.webSources || msg.researchReport.used_sources}
+                  isDark={isDark}
+                />
+              </div>
+            ) : msg.researchPlan ? null : shouldShowLoadingShimmer({
               status: streamStatus ?? (isLastStreaming ? 'streaming' : 'idle'),
               latestAssistantContent: msg.content,
               latestAssistantReasoning: msg.reasoning,
@@ -630,7 +705,11 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     })}
                   </div>
                 )}
-                <SourceCitationsPills sources={msg.sources} isDark={isDark} />
+                <SourceCitationsPills
+                  sources={msg.sources}
+                  webSources={msg.webSources}
+                  isDark={isDark}
+                />
               </div>
             )}
 

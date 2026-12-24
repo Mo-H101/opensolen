@@ -3,6 +3,8 @@ import {
   ImageAttachment,
   MemoryStatus,
   NotebookSummary,
+  ResearchPlanStep,
+  ResearchReport,
   ToolActivityItem,
   ToolApprovalRequest,
   fetchConversation,
@@ -16,6 +18,7 @@ import {
   streamChat,
   streamContinueMessage,
   streamEditMessage,
+  streamExecuteResearchPlan,
   streamRegenerate,
 } from '../api/opensolen';
 import type { ChatStreamStatus } from '../utils/chatHelpers';
@@ -64,6 +67,7 @@ interface UseChatStreamOptions {
   setActiveConvId: React.Dispatch<React.SetStateAction<string | null>>;
   setNotebooks: React.Dispatch<React.SetStateAction<NotebookSummary[]>>;
   setMemoryStatus: React.Dispatch<React.SetStateAction<MemoryStatus | null>>;
+  onResearchReportReady?: (report: ResearchReport) => void;
   showToast: (msg: string) => void;
 }
 
@@ -88,6 +92,7 @@ export function useChatStream({
   setActiveConvId,
   setNotebooks,
   setMemoryStatus,
+  onResearchReportReady,
   showToast,
 }: UseChatStreamOptions) {
   const [isGenerating, setIsGenerating] = useState(false);
@@ -252,6 +257,7 @@ export function useChatStream({
             agent_mode: agentMode,
             web_search: webSearch,
             deep_research: deepResearch,
+            deep_research_plan_only: deepResearch,
             escalate,
             knowledge_source_ids: attachedSourceIds.length > 0 ? attachedSourceIds : undefined,
             search_all_documents: searchAllDocs,
@@ -344,14 +350,23 @@ export function useChatStream({
               );
               fetchMemoryStatus().then(setMemoryStatus).catch(() => {});
             },
-            onSources: ({ sources }) => {
+            onSources: ({ sources, web_sources }) => {
               setConversations((prev) =>
                 prev.map((c) =>
                   c.id === resolvedConvId
                     ? {
                         ...c,
                         messages: c.messages.map((m) =>
-                          m.id === assistantMsgId ? { ...m, sources } : m
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                sources: sources && sources.length > 0 ? sources : m.sources,
+                                webSources:
+                                  web_sources && web_sources.length > 0
+                                    ? web_sources
+                                    : m.webSources,
+                              }
+                            : m
                         ),
                       }
                     : c
@@ -410,6 +425,53 @@ export function useChatStream({
                     : c
                 )
               );
+            },
+            onResearchPlan: (plan) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                researchPlan: plan,
+                                researchProgress: null,
+                                content: plan.overview || m.content,
+                                statusLabel: null,
+                                isDeepResearch: true,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onResearchReport: (report) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                researchReport: report,
+                                webSources: report.used_sources || m.webSources,
+                                content: report.summary || m.content,
+                                statusLabel: null,
+                                isDeepResearch: true,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              onResearchReportReady?.(report);
             },
             onToolApprovalRequired: (approval) => {
               setPendingApproval(approval);
@@ -1820,6 +1882,72 @@ export function useChatStream({
                 )
               );
             },
+            onSources: ({ sources, web_sources }) => {
+              ensureAssistantBubble();
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                sources: sources && sources.length > 0 ? sources : m.sources,
+                                webSources:
+                                  web_sources && web_sources.length > 0
+                                    ? web_sources
+                                    : m.webSources,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onResearchProgress: (progress) => {
+              ensureAssistantBubble();
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? { ...m, researchProgress: progress, isDeepResearch: true }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onResearchReport: (report) => {
+              ensureAssistantBubble();
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                researchReport: report,
+                                webSources: report.used_sources || m.webSources,
+                                content: report.summary || m.content,
+                                statusLabel: null,
+                                isDeepResearch: true,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              onResearchReportReady?.(report);
+            },
             onDone: ({
               message_id,
               routed_via,
@@ -1883,7 +2011,141 @@ export function useChatStream({
         abortControllerRef.current = null;
       }
     },
-    [isGenerating, setConversations, setMemoryStatus]
+    [isGenerating, onResearchReportReady, setConversations, setMemoryStatus]
+  );
+
+  const handleStartResearchPlan = useCallback(
+    async (payload: {
+      planId: string;
+      messageId?: number;
+      steps: ResearchPlanStep[];
+      additionalInstructions: string;
+      depthTier: 'focused' | 'comprehensive' | 'exhaustive';
+    }) => {
+      if (!activeConversation || isGenerating) return;
+      const convId = activeConversation.id;
+      const targetMsg = activeConversation.messages.find(
+        (m) =>
+          (payload.messageId != null && m.dbId === payload.messageId) ||
+          m.researchPlan?.plan_id === payload.planId
+      );
+      const targetUiId = targetMsg?.id;
+
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === targetUiId
+                    ? {
+                        ...m,
+                        researchPlan: m.researchPlan
+                          ? { ...m.researchPlan, steps: payload.steps, status: 'running' }
+                          : m.researchPlan,
+                        researchProgress: {
+                          stage: 'searching',
+                          message: 'Starting adaptive multi-wave research…',
+                          queries: [],
+                          sources: [],
+                          source_count: 0,
+                        },
+                      }
+                    : m
+                ),
+              }
+            : c
+        )
+      );
+
+      setIsGenerating(true);
+      setStreamStatus('streaming');
+      setStreamingConvId(convId);
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      try {
+        await streamExecuteResearchPlan(
+          {
+            conversation_id: convId,
+            plan_id: payload.planId,
+            message_id: payload.messageId ?? targetMsg?.dbId ?? null,
+            steps: payload.steps,
+            additional_instructions: payload.additionalInstructions || undefined,
+            depth_tier: payload.depthTier,
+            model: selectedModelId,
+            escalate,
+          },
+          {
+            onResearchProgress: (progress) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId ? { ...m, researchProgress: progress } : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onResearchReport: (report) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? {
+                                ...m,
+                                researchReport: report,
+                                researchPlan: m.researchPlan
+                                  ? { ...m.researchPlan, status: 'completed' }
+                                  : m.researchPlan,
+                                webSources: report.used_sources || m.webSources,
+                                content: report.summary || m.content,
+                                statusLabel: null,
+                                isDeepResearch: true,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              onResearchReportReady?.(report);
+            },
+            onError: (errMsg) => {
+              showToast(`Deep Research failed: ${errMsg}`);
+            },
+          },
+          controller.signal
+        );
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          showToast(
+            err instanceof Error ? err.message : 'Deep Research execution failed'
+          );
+        }
+      } finally {
+        setIsGenerating(false);
+        setStreamStatus('idle');
+        setStreamingConvId(null);
+        abortControllerRef.current = null;
+      }
+    },
+    [
+      activeConversation,
+      escalate,
+      isGenerating,
+      onResearchReportReady,
+      selectedModelId,
+      setConversations,
+      showToast,
+    ]
   );
 
   return {
@@ -1904,5 +2166,6 @@ export function useChatStream({
     handleSubmitEditMessage,
     handleContinueMessage,
     handleResumeStream,
+    handleStartResearchPlan,
   };
 }

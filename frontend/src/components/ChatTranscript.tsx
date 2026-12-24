@@ -2,7 +2,12 @@ import React, { useEffect } from 'react';
 import { useStickToBottom } from 'use-stick-to-bottom';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, Loader2 } from 'lucide-react';
-import { NotebookSummary, ToolApprovalRequest } from '../api/opensolen';
+import {
+  NotebookSummary,
+  ResearchPlanStep,
+  ResearchReport,
+  ToolApprovalRequest,
+} from '../api/opensolen';
 import { UIMessage } from '../types/chat';
 import type { ChatStreamStatus } from '../utils/chatHelpers';
 import type { ArtifactPayload } from './ArtifactPreviewPane';
@@ -31,6 +36,14 @@ interface ChatTranscriptProps {
   onFeedback: (msgId: string, type: 'up' | 'down') => void;
   onApprovalDecision: (approvalId: string, approved: boolean) => Promise<void>;
   onPreviewArtifact?: (artifact: ArtifactPayload) => void;
+  onStartResearch?: (payload: {
+    planId: string;
+    messageId?: number;
+    steps: ResearchPlanStep[];
+    additionalInstructions: string;
+    depthTier: 'focused' | 'comprehensive' | 'exhaustive';
+  }) => void;
+  onOpenResearchReport?: (report: ResearchReport) => void;
   ttsSupported: boolean;
   speakingMsgId: string | null;
   ttsLoadingMsgId: string | null;
@@ -70,6 +83,8 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
   onFeedback,
   onApprovalDecision,
   onPreviewArtifact,
+  onStartResearch,
+  onOpenResearchReport,
   ttsSupported,
   speakingMsgId,
   ttsLoadingMsgId,
@@ -144,6 +159,8 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
         onFeedback={onFeedback}
         onApprovalDecision={onApprovalDecision}
         onPreviewArtifact={onPreviewArtifact}
+        onStartResearch={onStartResearch}
+        onOpenResearchReport={onOpenResearchReport}
         ttsSupported={ttsSupported}
         isSpeaking={speakingMsgId === msg.id}
         isLoadingSpeech={ttsLoadingMsgId === msg.id}

@@ -398,6 +398,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     groq_api_key: string;
     google_api_key: string;
     openrouter_api_key: string;
+    nvidia_api_key: string;
     openai_api_key: string;
     anthropic_api_key: string;
     deepseek_api_key: string;
@@ -416,6 +417,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     groq_api_key: '',
     google_api_key: '',
     openrouter_api_key: '',
+    nvidia_api_key: '',
     openai_api_key: '',
     anthropic_api_key: '',
     deepseek_api_key: '',
@@ -526,6 +528,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       groq_api_key: '',
       google_api_key: '',
       openrouter_api_key: '',
+      nvidia_api_key: '',
       openai_api_key: '',
       anthropic_api_key: '',
       deepseek_api_key: '',
@@ -648,8 +651,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     [onToast]
   );
 
+  const getCustomBaseUrlError = (rawVal: string): string | null => {
+    const trimmed = rawVal.trim();
+    if (!trimmed) return null;
+    if (
+      trimmed.startsWith('nvapi-') ||
+      trimmed.startsWith('AIza') ||
+      trimmed.startsWith('gsk_') ||
+      trimmed.startsWith('sk-')
+    ) {
+      return 'That looks like an API key — paste it into the matching provider key field above (or the Custom API Key field) instead.';
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+        return 'Custom OpenAI-Compatible Base URL must be empty or a valid http:// or https:// URL.';
+      }
+    } catch {
+      return 'Custom OpenAI-Compatible Base URL must be empty or a valid http:// or https:// URL.';
+    }
+    return null;
+  };
+
+  const customBaseUrlError = getCustomBaseUrlError(highImpactDraft.custom_base_url);
+
   // Explicit Save for high-impact fields
   const handleSaveHighImpact = async () => {
+    if (customBaseUrlError) {
+      onToast?.(customBaseUrlError);
+      return;
+    }
     setSavingHighImpact(true);
     try {
       const secrets: Record<string, string> = {};
@@ -657,6 +688,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         'groq_api_key',
         'google_api_key',
         'openrouter_api_key',
+        'nvidia_api_key',
         'openai_api_key',
         'anthropic_api_key',
         'deepseek_api_key',
@@ -725,8 +757,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleSaveAndVerifyProviderKey = async (
-    field: 'groq_api_key' | 'google_api_key' | 'openrouter_api_key',
-    provider: 'groq' | 'google' | 'openrouter',
+    field: 'groq_api_key' | 'google_api_key' | 'openrouter_api_key' | 'nvidia_api_key',
+    provider: 'groq' | 'google' | 'openrouter' | 'nvidia',
     label: string
   ) => {
     const rawKey = (highImpactDraft[field] || '').trim();
@@ -774,7 +806,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleRemoveProviderKey = async (
-    field: 'groq_api_key' | 'google_api_key' | 'openrouter_api_key',
+    field: 'groq_api_key' | 'google_api_key' | 'openrouter_api_key' | 'nvidia_api_key',
     label: string
   ) => {
     setSavingProviderKey((prev) => ({ ...prev, [field]: true }));
@@ -1481,6 +1513,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         {(
                           [
                             ['groq_api_key', 'groq', 'GroqCloud', 'gsk_...'],
+                            ['nvidia_api_key', 'nvidia', 'NVIDIA NIM', 'nvapi-...'],
                             ['google_api_key', 'google', 'Google AI Studio', 'AIza...'],
                             ['openrouter_api_key', 'openrouter', 'OpenRouter', 'sk-or-...'],
                           ] as const
@@ -1645,9 +1678,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               type="url"
                               value={highImpactDraft.custom_base_url}
                               onChange={(e) => updateHighImpactField('custom_base_url', e.target.value)}
-                              placeholder="Enter OpenAI-compatible base URL"
-                              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                              aria-invalid={Boolean(customBaseUrlError)}
+                              placeholder="https://api.example.com/v1"
+                              className={`w-full rounded-xl border bg-[var(--bg-l2)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] ${
+                                customBaseUrlError ? 'border-[var(--danger)]' : 'border-[var(--border-subtle)]'
+                              }`}
                             />
+                            {customBaseUrlError && (
+                              <div
+                                role="alert"
+                                data-testid="custom-base-url-error"
+                                className="text-[11px] text-[var(--danger)]"
+                              >
+                                {customBaseUrlError}
+                              </div>
+                            )}
                           </div>
                         </div>
                       </div>

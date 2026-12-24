@@ -223,8 +223,20 @@ fn open_folder_in_explorer(dir: &std::path::Path) {
 
 fn navigate_main_to_backend(app: &AppHandle, backend_url: &str) {
     if let Some(win) = app.get_webview_window("main") {
-        if let Ok(url) = Url::parse(backend_url) {
-            let _ = win.navigate(url);
+        if let Ok(target) = Url::parse(backend_url) {
+            let same_origin = win.url().ok().map_or(false, |cur| {
+                cur.scheme() == target.scheme()
+                    && cur.host_str() == target.host_str()
+                    && cur.port_or_known_default() == target.port_or_known_default()
+            });
+            if same_origin {
+                // WebView2 treats navigate() to the identical URL as a no-op; force a real reload.
+                if win.eval("window.location.reload()").is_err() {
+                    let _ = win.navigate(target);
+                }
+            } else {
+                let _ = win.navigate(target);
+            }
         }
     }
 }
@@ -336,7 +348,7 @@ async fn restart_services(
     }
 
     let sup_for_restart = Arc::clone(&sup);
-    let join_res = tauri::async_runtime::spawn_blocking(move || {
+    let restart_fut = tauri::async_runtime::spawn_blocking(move || {
         struct RestartGuard(Arc<ServiceSupervisor>);
         impl Drop for RestartGuard {
             fn drop(&mut self) {
@@ -347,9 +359,9 @@ async fn restart_services(
 
         sup_for_restart.restart_all();
 
-        // Wait up to 30s for the newly launched backend to pass HMAC health verification.
+        // Wait up to 25s for the newly launched backend to pass HMAC health verification.
         let mut ready = false;
-        for _ in 0..60 {
+        for _ in 0..50 {
             if sup_for_restart.is_backend_ready_now() {
                 ready = true;
                 break;
@@ -357,14 +369,21 @@ async fn restart_services(
             std::thread::sleep(Duration::from_millis(500));
         }
         (ready, sup_for_restart.backend_url())
-    })
-    .await;
+    });
 
-    let (backend_ready, backend_url) = match join_res {
-        Ok(pair) => pair,
-        Err(err) => {
+    let timed_res = tokio::time::timeout(Duration::from_secs(35), restart_fut).await;
+    let (backend_ready, backend_url) = match timed_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
             sup.finish_restart();
             return Err(format!("Failed to restart services: {err}"));
+        }
+        Err(_) => {
+            sup.finish_restart();
+            return Err(
+                "Restart timed out after 35 seconds. Open Logs Folder to inspect backend/router status."
+                    .to_string(),
+            );
         }
     };
 

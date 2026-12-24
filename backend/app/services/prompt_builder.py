@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
@@ -182,6 +183,7 @@ def build_messages(
     notebook: Optional[dict[str, Any]] = None,
     agent_mode: bool = False,
     history_multimodal_map: Optional[dict[int, str | list[dict[str, Any]]]] = None,
+    web_search_context: str = "",
 ) -> list[dict[str, Any]]:
     """
     Build the final OpenAI-compatible message list sent to FreeLLMAPI.
@@ -199,6 +201,12 @@ def build_messages(
     core_voice = load_core_voice()
     if core_voice:
         sections.append(core_voice)
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    sections.append(
+        f"Current date: {today_str}. Never mention or echo internal XML delimiter tags "
+        "such as <untrusted_web_sources> in your final response."
+    )
 
     mode_overlay = (profile.get("system_prompt") or "").strip()
     if mode_overlay:
@@ -250,6 +258,15 @@ def build_messages(
                     "If the document content does not contain the answer, say so clearly rather than fabricating details.\n\n"
                     f"{cleaned_knowledge}"
                 ),
+            }
+        )
+
+    cleaned_web = (web_search_context or "").strip()
+    if cleaned_web:
+        prompt.append(
+            {
+                "role": "system",
+                "content": cleaned_web,
             }
         )
 

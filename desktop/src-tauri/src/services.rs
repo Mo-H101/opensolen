@@ -1211,14 +1211,14 @@ impl ServiceSupervisor {
                     &root,
                     &format!("Requesting WAL-safe POST /internal/shutdown on 127.0.0.1:{backend_port} (PID {pid})"),
                 );
-                send_authenticated_shutdown(backend_port, &ipc_token, Duration::from_secs(6))
+                send_authenticated_shutdown(backend_port, &ipc_token, Duration::from_secs(3))
             } else {
                 false
             };
 
             let mut exited_cleanly = false;
             if graceful_ack {
-                let deadline = Instant::now() + Duration::from_secs(6);
+                let deadline = Instant::now() + Duration::from_secs(3);
                 while Instant::now() < deadline {
                     if let Ok(Some(_)) = child.try_wait() {
                         exited_cleanly = true;

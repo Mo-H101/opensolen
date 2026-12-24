@@ -209,7 +209,8 @@ export default function App() {
   const [assistants, setAssistants] = useState<AssistantProfile[]>(DEFAULT_ASSISTANTS);
   const [selectedAssistant, setSelectedAssistant] = useState<string>('auto');
   const [agentMode, setAgentMode] = useState(false);
-  const [deepResearch, setDeepResearch] = useState<boolean>(Boolean(stickyPrefs.webSearch));
+  const [webSearch, setWebSearch] = useState<boolean>(Boolean(stickyPrefs.webSearch));
+  const [deepResearch, setDeepResearch] = useState<boolean>(false);
   const [deepThink, setDeepThink] = useState(false);
   const [escalate, setEscalate] = useState(false);
   const [input, setInput] = useState<string>(() => getDraftForConversation(null));
@@ -395,6 +396,7 @@ export default function App() {
     selectedAssistant,
     deepThink,
     agentMode,
+    webSearch,
     deepResearch,
     escalate,
     attachedSourceIds,
@@ -666,12 +668,16 @@ export default function App() {
     saveStickyComposerPrefs({ selectedModelId: modelId });
   }, []);
 
-  const handleToggleDeepResearch = useCallback(() => {
-    setDeepResearch((prev) => {
+  const handleToggleWebSearch = useCallback(() => {
+    setWebSearch((prev) => {
       const next = !prev;
       saveStickyComposerPrefs({ webSearch: next });
       return next;
     });
+  }, []);
+
+  const handleToggleDeepResearch = useCallback(() => {
+    setDeepResearch((prev) => !prev);
   }, []);
 
   // Persist unsent composer drafts per conversation ID
@@ -1726,14 +1732,16 @@ export default function App() {
             onDismiss={() => setDegradationBanner(null)}
           />
         )}
-        {terminalStatus?.recovery_required && !dismissedTerminalRecovery && (
-          <TerminalRecoveryCard
-            configuredMode={terminalStatus.configured_mode}
-            reason={terminalStatus.reason}
-            onOpenConnectorsSettings={() => openSettingsAtTab('connectors')}
-            onDismiss={() => setDismissedTerminalRecovery(true)}
-          />
-        )}
+        {terminalStatus?.recovery_required &&
+          !dismissedTerminalRecovery &&
+          Boolean(activeConversation && activeConversation.messages.length > 0) && (
+            <TerminalRecoveryCard
+              configuredMode={terminalStatus.configured_mode}
+              reason={terminalStatus.reason}
+              onOpenConnectorsSettings={() => openSettingsAtTab('connectors')}
+              onDismiss={() => setDismissedTerminalRecovery(true)}
+            />
+          )}
 
         {/* Calm Dual-State OpenChat Canvas vs Active Virtualized Transcript */}
         {!activeConversation || activeConversation.messages.length === 0 ? (
@@ -1803,6 +1811,8 @@ export default function App() {
                   uploadingKnowledge={uploadingKnowledge}
                   agentMode={agentMode}
                   onToggleAgentMode={() => setAgentMode((prev) => !prev)}
+                  webSearch={webSearch}
+                  onToggleWebSearch={handleToggleWebSearch}
                   deepResearch={deepResearch}
                   onToggleDeepResearch={handleToggleDeepResearch}
                   deepThink={deepThink}
@@ -1886,6 +1896,8 @@ export default function App() {
               uploadingKnowledge={uploadingKnowledge}
               agentMode={agentMode}
               onToggleAgentMode={() => setAgentMode((prev) => !prev)}
+              webSearch={webSearch}
+              onToggleWebSearch={handleToggleWebSearch}
               deepResearch={deepResearch}
               onToggleDeepResearch={handleToggleDeepResearch}
               deepThink={deepThink}

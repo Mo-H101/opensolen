@@ -35,7 +35,11 @@ import httpx
 from app.core.config import settings
 from app.core.redaction import secret_redactor
 from app.services.mode_router import resolve_quick_model
-from app.services.settings_store import SECRET_FIELD_TO_VAULT_KEY, settings_store
+from app.services.settings_store import (
+    SECRET_FIELD_TO_VAULT_KEY,
+    settings_store,
+    validate_custom_base_url,
+)
 from app.services.terminal_tool import build_sanitized_env
 
 logger = logging.getLogger("opensolen.onboarding")
@@ -66,6 +70,13 @@ PROVIDER_PRIVACY_DISCLOSURES: dict[str, dict[str, Any]] = {
         "trains_on_free_tier": True,
         "summary": "OpenRouter :free endpoints require enabling free-model prompt logging/publication in OpenRouter Privacy Settings.",
         "privacy_settings_url": OPENROUTER_PRIVACY_SETTINGS_URL,
+    },
+    "nvidia": {
+        "provider": "nvidia",
+        "label": "NVIDIA NIM (Free Tier)",
+        "data_locality": "cloud",
+        "trains_on_free_tier": False,
+        "summary": "Prompts are sent to NVIDIA NIM API endpoints (integrate.api.nvidia.com). Review NVIDIA NIM terms in your account console.",
     },
     "local": {
         "provider": "local",
@@ -105,9 +116,10 @@ PROVIDER_PRIVACY_DISCLOSURES: dict[str, dict[str, Any]] = {
 }
 
 PROVIDER_DEFAULT_MODELS: dict[str, str] = {
-    "groq": "groq/llama-3.3-70b-versatile",
-    "google": "gemini/gemini-2.5-flash",
-    "openrouter": "openrouter/google/gemini-2.0-flash-exp:free",
+    "groq": "auto",
+    "google": "auto",
+    "openrouter": "auto",
+    "nvidia": "auto",
     "openai": "gpt-4o-mini",
     "anthropic": "claude-3-5-sonnet-latest",
     "deepseek": "deepseek/deepseek-chat",
@@ -130,6 +142,8 @@ def detect_provider_from_key(api_key: str, explicit_provider: Optional[str] = No
         return "google"
     if cleaned_key.startswith("sk-or-"):
         return "openrouter"
+    if cleaned_key.startswith("nvapi-"):
+        return "nvidia"
     if cleaned_key.startswith("sk-ant-"):
         return "anthropic"
     if cleaned_key.startswith("sk-"):
@@ -476,6 +490,35 @@ async def validate_provider_key(
                 "privacy_disclosure": disclosure,
             }
 
+        if detected_provider == "nvidia":
+            resp = await client.get(
+                "https://integrate.api.nvidia.com/v1/models",
+                headers={"Authorization": f"Bearer {cleaned_key}"},
+            )
+            if resp.status_code >= 400:
+                return {
+                    "valid": False,
+                    "provider": "nvidia",
+                    "models": [],
+                    "policy_blocked": False,
+                    "message": secret_redactor.redact_provider_error(cleaned_key, resp.status_code, resp.text),
+                    "privacy_disclosure": disclosure,
+                }
+            data = resp.json()
+            models = [
+                f"nvidia/{m['id']}"
+                for m in (data.get("data") or [])
+                if isinstance(m, dict) and m.get("id")
+            ]
+            return {
+                "valid": True,
+                "provider": "nvidia",
+                "models": models[:25],
+                "policy_blocked": False,
+                "message": "NVIDIA NIM API key verified.",
+                "privacy_disclosure": disclosure,
+            }
+
         if detected_provider == "anthropic":
             resp = await client.get(
                 "https://api.anthropic.com/v1/models",
@@ -665,7 +708,7 @@ async def complete_onboarding(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("workspace_dir"):
         patch["general"]["workspace_dir"] = str(payload["workspace_dir"]).strip()
     if payload.get("custom_base_url"):
-        patch["models"]["custom_base_url"] = str(payload["custom_base_url"]).strip()
+        patch["models"]["custom_base_url"] = validate_custom_base_url(payload["custom_base_url"])
     if payload.get("custom_provider_name"):
         patch["models"]["custom_provider_name"] = str(payload["custom_provider_name"]).strip()
     if secrets_patch:

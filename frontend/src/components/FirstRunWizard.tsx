@@ -79,6 +79,7 @@ function formatBytes(bytes: number): string {
 function detectKeyProviderClient(key: string): string {
   const k = key.trim();
   if (k.startsWith('gsk_')) return 'groq';
+  if (k.startsWith('nvapi-')) return 'nvidia';
   if (k.startsWith('AIza')) return 'google';
   if (k.startsWith('sk-or-')) return 'openrouter';
   if (k.startsWith('sk-ant-')) return 'anthropic';
@@ -92,6 +93,9 @@ function getLocalDisclosure(path: OnboardingPath, detectedProvider: string): str
   }
   if (detectedProvider === 'groq') {
     return 'GroqCloud Free Tier: Prompts are sent to GroqCloud API endpoints. Review Groq API retention terms in your console.';
+  }
+  if (detectedProvider === 'nvidia') {
+    return 'NVIDIA NIM Free Tier: Prompts are sent to NVIDIA NIM API endpoints (integrate.api.nvidia.com). Review NVIDIA NIM terms in your console.';
   }
   if (detectedProvider === 'google') {
     return 'Google AI Studio Free Tier: Free-tier prompts may be used by Google to improve products unless upgraded to a paid billing tier.';
@@ -466,7 +470,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                         </span>
                       </div>
                       <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
-                        Paste a free API key from Groq, Google AI Studio, or OpenRouter. {BRAND.display_name} auto-detects the provider.
+                        Paste a free API key from Groq, NVIDIA NIM, Google AI Studio, or OpenRouter. {BRAND.display_name} auto-detects the provider.
                       </p>
                     </div>
                   </div>
@@ -481,6 +485,15 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                           className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--accent-text)] hover:border-[var(--border-interactive)]"
                         >
                           <span>Get Groq Key (gsk_)</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <a
+                          href="https://build.nvidia.com"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--accent-text)] hover:border-[var(--border-interactive)]"
+                        >
+                          <span>Get NVIDIA NIM Key (nvapi-)</span>
                           <ExternalLink className="w-3 h-3" />
                         </a>
                         <a
@@ -517,7 +530,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                               type="password"
                               value={freeApiKey}
                               onChange={(e) => setFreeApiKey(e.target.value)}
-                              placeholder="Paste gsk_..., AIza..., or sk-or-..."
+                              placeholder="Paste gsk_..., nvapi-..., AIza..., or sk-or-..."
                               className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
                             />
                           </div>

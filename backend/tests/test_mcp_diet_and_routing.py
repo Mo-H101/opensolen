@@ -159,7 +159,19 @@ def test_coerce_tool_arguments_drops_unknown_coerces_types_and_sanitizes_filenam
     assert coerced_bad["fullPage"] is False
 
 
-def test_live_catalog_routing_filters_stale_models_and_preserves_empty_cache():
+def test_live_catalog_routing_filters_stale_models_and_preserves_empty_cache(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(
+        settings,
+        "model_route_general",
+        "groq/llama-3.1-8b-instant,gemini/gemini-2.0-flash,auto",
+    )
+    monkeypatch.setattr(
+        settings,
+        "model_route_coding",
+        "deepseek/deepseek-chat,groq/llama-3.3-70b-versatile,gemini/gemini-2.5-flash,auto",
+    )
     # Empty cache (offline tests) preserves configured candidates untouched
     freellmapi_client.reset_model_catalog_cache()
     offline_decision = resolve_model_for_mode("general")

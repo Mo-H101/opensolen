@@ -39,7 +39,7 @@ from app.services.generation.generation_manager import (
 )
 from app.services.knowledge.rag import abuild_rag_context
 from app.services.knowledge.repository import list_sources_by_notebook
-from app.services.llm.freellmapi_client import FreeLLMAPIError
+from app.services.llm.freellmapi_client import FreeLLMAPIError, freellmapi_client
 from app.services.mcp.manager import mcp_manager
 from app.services.mcp.policy import approval_broker
 from app.services.mode_router import resolve_model_for_mode
@@ -47,7 +47,11 @@ from app.services.notebooks import get_notebook
 from app.services.profiles import resolve_mode_and_profile
 from app.services.prompt_builder import aformat_multimodal_content, build_messages
 from app.services.redaction import redact_text
-from app.services.research import run_deep_research_stream
+from app.services.research import (
+    build_fast_web_search_context,
+    run_deep_research_stream,
+    run_fast_web_search,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -91,6 +95,7 @@ class ChatStreamRequest(BaseModel):
     assistant: str = Field(default="auto", max_length=40)
     deep_think: bool = False
     agent_mode: bool = False
+    web_search: bool = False
     deep_research: bool = False
     escalate: bool = False
     knowledge_source_ids: Optional[list[Union[str, int]]] = Field(default=None, max_length=100)
@@ -283,6 +288,15 @@ async def chat_stream_endpoint(
         has_attachments=has_attachments,
     )
 
+    web_search_context = ""
+    web_search_sources: list[dict[str, Any]] = []
+    if body.web_search and not body.deep_research and message_text.strip():
+        try:
+            web_search_sources, _ws_warnings = await run_fast_web_search(message_text)
+            web_search_context = build_fast_web_search_context(message_text, web_search_sources)
+        except Exception:
+            logger.exception("Fast web search failed; proceeding with normal chat.")
+
     prompt = build_messages(
         messages=prior_history,
         message=current_message_payload,
@@ -293,7 +307,9 @@ async def chat_stream_endpoint(
         notebook=notebook,
         agent_mode=body.agent_mode,
         history_multimodal_map=history_multimodal_map,
+        web_search_context=web_search_context,
     )
+    live_models = await freellmapi_client.aget_cached_model_ids(refresh_if_stale=True)
     routing_decision = resolve_model_for_mode(
         resolved_mode,
         explicit_model=body.model,
@@ -301,6 +317,7 @@ async def chat_stream_endpoint(
         agent_mode=body.agent_mode,
         escalate=body.escalate,
         has_images=has_images,
+        available_models=live_models or None,
     )
     selected_model = routing_decision["model"]
     model_candidates = routing_decision["candidates"]

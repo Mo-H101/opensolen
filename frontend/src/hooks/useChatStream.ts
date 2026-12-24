@@ -49,6 +49,7 @@ interface UseChatStreamOptions {
   selectedAssistant: string;
   deepThink: boolean;
   agentMode: boolean;
+  webSearch?: boolean;
   deepResearch?: boolean;
   escalate: boolean;
   attachedSourceIds: string[];
@@ -72,6 +73,7 @@ export function useChatStream({
   selectedAssistant,
   deepThink,
   agentMode,
+  webSearch = false,
   deepResearch = false,
   escalate,
   attachedSourceIds,
@@ -243,6 +245,7 @@ export function useChatStream({
             assistant: selectedAssistant,
             deep_think: deepThink,
             agent_mode: agentMode,
+            web_search: webSearch,
             deep_research: deepResearch,
             escalate,
             knowledge_source_ids: attachedSourceIds.length > 0 ? attachedSourceIds : undefined,

@@ -240,12 +240,95 @@ def _summarize_tool_output(output: str, max_len: int = 240) -> str:
     return compact[: max_len - 3].rstrip() + "..."
 
 
+_INTERNAL_XML_TAG_RE = re.compile(r"</?(?:untrusted_web_sources|untrusted_tool_output)[^>]*>", re.IGNORECASE)
+AGENT_MODE_MAX_HISTORY_TOKENS = 8000
+PRIOR_MESSAGE_MAX_CHARS = 2400
+
+
 def _bound_tool_output(output: str, max_chars: int = MAX_TOOL_OUTPUT_CHARS) -> str:
     text = str(output or "")
     if len(text) <= max_chars:
         return text
     omitted = len(text) - max_chars
     return f"{text[:max_chars]}\n[... truncated {omitted} characters to protect context window ...]"
+
+
+def _compact_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
+    """Compact OpenAI function tool schema descriptions to stay within free-tier TPM limits."""
+    if not isinstance(tool, dict) or tool.get("type") != "function":
+        return tool
+    fn = tool.get("function")
+    if not isinstance(fn, dict):
+        return tool
+    compact_fn: dict[str, Any] = {"name": fn.get("name", "")}
+    desc = " ".join(str(fn.get("description") or "").split()).strip()
+    if desc:
+        compact_fn["description"] = desc[:140].rstrip() + ("..." if len(desc) > 140 else "")
+    params = fn.get("parameters")
+    if isinstance(params, dict):
+        compact_params: dict[str, Any] = {"type": params.get("type", "object")}
+        props = params.get("properties")
+        if isinstance(props, dict):
+            compact_props: dict[str, Any] = {}
+            for pname, pspec in props.items():
+                if not isinstance(pspec, dict):
+                    compact_props[pname] = pspec
+                    continue
+                cp: dict[str, Any] = {}
+                for keep_k in ("type", "enum", "items"):
+                    if keep_k in pspec:
+                        cp[keep_k] = pspec[keep_k]
+                pdesc = " ".join(str(pspec.get("description") or "").split()).strip()
+                if pdesc:
+                    cp["description"] = pdesc[:80].rstrip() + ("..." if len(pdesc) > 80 else "")
+                compact_props[pname] = cp
+            compact_params["properties"] = compact_props
+        if params.get("required"):
+            compact_params["required"] = list(params["required"])
+        compact_fn["parameters"] = compact_params
+    return {"type": "function", "function": compact_fn}
+
+
+def _compact_tool_schemas(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [_compact_tool_schema(t) for t in tools]
+
+
+def _truncate_oversized_history_messages(
+    messages: list[dict[str, Any]],
+    *,
+    max_prior_chars: int = PRIOR_MESSAGE_MAX_CHARS,
+) -> list[dict[str, Any]]:
+    """
+    Truncate huge prior assistant/tool messages (such as prior Deep Research reports)
+    in conversation history so follow-up turns never exceed free-tier request-size limits.
+    Always preserves leading system messages and the latest user message verbatim.
+    """
+    if len(messages) <= 2:
+        return list(messages)
+    last_user_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx].get("role") == "user":
+            last_user_idx = idx
+            break
+    out: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        role = str(msg.get("role") or "")
+        content = msg.get("content")
+        if (
+            role in ("assistant", "tool")
+            and idx != last_user_idx
+            and isinstance(content, str)
+            and len(content) > max_prior_chars
+        ):
+            omitted = len(content) - max_prior_chars
+            trimmed = (
+                content[:max_prior_chars].rstrip()
+                + f"\n[... earlier message condensed by {omitted} chars to fit context limits ...]"
+            )
+            out.append({**msg, "content": trimmed})
+        else:
+            out.append(msg)
+    return out
 
 
 def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
@@ -433,10 +516,17 @@ async def run_agentic_stream(
     candidates = list(model_candidates) if model_candidates else [model]
     active_model = candidates[0]
 
+    bounded_prompt = _truncate_oversized_history_messages(prompt_messages)
+    history_budget = (
+        min(int(settings.context_max_tokens), AGENT_MODE_MAX_HISTORY_TOKENS)
+        if agent_mode
+        else int(settings.context_max_tokens)
+    )
     working_messages = await compact_chat_history(
-        prompt_messages,
+        bounded_prompt,
         conversation_id=conversation_id,
         model=active_model,
+        max_tokens=history_budget,
     )
     if "get_openai_tools" in mcp_manager.__dict__:
         active_tools = list(mcp_manager.get_openai_tools())
@@ -458,6 +548,8 @@ async def run_agentic_stream(
         active_tools.append(OPENSOLEN_UPDATE_PLAN_TOOL_SCHEMA)
     if settings.terminal_tool_enabled:
         active_tools.append(OPENSOLEN_RUN_COMMAND_TOOL_SCHEMA)
+    if agent_mode and active_tools:
+        active_tools = _compact_tool_schemas(active_tools)
     max_rounds = max(
         1,
         int(settings.agent_max_rounds if agent_mode else settings.mcp_tool_max_rounds),
@@ -495,7 +587,7 @@ async def run_agentic_stream(
                 outcome.routed_via = chunk.get("routed_via")
                 yield ("meta", {"routed_via": outcome.routed_via})
             elif chunk_type == "delta":
-                content = chunk.get("content") or ""
+                content = _INTERNAL_XML_TAG_RE.sub("", chunk.get("content") or "")
                 reasoning = chunk.get("reasoning")
                 delta_tool_calls = chunk.get("tool_calls")
                 raw_chunk = chunk.get("chunk") or {}

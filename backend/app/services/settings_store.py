@@ -21,6 +21,7 @@ import platform
 import sys
 import threading
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -54,6 +55,7 @@ SECRET_FIELD_TO_VAULT_KEY: dict[str, str] = {
     "groq_api_key": "GROQ_API_KEY",
     "google_api_key": "GOOGLE_API_KEY",
     "openrouter_api_key": "OPENROUTER_API_KEY",
+    "nvidia_api_key": "NVIDIA_API_KEY",
     "openai_api_key": "OPENAI_API_KEY",
     "anthropic_api_key": "ANTHROPIC_API_KEY",
     "deepseek_api_key": "DEEPSEEK_API_KEY",
@@ -63,6 +65,35 @@ SECRET_FIELD_TO_VAULT_KEY: dict[str, str] = {
     "brave_api_key": "BRAVE_API_KEY",
     "remote_passphrase": "OPENSOLEN_ACCESS_PASSPHRASE_HASH",
 }
+
+_API_KEY_PREFIXES: tuple[str, ...] = (
+    "nvapi-",
+    "AIza",
+    "gsk_",
+    "sk-or-",
+    "sk-ant-",
+    "sk-",
+)
+
+API_KEY_IN_URL_HINT = (
+    "That looks like an API key — paste it into the matching provider key field "
+    "above (or the Custom API Key field) instead."
+)
+
+
+def validate_custom_base_url(value: Any) -> str:
+    """Validate Custom OpenAI-Compatible Base URL (empty or http(s)://host, rejecting API keys)."""
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return ""
+    if any(cleaned.startswith(prefix) for prefix in _API_KEY_PREFIXES):
+        raise ValueError(API_KEY_IN_URL_HINT)
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not (parsed.hostname or "").strip():
+        raise ValueError(
+            "Custom OpenAI-Compatible Base URL must be empty or a valid http:// or https:// URL."
+        )
+    return cleaned
 
 # Changes to these dotted paths or secret fields require a backend/router service restart
 RESTART_REQUIRED_PATHS: dict[str, str] = {
@@ -80,6 +111,7 @@ RESTART_REQUIRED_SECRETS: dict[str, str] = {
     "groq_api_key": "Groq API key updated in vault (router restart required to pick up new key).",
     "google_api_key": "Google AI Studio API key updated in vault (router restart required).",
     "openrouter_api_key": "OpenRouter API key updated in vault (router restart required).",
+    "nvidia_api_key": "NVIDIA NIM API key updated in vault (router restart required).",
     "openai_api_key": "OpenAI API key updated in vault (router restart required).",
     "anthropic_api_key": "Anthropic API key updated in vault (router restart required).",
     "deepseek_api_key": "DeepSeek API key updated in vault (router restart required).",
@@ -363,9 +395,27 @@ class SettingsStore:
 
         # 2. Merge & validate non-secret preferences into settings.json
         non_secret_patch = _strip_secret_keys_from_dict(patch)
+        # Support top-level or nested `custom_openai_base_url` alias and validate strictly
+        if "custom_openai_base_url" in non_secret_patch:
+            alias_val = non_secret_patch.pop("custom_openai_base_url")
+            models_patch = dict(non_secret_patch.get("models") or {}) if isinstance(non_secret_patch.get("models"), dict) else {}
+            models_patch["custom_base_url"] = alias_val
+            non_secret_patch["models"] = models_patch
+        if isinstance(non_secret_patch.get("models"), dict):
+            models_patch = non_secret_patch["models"]
+            if "custom_openai_base_url" in models_patch:
+                models_patch["custom_base_url"] = models_patch.pop("custom_openai_base_url")
+            if "custom_base_url" in models_patch:
+                models_patch["custom_base_url"] = validate_custom_base_url(
+                    models_patch.get("custom_base_url")
+                )
         with self._lock:
             current = self.load_raw()
             updated = _deep_merge(current, non_secret_patch)
+            if isinstance(updated.get("models"), dict) and "custom_base_url" in updated["models"]:
+                updated["models"]["custom_base_url"] = validate_custom_base_url(
+                    updated["models"].get("custom_base_url")
+                )
 
             # Sync catalog_sync_disabled across privacy & about tabs
             if "about" in non_secret_patch and isinstance(non_secret_patch["about"], dict):

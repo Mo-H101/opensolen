@@ -209,15 +209,52 @@ class FreeLLMAPIClient:
             return None, err_obj.strip()
         return None, None
 
+    @staticmethod
+    def _is_stale_model_error(status_code: int, body: str) -> bool:
+        lower = (body or "").lower()
+        return status_code in (400, 404, 502, 503) and any(
+            marker in lower
+            for marker in (
+                "model not found",
+                "removed upstream",
+                "catalog entry looks stale",
+                "model_not_found",
+                "does not exist",
+                "no healthy provider for model",
+            )
+        )
+
+    @staticmethod
+    def _is_rate_limit_or_cooldown_error(status_code: int, body: str) -> bool:
+        lower = (body or "").lower()
+        return status_code == 429 or any(
+            marker in lower
+            for marker in (
+                "paused by provider free limits",
+                "rate limit",
+                "too many requests",
+                "tokens per minute",
+                "cooldown",
+                "free limits",
+            )
+        )
+
     def _safe_error(self, status_code: int, body: str) -> str:
         code, parsed_msg = self._parse_router_error_payload(body)
         if code == "no_providers_configured":
             return (
                 "No AI provider key is active in Model Router yet. "
                 "Open Settings -> AI Models & Providers to save and verify a Groq, "
-                "Google AI Studio, or OpenRouter API key."
+                "NVIDIA NIM, Google AI Studio, or OpenRouter API key."
             )
         effective_body = parsed_msg if parsed_msg else body
+        if self._is_rate_limit_or_cooldown_error(status_code, effective_body):
+            return (
+                "Your active free-tier provider hit a temporary rate limit / cooldown. "
+                "Wait a moment and retry, or add a second free provider key (such as "
+                "NVIDIA NIM, Google AI Studio, or OpenRouter) in Settings -> AI Models & Providers "
+                "for automatic failover."
+            )
         return redact_provider_error(
             self._effective_api_key() or None,
             status_code,
@@ -328,6 +365,18 @@ class FreeLLMAPIClient:
                             headers=self._headers(include_content_type=True),
                             json=request_payload,
                         )
+            if (
+                response.status_code >= 400
+                and str(request_payload.get("model") or "").strip().lower() != "auto"
+                and self._is_stale_model_error(response.status_code, response.text)
+            ):
+                self.reset_model_catalog_cache()
+                request_payload = {**request_payload, "model": "auto"}
+                response = await client.post(
+                    url,
+                    headers=self._headers(include_content_type=True),
+                    json=request_payload,
+                )
         except httpx.TimeoutException as exc:
             raise FreeLLMAPITimeout("Model Router request timed out.") from exc
         except httpx.HTTPError as exc:
@@ -381,6 +430,14 @@ class FreeLLMAPIClient:
                                 sync_res = await asyncio.to_thread(sync_vault_keys_to_router)
                                 if sync_res.get("synced") and sync_res.get("synced_platforms"):
                                     retry_after_sync = True
+                        elif (
+                            attempt == 0
+                            and str(request_payload.get("model") or "").strip().lower() != "auto"
+                            and self._is_stale_model_error(response.status_code, err_body)
+                        ):
+                            self.reset_model_catalog_cache()
+                            request_payload = {**request_payload, "model": "auto"}
+                            retry_after_sync = True
                         if not retry_after_sync:
                             raise FreeLLMAPIHTTPError(
                                 response.status_code,

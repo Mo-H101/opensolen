@@ -59,6 +59,7 @@ ROUTER_SYNCED_SECRET_FIELDS: dict[str, str] = {
     "groq_api_key": "groq",
     "google_api_key": "google",
     "openrouter_api_key": "openrouter",
+    "nvidia_api_key": "nvidia",
 }
 
 MANAGED_ROUTER_PLATFORMS: tuple[str, ...] = tuple(

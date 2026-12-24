@@ -65,6 +65,8 @@ interface ComposerProps {
   uploadingKnowledge: boolean;
   agentMode: boolean;
   onToggleAgentMode: () => void;
+  webSearch?: boolean;
+  onToggleWebSearch?: () => void;
   deepResearch?: boolean;
   onToggleDeepResearch?: () => void;
   deepThink: boolean;
@@ -113,6 +115,8 @@ export const Composer: React.FC<ComposerProps> = ({
   uploadingKnowledge,
   agentMode,
   onToggleAgentMode,
+  webSearch = false,
+  onToggleWebSearch,
   deepResearch = false,
   onToggleDeepResearch,
   deepThink,
@@ -1179,18 +1183,18 @@ export const Composer: React.FC<ComposerProps> = ({
                 </MenuPortal>
               </MenuRoot>
 
-              {/* Web Search / Deep Research Pill Toggle */}
-              {onToggleDeepResearch && (
+              {/* Standard Fast Web Search Pill Toggle (strictly separate from Deep Research) */}
+              {onToggleWebSearch && (
                 <button
                   type="button"
-                  onClick={onToggleDeepResearch}
-                  aria-pressed={deepResearch}
+                  onClick={onToggleWebSearch}
+                  aria-pressed={webSearch}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${
-                    deepResearch
+                    webSearch
                       ? 'bg-[var(--accent-tint)] border-[var(--accent-fill)] text-[var(--accent-text)]'
                       : 'bg-transparent border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
                   }`}
-                  title="Toggle Web Search / Deep Research"
+                  title="Toggle fast live Web Search (single-pass search for concise answers)"
                 >
                   <Search className="w-3.5 h-3.5" />
                   <span>Web Search</span>

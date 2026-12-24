@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Download, Pause, Play, X } from 'lucide-react';
 import type { PackItem } from '../api/opensolen';
 import { Progress } from './ui/Progress';
@@ -89,6 +89,22 @@ export const DownloadsPill: React.FC<DownloadsPillProps> = ({
   onAnnounce,
 }) => {
   const lastMilestoneRef = useRef<Map<string, string>>(new Map());
+  const [dismissedFailedIds, setDismissedFailedIds] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    setDismissedFailedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set(prev);
+      for (const pack of packs) {
+        if (pack.status !== 'failed' && next.has(pack.id)) {
+          next.delete(pack.id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [packs]);
 
   useEffect(() => {
     if (!onAnnounce) return;
@@ -110,7 +126,9 @@ export const DownloadsPill: React.FC<DownloadsPillProps> = ({
     }
   }, [packs, onAnnounce]);
 
-  const activePacks = packs.filter((p) => ACTIVE_STATUSES.has(p.status));
+  const activePacks = packs.filter(
+    (p) => ACTIVE_STATUSES.has(p.status) && !(p.status === 'failed' && dismissedFailedIds.has(p.id))
+  );
   if (activePacks.length === 0) {
     return null;
   }
@@ -181,7 +199,12 @@ export const DownloadsPill: React.FC<DownloadsPillProps> = ({
                   )}
                   <button
                     type="button"
-                    onClick={() => void onCancel(pack.id)}
+                    onClick={() => {
+                      if (isFailed) {
+                        setDismissedFailedIds((prev) => new Set(prev).add(pack.id));
+                      }
+                      void onCancel(pack.id);
+                    }}
                     aria-label={isFailed ? `Dismiss ${pack.name}` : `Cancel ${pack.name}`}
                     title={isFailed ? `Dismiss ${pack.name}` : `Cancel ${pack.name}`}
                     className="p-1 rounded-md text-[var(--text-secondary)] hover:text-[var(--danger)] hover:bg-[var(--bg-l3)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-colors"

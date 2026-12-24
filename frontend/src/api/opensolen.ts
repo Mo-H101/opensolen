@@ -1341,6 +1341,7 @@ export async function streamChat(
     assistant?: string;
     deep_think?: boolean;
     agent_mode?: boolean;
+    web_search?: boolean;
     deep_research?: boolean;
     escalate?: boolean;
     knowledge_source_ids?: string[];

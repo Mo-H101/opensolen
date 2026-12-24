@@ -790,9 +790,9 @@ class PackDownloadManager:
 
         if proc.returncode != 0:
             err_text = (stderr_b or stdout_b or b"").decode("utf-8", errors="replace").strip()
-            if "No module named playwright" in err_text:
+            if "No module named playwright" in err_text or "no module named 'playwright'" in err_text.lower():
                 raise PackError(
-                    "Playwright runtime is not bundled in this build yet. Install Node.js or the Python 'playwright' package to enable Web Browser Agent."
+                    "Playwright is not installed in the Python runtime yet. Run `pip install playwright` (or install Node.js) and retry to enable Web Browser Agent."
                 )
             short_err = err_text.splitlines()[-1] if err_text else f"exit code {proc.returncode}"
             raise PackError(f"Playwright Chromium install failed: {short_err}")
@@ -900,18 +900,24 @@ class PackDownloadManager:
                 shutil.rmtree(extracted_dir, ignore_errors=True)
             extracted_dir.mkdir(parents=True, exist_ok=True)
 
-            if archive_format == "zip" or download_url.lower().endswith(".zip"):
+            url_path_lower = urlsplit(download_url).path.lower()
+            if archive_format in ("onnx", "raw", "file") or url_path_lower.endswith(".onnx"):
+                # Single raw model file (e.g. .onnx): move directly without attempting unzip
+                filename = Path(urlsplit(download_url).path).name or "model.onnx"
+                safe_name = _validate_archive_member_path(filename)
+                await asyncio.to_thread(shutil.move, str(part_path), str(extracted_dir / safe_name))
+            elif archive_format == "zip" or url_path_lower.endswith(".zip"):
                 await asyncio.to_thread(extract_pack_zip_safely, part_path, extracted_dir)
             elif archive_format.startswith("tar") or any(
-                download_url.lower().endswith(ext)
+                url_path_lower.endswith(ext)
                 for ext in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")
             ):
                 await asyncio.to_thread(extract_pack_tar_safely, part_path, extracted_dir)
             else:
-                # Single raw model file (e.g. .onnx)
+                # Single raw model file fallback
                 filename = Path(urlsplit(download_url).path).name or "model.bin"
                 safe_name = _validate_archive_member_path(filename)
-                shutil.copy2(part_path, extracted_dir / safe_name)
+                await asyncio.to_thread(shutil.copy2, part_path, extracted_dir / safe_name)
 
             # 5. Verify EVERY pinned executable SHA-256 BEFORE atomic install
             if verified_exes:

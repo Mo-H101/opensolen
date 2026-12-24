@@ -228,7 +228,16 @@ export async function restartDesktopServices(): Promise<{
     };
   }
   try {
-    const payload = await invoke<DesktopRestartServicesPayload | void>('restart_services');
+    const RESTART_TIMEOUT_MS = 40_000;
+    const payload = await Promise.race<DesktopRestartServicesPayload | void>([
+      invoke<DesktopRestartServicesPayload | void>('restart_services'),
+      new Promise<never>((_, reject) =>
+        window.setTimeout(
+          () => reject(new Error('Service restart timed out. Please check desktop logs and try again.')),
+          RESTART_TIMEOUT_MS
+        )
+      ),
+    ]);
     // Reset cached desktop bootstrap so fresh ephemeral IPC credentials are fetched on reload
     _bootstrapState = null;
     _exchangeDone = false;

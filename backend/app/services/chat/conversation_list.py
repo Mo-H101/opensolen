@@ -30,14 +30,14 @@ def get_conversations(
                 c.title,
                 c.created_at,
                 c.notebook_id,
-                COALESCE(c.last_activity_at, MAX(m.created_at), c.created_at) AS last_activity_at,
-                COALESCE(c.last_activity_at, MAX(m.created_at), c.created_at) AS updated_at,
+                COALESCE(c.updated_at, c.last_activity_at, MAX(m.created_at), c.created_at) AS last_activity_at,
+                COALESCE(c.updated_at, c.last_activity_at, MAX(m.created_at), c.created_at) AS updated_at,
                 COUNT(m.id) AS message_count
             FROM conversations c
             LEFT JOIN messages m ON m.conversation_id = c.id
             {where_sql}
             GROUP BY c.id
-            ORDER BY updated_at DESC, c.rowid DESC
+            ORDER BY COALESCE(c.updated_at, c.last_activity_at, MAX(m.created_at), c.created_at) DESC, c.rowid DESC
             """,
             params,
         )

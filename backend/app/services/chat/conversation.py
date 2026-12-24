@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 from typing import Any, Optional
 import uuid
 
@@ -31,11 +32,12 @@ def create_conversation(
                 created_at,
                 notebook_id,
                 last_activity_at,
+                updated_at,
                 active_leaf_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, NULL)
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
             """,
-            (conv_id, assistant, title, created_at, notebook_id, created_at),
+            (conv_id, assistant, title, created_at, notebook_id, created_at, created_at),
         )
         conn.commit()
     finally:
@@ -46,6 +48,7 @@ def create_conversation(
         "assistant": assistant,
         "title": title,
         "created_at": created_at,
+        "updated_at": created_at,
         "notebook_id": notebook_id,
         "last_activity_at": created_at,
         "active_leaf_id": None,
@@ -58,7 +61,7 @@ def get_conversation(conversation_id: str) -> Optional[dict[str, Any]]:
         cursor = conn.cursor()
         cursor.execute(
             """
-            SELECT id, assistant, title, created_at, notebook_id, last_activity_at, active_leaf_id
+            SELECT id, assistant, title, created_at, notebook_id, last_activity_at, updated_at, active_leaf_id
             FROM conversations
             WHERE id = ?
             """,
@@ -71,13 +74,15 @@ def get_conversation(conversation_id: str) -> Optional[dict[str, Any]]:
     if row is None:
         return None
 
+    resolved_updated = row["updated_at"] or row["last_activity_at"] or row["created_at"]
     return {
         "id": row["id"],
         "assistant": row["assistant"],
         "title": row["title"],
         "created_at": row["created_at"],
+        "updated_at": resolved_updated,
         "notebook_id": row["notebook_id"],
-        "last_activity_at": row["last_activity_at"] or row["created_at"],
+        "last_activity_at": resolved_updated,
         "active_leaf_id": int(row["active_leaf_id"]) if row["active_leaf_id"] is not None else None,
     }
 
@@ -92,10 +97,10 @@ def touch_conversation_activity(
         conn.execute(
             """
             UPDATE conversations
-            SET last_activity_at = ?
+            SET last_activity_at = ?, updated_at = ?
             WHERE id = ?
             """,
-            (ts, conversation_id),
+            (ts, ts, conversation_id),
         )
         conn.commit()
     finally:
@@ -136,8 +141,14 @@ def add_message(
     name: Optional[str] = None,
     created_at: Optional[str] = None,
     parent_id: Any = _AUTO_PARENT,
+    metadata: Optional[dict[str, Any]] = None,
 ) -> int:
     timestamp = created_at or _utc_now_iso()
+    metadata_json = (
+        json.dumps(metadata, ensure_ascii=False)
+        if isinstance(metadata, dict) and metadata
+        else None
+    )
     conn = get_connection()
     try:
         cursor = conn.cursor()
@@ -149,11 +160,12 @@ def add_message(
                 title,
                 created_at,
                 last_activity_at,
+                updated_at,
                 active_leaf_id
             )
-            VALUES (?, ?, ?, ?, ?, NULL)
+            VALUES (?, ?, ?, ?, ?, ?, NULL)
             """,
-            (conversation_id, assistant, "New Conversation", timestamp, timestamp),
+            (conversation_id, assistant, "New Conversation", timestamp, timestamp, timestamp),
         )
 
         resolved_parent_id: Optional[int]
@@ -190,9 +202,10 @@ def add_message(
                 name,
                 routed_via,
                 created_at,
-                parent_id
+                parent_id,
+                metadata_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 conversation_id,
@@ -204,16 +217,17 @@ def add_message(
                 routed_via,
                 timestamp,
                 resolved_parent_id,
+                metadata_json,
             ),
         )
         message_id = int(cursor.lastrowid)
         cursor.execute(
             """
             UPDATE conversations
-            SET last_activity_at = ?, active_leaf_id = ?
+            SET last_activity_at = ?, updated_at = ?, active_leaf_id = ?
             WHERE id = ?
             """,
-            (timestamp, message_id, conversation_id),
+            (timestamp, timestamp, message_id, conversation_id),
         )
         conn.commit()
         return message_id
@@ -229,7 +243,8 @@ def _row_to_message(
     branch_count: Optional[int] = None,
     sibling_ids: Optional[list[int]] = None,
 ) -> dict[str, Any]:
-    parent_val = row["parent_id"] if "parent_id" in row.keys() else None
+    row_keys = set(row.keys())
+    parent_val = row["parent_id"] if "parent_id" in row_keys else None
     msg: dict[str, Any] = {
         "id": int(row["id"]),
         "conversation_id": row["conversation_id"],
@@ -242,6 +257,20 @@ def _row_to_message(
         "created_at": row["created_at"],
         "parent_id": int(parent_val) if parent_val is not None else None,
     }
+    raw_meta = row["metadata_json"] if "metadata_json" in row_keys else None
+    if raw_meta:
+        try:
+            parsed_meta = json.loads(raw_meta)
+            if isinstance(parsed_meta, dict):
+                msg["metadata"] = parsed_meta
+                if "incomplete" in parsed_meta:
+                    msg["incomplete"] = bool(parsed_meta["incomplete"])
+                if parsed_meta.get("incomplete_reason"):
+                    msg["incomplete_reason"] = str(parsed_meta["incomplete_reason"])
+                if "resume_available" in parsed_meta:
+                    msg["resume_available"] = bool(parsed_meta["resume_available"])
+        except Exception:
+            pass
     if branch_index is not None:
         msg["branch_index"] = branch_index
     if branch_count is not None:
@@ -443,7 +472,8 @@ def get_messages(
                 name,
                 routed_via,
                 created_at,
-                parent_id
+                parent_id,
+                metadata_json
             FROM messages
             WHERE conversation_id = ?
             ORDER BY id ASC
@@ -536,7 +566,8 @@ def get_messages_paginated(
                     name,
                     routed_via,
                     created_at,
-                    parent_id
+                    parent_id,
+                    metadata_json
                 FROM messages
                 WHERE conversation_id = ? AND id < ?
                 ORDER BY id DESC
@@ -557,7 +588,8 @@ def get_messages_paginated(
                     name,
                     routed_via,
                     created_at,
-                    parent_id
+                    parent_id,
+                    metadata_json
                 FROM messages
                 WHERE conversation_id = ?
                 ORDER BY id DESC
@@ -681,7 +713,8 @@ def get_message(message_id: int) -> Optional[dict[str, Any]]:
                 name,
                 routed_via,
                 created_at,
-                parent_id
+                parent_id,
+                metadata_json
             FROM messages
             WHERE id = ?
             """,
@@ -829,36 +862,32 @@ def update_message(
     content: str,
     *,
     routed_via: Optional[str] = None,
+    metadata: Optional[dict[str, Any]] = None,
+    clear_metadata: bool = False,
 ) -> None:
     now_iso = _utc_now_iso()
     conn = get_connection()
     try:
         cursor = conn.cursor()
+        set_clauses = ["content = ?"]
+        params: list[Any] = [content]
         if routed_via is not None:
-            cursor.execute(
-                """
-                UPDATE messages
-                SET content = ?, routed_via = ?
-                WHERE id = ?
-                """,
-                (content, routed_via, message_id),
-            )
-        else:
-            cursor.execute(
-                """
-                UPDATE messages
-                SET content = ?
-                WHERE id = ?
-                """,
-                (content, message_id),
-            )
+            set_clauses.append("routed_via = ?")
+            params.append(routed_via)
+        if clear_metadata:
+            set_clauses.append("metadata_json = NULL")
+        elif metadata is not None:
+            set_clauses.append("metadata_json = ?")
+            params.append(json.dumps(metadata, ensure_ascii=False) if metadata else None)
+        params.append(message_id)
+        cursor.execute(f"UPDATE messages SET {', '.join(set_clauses)} WHERE id = ?", tuple(params))
         cursor.execute(
             """
             UPDATE conversations
-            SET last_activity_at = ?
+            SET last_activity_at = ?, updated_at = ?
             WHERE id = (SELECT conversation_id FROM messages WHERE id = ?)
             """,
-            (now_iso, message_id),
+            (now_iso, now_iso, message_id),
         )
         conn.commit()
     finally:
@@ -881,10 +910,10 @@ def delete_messages_after(conversation_id: str, message_id: int) -> None:
         cursor.execute(
             """
             UPDATE conversations
-            SET last_activity_at = ?, active_leaf_id = ?
+            SET last_activity_at = ?, updated_at = ?, active_leaf_id = ?
             WHERE id = ?
             """,
-            (now_iso, message_id, conversation_id),
+            (now_iso, now_iso, message_id, conversation_id),
         )
         conn.commit()
     finally:

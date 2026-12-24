@@ -47,8 +47,10 @@ from app.services.mcp.manager import (
     mcp_manager,
     select_relevant_server_ids,
 )
+from app.services.chat.smart_intent import detect_smart_tool_groups
 from app.services.mcp.policy import (
     approval_broker,
+    describe_tool_action_plain_english,
     format_display_name,
     is_tool_denied,
     requires_approval,
@@ -199,6 +201,11 @@ class AgentLoopOutcome:
     tool_events: list[dict[str, Any]] = field(default_factory=list)
     plan_steps: list[dict[str, str]] = field(default_factory=list)
     captured_images: list[dict[str, Any]] = field(default_factory=list)
+    incomplete: bool = False
+    incomplete_reason: Optional[str] = None
+    resume_available: bool = False
+    accumulated_reasoning: str = ""
+    model_switches: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _normalize_plan_steps(raw_steps: Any) -> list[dict[str, str]]:
@@ -406,7 +413,7 @@ def _finalize_tool_calls(acc: dict[int, dict[str, Any]]) -> list[dict[str, Any]]
 
 
 def _is_transient_rate_limit_error(err: Any) -> bool:
-    """Detect transient HTTP 429 / provider rate-limit errors suitable for brief backoff retry."""
+    """Detect transient HTTP 429 / provider rate-limit errors suitable for failover/backoff."""
     text = str(err or "").lower()
     if not text:
         return False
@@ -416,7 +423,63 @@ def _is_transient_rate_limit_error(err: Any) -> bool:
         or "rate_limit" in text
         or "too many requests" in text
         or "requests per minute" in text
+        or "quota" in text
+        or "cooldown" in text
+        or "free limits" in text
     )
+
+
+def _is_handoff_eligible_error(err: Any) -> bool:
+    """Detect mid-stream or upstream errors eligible for seamless model handoff."""
+    if _is_transient_rate_limit_error(err):
+        return True
+    text = str(err or "").lower()
+    if not text:
+        return False
+    return any(
+        marker in text
+        for marker in (
+            "timeout",
+            "timed out",
+            "502",
+            "503",
+            "504",
+            "overloaded",
+            "stream error",
+            "connection",
+            "dropped",
+            "upstream",
+            "provider",
+            "temporarily unavailable",
+            "no healthy provider",
+        )
+    )
+
+
+def _strip_continuation_overlap(already_text: str, new_chunk: str) -> str:
+    """
+    If a handoff/continuation model accidentally echoes the tail of `already_text`
+    at the start of `new_chunk`, strip that duplicated prefix cleanly.
+    """
+    if not already_text or not new_chunk:
+        return new_chunk
+    # Check exact suffix-prefix overlap up to 160 chars (at least 4 chars to avoid false trims)
+    max_check = min(len(already_text), len(new_chunk), 160)
+    for overlap_len in range(max_check, 3, -1):
+        if already_text.endswith(new_chunk[:overlap_len]):
+            return new_chunk[overlap_len:]
+    # Also check whitespace-trimmed tail overlap
+    tail = already_text.rstrip()
+    lead = new_chunk.lstrip()
+    if tail and lead:
+        max_trimmed = min(len(tail), len(lead), 160)
+        for overlap_len in range(max_trimmed, 5, -1):
+            if tail.endswith(lead[:overlap_len]):
+                remainder = lead[overlap_len:]
+                if remainder and not already_text.endswith((" ", "\n")) and not remainder.startswith((" ", "\n", ".", ",", "!", "?", ":", ";")):
+                    return " " + remainder
+                return remainder
+    return new_chunk
 
 
 async def _stream_with_fallback(
@@ -527,8 +590,28 @@ async def run_agentic_stream(
     up to `settings.mcp_tool_max_rounds` (or `settings.agent_max_rounds` in
     Agent Mode) of MCP and virtual tool execution.
     """
-    candidates = list(model_candidates) if model_candidates else [model]
+    base_candidates = list(model_candidates) if model_candidates else [model]
+    # Enrich candidate pool with live cached router models for mid-stream handoff,
+    # keeping concrete live models BEFORE the generic 'auto' fallback.
+    concrete_candidates: list[str] = []
+    has_auto = False
+    for c in base_candidates:
+        if not c:
+            continue
+        if c == "auto":
+            has_auto = True
+        elif c not in concrete_candidates:
+            concrete_candidates.append(c)
+    for live_m in freellmapi_client.get_cached_model_ids():
+        if live_m and live_m != "auto" and live_m not in concrete_candidates:
+            concrete_candidates.append(live_m)
+    candidates: list[str] = list(concrete_candidates)
+    if has_auto or not candidates:
+        candidates.append("auto")
     active_model = candidates[0]
+    attempted_models: set[str] = set()
+    handoff_count = 0
+    max_handoffs_per_turn = 2
 
     bounded_prompt = _truncate_oversized_history_messages(prompt_messages)
     history_budget = (
@@ -542,27 +625,34 @@ async def run_agentic_stream(
         model=active_model,
         max_tokens=history_budget,
     )
+    smart_groups = detect_smart_tool_groups(working_messages, agent_mode=agent_mode)
     if "get_openai_tools" in mcp_manager.__dict__:
         active_tools = list(mcp_manager.get_openai_tools())
-    else:
+    elif agent_mode:
+        active_tools = list(mcp_manager.get_openai_tools(server_ids=None))
+    elif smart_groups["any_mcp"]:
         scoped_servers = select_relevant_server_ids(
             working_messages,
-            agent_mode=agent_mode,
+            agent_mode=False,
         )
         active_tools = list(mcp_manager.get_openai_tools(server_ids=scoped_servers))
+    else:
+        active_tools = []
+
     existing_tool_names = {
         str((t.get("function") or {}).get("name") or "") for t in active_tools if isinstance(t, dict)
     }
-    for mem_schema in NATIVE_MEMORY_TOOL_SCHEMAS:
-        mname = str((mem_schema.get("function") or {}).get("name") or "")
-        if mname and mname not in existing_tool_names:
-            active_tools.append(mem_schema)
-            existing_tool_names.add(mname)
+    if agent_mode or smart_groups["memory"]:
+        for mem_schema in NATIVE_MEMORY_TOOL_SCHEMAS:
+            mname = str((mem_schema.get("function") or {}).get("name") or "")
+            if mname and mname not in existing_tool_names:
+                active_tools.append(mem_schema)
+                existing_tool_names.add(mname)
     if agent_mode:
         active_tools.append(OPENSOLEN_UPDATE_PLAN_TOOL_SCHEMA)
-    if settings.terminal_tool_enabled:
+    if settings.terminal_tool_enabled and (agent_mode or smart_groups["terminal"]):
         active_tools.append(OPENSOLEN_RUN_COMMAND_TOOL_SCHEMA)
-    if agent_mode and active_tools:
+    if active_tools:
         active_tools = _compact_tool_schemas(active_tools)
     max_rounds = max(
         1,
@@ -575,15 +665,6 @@ async def run_agentic_stream(
             return
 
         outcome.rounds = round_idx
-        payload: dict[str, Any] = {
-            "model": active_model,
-            "messages": working_messages,
-            "temperature": temperature,
-            "stream": True,
-        }
-        if active_tools:
-            payload["tools"] = active_tools
-
         round_text_parts: list[str] = []
         tool_call_acc: dict[int, dict[str, Any]] = {}
         finish_reason: Optional[str] = None
@@ -591,15 +672,50 @@ async def run_agentic_stream(
         max_429_retries = 2
         backoff_schedule = (2.0, 4.0)
         attempt = 0
+        continuation_mode = False
+        need_overlap_trim = False
+
         while True:
             emitted_any_in_attempt = False
-            rate_limited_err: Optional[str] = None
+            stream_err: Optional[str] = None
+            stream_exc: Optional[Exception] = None
+            attempted_models.add(active_model)
+
+            if continuation_mode and round_text_parts:
+                already_so_far = "".join(round_text_parts)
+                turn_messages = list(working_messages) + [
+                    {"role": "assistant", "content": already_so_far},
+                    {
+                        "role": "system",
+                        "content": (
+                            "Continue seamlessly from the exact point where the previous assistant "
+                            "message stopped. Do NOT repeat text already written."
+                        ),
+                    },
+                ]
+            else:
+                turn_messages = working_messages
+
+            payload: dict[str, Any] = {
+                "model": active_model,
+                "messages": turn_messages,
+                "temperature": temperature,
+                "stream": True,
+            }
+            if active_tools:
+                payload["tools"] = active_tools
+
+            remaining_candidates = [active_model] + [
+                c for c in candidates if c != active_model and c not in attempted_models
+            ]
+
             try:
-                async for used_model, chunk in _stream_with_fallback(payload, candidates):
-                    active_model = used_model
-                    if used_model != candidates[0] and used_model in candidates:
-                        candidates = candidates[candidates.index(used_model):]
+                async for used_model, chunk in _stream_with_fallback(payload, remaining_candidates):
+                    if used_model != active_model:
+                        attempted_models.add(used_model)
+                        active_model = used_model
                     if cancel_event.is_set() or await _is_disconnected(request):
+                        outcome.final_text = "".join(round_text_parts)
                         outcome.stopped = True
                         return
 
@@ -623,7 +739,14 @@ async def run_agentic_stream(
                             _merge_tool_call_delta(tool_call_acc, delta_tool_calls)
 
                         if content:
-                            round_text_parts.append(content)
+                            if need_overlap_trim:
+                                content = _strip_continuation_overlap("".join(round_text_parts), content)
+                                need_overlap_trim = False
+                            if content:
+                                round_text_parts.append(content)
+                                outcome.final_text = "".join(round_text_parts)
+                        if reasoning:
+                            outcome.accumulated_reasoning += str(reasoning)
 
                         delta_payload: dict[str, Any] = {}
                         if content:
@@ -635,51 +758,102 @@ async def run_agentic_stream(
                     elif chunk_type == "usage":
                         yield ("usage", {"usage": chunk.get("usage")})
                     elif chunk_type == "error":
-                        raw_err = str(chunk.get("error", "Stream error"))
-                        if (
-                            not emitted_any_in_attempt
-                            and attempt < max_429_retries
-                            and _is_transient_rate_limit_error(raw_err)
-                        ):
-                            rate_limited_err = raw_err
-                            break
-                        err_msg = redact_text(raw_err)
-                        outcome.error = err_msg
-                        yield ("error", {"error": err_msg})
-                        return
+                        stream_err = str(chunk.get("error", "Stream error"))
+                        break
+            except asyncio.CancelledError:
+                outcome.final_text = "".join(round_text_parts)
+                outcome.stopped = True
+                raise
             except FreeLLMAPIError as exc:
+                stream_err = str(exc)
+                stream_exc = exc
+
+            if stream_err is not None:
+                has_partial_progress = bool("".join(round_text_parts).strip()) or round_idx > 1
+                is_rate_limit = _is_transient_rate_limit_error(stream_err)
+                next_candidate = next(
+                    (c for c in candidates if c not in attempted_models),
+                    None,
+                )
+
+                # 1. Seamless mid-stream (or post-tool) model handoff when another candidate exists
+                if (
+                    _is_handoff_eligible_error(stream_err)
+                    and next_candidate is not None
+                    and handoff_count < max_handoffs_per_turn
+                ):
+                    from_model = active_model
+                    active_model = next_candidate
+                    handoff_count += 1
+                    reason_code = "rate_limit" if is_rate_limit else "provider_error"
+                    switch_info = {
+                        "from_model": from_model,
+                        "to_model": active_model,
+                        "reason": reason_code,
+                        "message": "Model limit reached — switching to another model to continue…",
+                    }
+                    outcome.model_switches.append(switch_info)
+                    yield ("model_switch", switch_info)
+                    yield (
+                        "status",
+                        {
+                            "stage": "model_switch",
+                            "message": "Switching model to continue…",
+                        },
+                    )
+                    if "".join(round_text_parts).strip():
+                        continuation_mode = True
+                        need_overlap_trim = True
+                    finish_reason = None
+                    continue
+
+                # 2. Brief backoff retry if zero tokens emitted yet and retries remain
                 if (
                     not emitted_any_in_attempt
+                    and not has_partial_progress
                     and attempt < max_429_retries
-                    and _is_transient_rate_limit_error(str(exc))
+                    and is_rate_limit
                 ):
-                    rate_limited_err = str(exc)
-                else:
-                    raise
+                    delay = backoff_schedule[min(attempt, len(backoff_schedule) - 1)]
+                    attempt += 1
+                    logger.warning(
+                        "Transient 429/rate-limit on agent round %d (attempt %d/%d); retrying in %.1fs.",
+                        round_idx,
+                        attempt,
+                        max_429_retries + 1,
+                        delay,
+                    )
+                    try:
+                        await asyncio.wait_for(cancel_event.wait(), timeout=delay)
+                        outcome.final_text = "".join(round_text_parts)
+                        outcome.stopped = True
+                        return
+                    except asyncio.TimeoutError:
+                        pass
+                    if await _is_disconnected(request):
+                        outcome.final_text = "".join(round_text_parts)
+                        outcome.stopped = True
+                        return
+                    attempted_models.discard(active_model)
+                    tool_call_acc.clear()
+                    finish_reason = None
+                    continue
 
-            if rate_limited_err is not None:
-                delay = backoff_schedule[min(attempt, len(backoff_schedule) - 1)]
-                attempt += 1
-                logger.warning(
-                    "Transient 429/rate-limit on agent round %d (attempt %d/%d); retrying in %.1fs.",
-                    round_idx,
-                    attempt,
-                    max_429_retries + 1,
-                    delay,
-                )
-                try:
-                    await asyncio.wait_for(cancel_event.wait(), timeout=delay)
-                    outcome.stopped = True
+                # 3. All models exhausted after partial progress -> preserve cleanly as incomplete!
+                if has_partial_progress:
+                    outcome.final_text = "".join(round_text_parts)
+                    outcome.incomplete = True
+                    outcome.incomplete_reason = "rate_limit" if is_rate_limit else "provider_error"
+                    outcome.resume_available = True
                     return
-                except asyncio.TimeoutError:
-                    pass
-                if await _is_disconnected(request):
-                    outcome.stopped = True
-                    return
-                round_text_parts.clear()
-                tool_call_acc.clear()
-                finish_reason = None
-                continue
+
+                # 4. Zero progress made and no fallback left
+                if stream_exc is not None:
+                    raise stream_exc
+                err_msg = redact_text(stream_err)
+                outcome.error = err_msg
+                yield ("error", {"error": err_msg})
+                return
             break
 
         round_text = "".join(round_text_parts)
@@ -822,6 +996,7 @@ async def run_agentic_stream(
                             "display_name": format_display_name("memory", canonical_mem_tool),
                             "arguments": parsed_args,
                             "reason": mem_reason,
+                            "summary": describe_tool_action_plain_english("memory", canonical_mem_tool, parsed_args),
                             "task_id": task_id,
                             "run_id": run_id,
                             "task_title": task_title,
@@ -1046,6 +1221,7 @@ async def run_agentic_stream(
                     "display_name": "Run Terminal Command",
                     "arguments": display_args,
                     "reason": term_reason,
+                    "summary": describe_tool_action_plain_english("terminal", OPENSOLEN_RUN_COMMAND_TOOL_NAME, display_args),
                     "task_id": task_id,
                     "run_id": run_id,
                     "task_title": task_title,
@@ -1237,6 +1413,7 @@ async def run_agentic_stream(
                         "display_name": format_display_name(server_id, raw_tool_name),
                         "arguments": parsed_args,
                         "reason": approval_reason,
+                        "summary": describe_tool_action_plain_english(server_id, raw_tool_name, parsed_args),
                         "task_id": task_id,
                         "run_id": run_id,
                         "task_title": task_title,

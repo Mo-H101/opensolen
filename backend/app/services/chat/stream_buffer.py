@@ -22,6 +22,7 @@ class ActiveStreamSession:
     done: bool = False
     cancelled: bool = False
     subscribers: set[asyncio.Queue] = field(default_factory=set)
+    task: Optional[asyncio.Task] = None
     cleanup_task: Optional[asyncio.Task] = None
     created_at: float = field(default_factory=time.monotonic)
     finished_at: Optional[float] = None
@@ -67,6 +68,23 @@ class ActiveStreamRegistry:
     def has_active_stream(self, conversation_id: str) -> bool:
         session = self.get_session(conversation_id)
         return session is not None and not session.done
+
+    def set_task(self, conversation_id: str, task: Optional[asyncio.Task]) -> None:
+        session = self._sessions.get(conversation_id)
+        if session is not None:
+            session.task = task
+
+    def get_task(self, conversation_id: str) -> Optional[asyncio.Task]:
+        session = self._sessions.get(conversation_id)
+        return session.task if session is not None else None
+
+    def list_active_conversation_ids(self) -> list[str]:
+        active: list[str] = []
+        for cid in list(self._sessions.keys()):
+            session = self.get_session(cid)
+            if session is not None and not session.done:
+                active.append(cid)
+        return active
 
     def publish(self, conversation_id: str, event_name: str, data: dict[str, Any]) -> Optional[int]:
         session = self._sessions.get(conversation_id)
@@ -131,6 +149,9 @@ class ActiveStreamRegistry:
             pass
 
     def cancel_stream(self, conversation_id: str) -> None:
+        session = self._sessions.get(conversation_id)
+        if session is not None and session.task is not None and not session.task.done():
+            session.task.cancel()
         self.finish_stream(conversation_id, cancelled=True, cleanup_delay=0.0)
 
     def _remove_if_same(self, conversation_id: str, session: ActiveStreamSession) -> None:
@@ -177,12 +198,20 @@ class ActiveStreamRegistry:
                     yield (seq, event_name, data)
 
             if session.done:
+                for seq, event_name, data in list(session.events):
+                    if seq > last_seq:
+                        last_seq = seq
+                        yield (seq, event_name, data)
                 return
 
             # 2. Stream live events
             while True:
                 item = await queue.get()
                 if item is None:
+                    for seq, event_name, data in list(session.events):
+                        if seq > last_seq:
+                            last_seq = seq
+                            yield (seq, event_name, data)
                     break
                 seq, event_name, data = item
                 if seq > last_seq:
@@ -194,6 +223,8 @@ class ActiveStreamRegistry:
     def clear(self) -> None:
         """Reset all sessions (primarily for unit tests)."""
         for session in list(self._sessions.values()):
+            if session.task and not session.task.done():
+                session.task.cancel()
             if session.cleanup_task and not session.cleanup_task.done():
                 session.cleanup_task.cancel()
         self._sessions.clear()

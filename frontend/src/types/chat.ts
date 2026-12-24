@@ -36,6 +36,13 @@ export interface UIMessage {
   timestamp: string;
   feedback?: 'up' | 'down' | null;
   isError?: boolean;
+  statusLabel?: string | null;
+  autoWebSearched?: boolean;
+  modelSwitched?: boolean;
+  modelSwitchMessage?: string | null;
+  incomplete?: boolean;
+  incompleteReason?: string | null;
+  resumeAvailable?: boolean;
 }
 
 export interface UIConversation {
@@ -270,6 +277,9 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
         model: 'OpenSolen',
         timestamp: formatTime(m.created_at),
         feedback: null,
+        incomplete: Boolean(m.incomplete),
+        incompleteReason: m.incomplete_reason ?? null,
+        resumeAvailable: Boolean(m.resume_available ?? m.incomplete),
       });
       pendingTools = [];
       pendingPlanSteps = [];

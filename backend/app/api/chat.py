@@ -8,12 +8,18 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
-from app.services.chat.agent_loop import AgentLoopOutcome, run_agentic_stream
+from app.services.chat.agent_loop import (
+    AgentLoopOutcome,
+    _strip_continuation_overlap,
+    run_agentic_stream,
+)
 from app.services.chat.conversation import (
     add_message,
     create_conversation,
     get_conversation,
     get_image_records_for_messages,
+    get_last_assistant_message,
+    get_message,
     get_messages,
     link_message_images,
     update_message,
@@ -27,6 +33,7 @@ from app.services.chat.regeneration_service import (
     prepare_regeneration,
     regenerate_response,
 )
+from app.services.chat.smart_intent import needs_auto_web_search
 from app.services.auth import active_remote_streams
 from app.services.chat.stop_generation_service import stop_generation
 from app.services.chat.stream_buffer import active_stream_registry
@@ -35,6 +42,7 @@ from app.services.files.service import get_file_by_id
 from app.services.files.validation import ALLOWED_IMAGE_MIMES
 from app.services.generation.generation_manager import (
     finish_generation,
+    register_generation_task,
     start_generation,
 )
 from app.services.knowledge.rag import abuild_rag_context
@@ -178,6 +186,18 @@ class StopGenerationRequest(BaseModel):
     conversation_id: str = Field(..., min_length=1, max_length=128)
 
 
+class ContinueStreamRequest(BaseModel):
+    conversation_id: str = Field(..., min_length=1, max_length=128)
+    message_id: Optional[int] = None
+    model: Optional[str] = Field(default=None, max_length=120)
+    assistant: str = Field(default="auto", max_length=40)
+
+
+_CONTINUE_PROMPT_WORDS: frozenset[str] = frozenset(
+    {"continue", "continue.", "keep going", "go on", "resume"}
+)
+
+
 class RegenerateRequest(BaseModel):
     conversation_id: str = Field(..., min_length=1, max_length=128)
     message_id: Optional[int] = None
@@ -294,7 +314,25 @@ async def chat_stream_endpoint(
     )
 
     prior_history = get_messages(conv_id)
-    # Persist plain text only in messages.content (NEVER base64)
+
+    # Smooth "continue" awareness: if user simply types "continue" when the latest
+    # assistant message in this thread is marked incomplete, continue it in place.
+    if (
+        not is_new_chat
+        and not image_ids
+        and message_text.strip().lower() in _CONTINUE_PROMPT_WORDS
+    ):
+        last_asst = get_last_assistant_message(conv_id)
+        if last_asst is not None and last_asst.get("incomplete") is True:
+            return await _start_continue_stream_response(
+                conversation_id=conv_id,
+                target_message=last_asst,
+                explicit_model=body.model,
+                assistant=body.assistant,
+                request=request,
+            )
+
+    # Persist user message to SQLite BEFORE starting LLM/agent turn so a refresh never loses it
     user_message_id = add_message(
         conv_id,
         body.assistant,
@@ -359,27 +397,19 @@ async def chat_stream_endpoint(
         has_attachments=has_attachments,
     )
 
-    web_search_context = ""
-    web_search_sources: list[dict[str, Any]] = []
-    if body.web_search and not body.deep_research and message_text.strip():
-        try:
-            web_search_sources, _ws_warnings = await run_fast_web_search(message_text)
-            web_search_context = build_fast_web_search_context(message_text, web_search_sources)
-        except Exception:
-            logger.exception("Fast web search failed; proceeding with normal chat.")
-
-    prompt = build_messages(
-        messages=prior_history,
-        message=current_message_payload,
-        profile=profile,
-        knowledge_context=knowledge_context,
-        deep_think=body.deep_think,
-        memory_connected=True,
-        notebook=notebook,
-        agent_mode=body.agent_mode,
-        history_multimodal_map=history_multimodal_map,
-        web_search_context=web_search_context,
+    auto_web_search = bool(
+        not body.web_search
+        and not body.deep_research
+        and not body.agent_mode
+        and message_text.strip()
+        and needs_auto_web_search(message_text)
     )
+    should_run_web_search = bool(
+        (body.web_search or auto_web_search)
+        and not body.deep_research
+        and message_text.strip()
+    )
+
     live_models = await freellmapi_client.aget_cached_model_ids(refresh_if_stale=True)
     routing_decision = resolve_model_for_mode(
         resolved_mode,
@@ -395,9 +425,11 @@ async def chat_stream_endpoint(
     routing_tier = routing_decision["tier"]
     temperature = float(profile.get("temperature", 0.4))
 
-    async def event_stream() -> AsyncIterator[str]:
-        cancel_event = start_generation(conv_id)
-        active_stream_registry.start_stream(conv_id)
+    # Decouple generation from the HTTP socket via a tracked background task
+    cancel_event = start_generation(conv_id)
+    active_stream_registry.start_stream(conv_id)
+
+    async def _run_background_generation() -> None:
         stream_reg_id, _ = active_remote_streams.register(
             cancel_event=cancel_event,
             on_cancel=lambda cid=conv_id: stop_generation(cid),
@@ -407,12 +439,11 @@ async def chat_stream_endpoint(
         meta_emitted = False
         linked_assistant_images: list[dict[str, Any]] = []
 
-        def _emit(event_name: str, payload: dict[str, Any]) -> str:
+        def _publish(event_name: str, payload: dict[str, Any]) -> None:
             active_stream_registry.publish(conv_id, event_name, payload)
-            return _sse(event_name, payload)
 
         try:
-            yield _emit(
+            _publish(
                 "conversation",
                 {
                     "conversation_id": conv_id,
@@ -422,7 +453,7 @@ async def chat_stream_endpoint(
                 },
             )
             if is_new_chat:
-                yield _emit(
+                _publish(
                     "new_thread_created",
                     {
                         "conversation_id": conv_id,
@@ -432,6 +463,46 @@ async def chat_stream_endpoint(
                     },
                 )
 
+            web_search_context = ""
+            if should_run_web_search:
+                _publish(
+                    "status",
+                    {
+                        "stage": "web_search",
+                        "message": "Searching the web…",
+                        "auto_web_search": auto_web_search,
+                    },
+                )
+                try:
+                    web_search_sources, _ws_warnings = await run_fast_web_search(message_text)
+                    web_search_context = build_fast_web_search_context(
+                        message_text, web_search_sources
+                    )
+                    _publish(
+                        "status",
+                        {
+                            "stage": "web_search_done",
+                            "message": "Searched the web",
+                            "auto_web_search": auto_web_search,
+                            "source_count": len(web_search_sources),
+                        },
+                    )
+                except Exception:
+                    logger.exception("Fast web search failed; proceeding with normal chat.")
+
+            prompt = build_messages(
+                messages=prior_history,
+                message=current_message_payload,
+                profile=profile,
+                knowledge_context=knowledge_context,
+                deep_think=body.deep_think,
+                memory_connected=True,
+                notebook=notebook,
+                agent_mode=body.agent_mode,
+                history_multimodal_map=history_multimodal_map,
+                web_search_context=web_search_context,
+            )
+
             if body.deep_research:
                 async for event_name, event_data in run_deep_research_stream(
                     topic=message_text,
@@ -439,15 +510,15 @@ async def chat_stream_endpoint(
                     escalate=body.escalate,
                     notebook=notebook,
                     cancel_event=cancel_event,
-                    request=request,
+                    request=None,
                     outcome=outcome,
                 ):
                     if event_name == "meta":
                         meta_emitted = True
-                    yield _emit(event_name, event_data)
+                    _publish(event_name, event_data)
             else:
                 if rag_sources:
-                    yield _emit("sources", {"sources": rag_sources})
+                    _publish("sources", {"sources": rag_sources})
 
                 async for event_name, event_data in run_agentic_stream(
                     conversation_id=conv_id,
@@ -457,7 +528,7 @@ async def chat_stream_endpoint(
                     model_candidates=model_candidates,
                     temperature=temperature,
                     cancel_event=cancel_event,
-                    request=request,
+                    request=None,
                     outcome=outcome,
                     persist_tool_messages=True,
                     agent_mode=body.agent_mode,
@@ -471,13 +542,14 @@ async def chat_stream_endpoint(
                             "mode_reason": mode_reason,
                             "routing_tier": routing_tier,
                             "escalated": body.escalate,
+                            "auto_web_search": auto_web_search,
                         }
-                        yield _emit("meta", enriched)
+                        _publish("meta", enriched)
                     else:
-                        yield _emit(event_name, event_data)
+                        _publish(event_name, event_data)
 
             if not meta_emitted:
-                yield _emit(
+                _publish(
                     "meta",
                     {
                         "routed_via": outcome.routed_via,
@@ -486,28 +558,48 @@ async def chat_stream_endpoint(
                         "mode_reason": "Deep Research Mode" if body.deep_research else mode_reason,
                         "routing_tier": routing_tier,
                         "escalated": body.escalate,
+                        "auto_web_search": auto_web_search,
                     },
                 )
 
         except asyncio.CancelledError:
             outcome.stopped = True
         except FreeLLMAPIError as exc:
-            yield _emit("error", {"error": redact_text(str(exc))})
+            if outcome.final_text.strip():
+                outcome.incomplete = True
+                outcome.incomplete_reason = "rate_limit" if "429" in str(exc).lower() or "rate" in str(exc).lower() else "provider_error"
+                outcome.resume_available = True
+            else:
+                _publish("error", {"error": redact_text(str(exc))})
         except Exception as exc:
             logger.exception("Unexpected error in chat stream for %s: %s", conv_id, redact_text(str(exc)))
-            yield _emit("error", {"error": "An internal error occurred while generating the response."})
+            if outcome.final_text.strip():
+                outcome.incomplete = True
+                outcome.incomplete_reason = "provider_error"
+                outcome.resume_available = True
+            else:
+                _publish("error", {"error": "An internal error occurred while generating the response."})
         finally:
             active_remote_streams.unregister(stream_reg_id)
             finish_generation(conv_id)
             approval_broker.cancel_for_conversation(conv_id)
 
-            if (outcome.final_text or outcome.captured_images) and get_conversation(conv_id) is not None:
+            msg_metadata: Optional[dict[str, Any]] = None
+            if outcome.incomplete:
+                msg_metadata = {
+                    "incomplete": True,
+                    "incomplete_reason": outcome.incomplete_reason or "rate_limit",
+                    "resume_available": True,
+                }
+
+            if (outcome.final_text or outcome.captured_images or outcome.incomplete) and get_conversation(conv_id) is not None:
                 assistant_msg_id = add_message(
                     conv_id,
                     body.assistant,
                     "assistant",
                     outcome.final_text,
                     routed_via=outcome.routed_via,
+                    metadata=msg_metadata,
                 )
                 if outcome.captured_images:
                     linked_assistant_images = await asyncio.to_thread(
@@ -518,17 +610,29 @@ async def chat_stream_endpoint(
                         resolved_notebook_id,
                     )
 
-        # Auto-title whenever the conversation is still untitled after a completed reply
-        if is_new_chat or _needs_auto_title(get_conversation(conv_id)):
+        # Auto-title whenever the conversation is still untitled after a reply
+        if (is_new_chat or _needs_auto_title(get_conversation(conv_id))) and not outcome.stopped:
             try:
                 title_seed = _extract_first_user_seed(conv_id, fallback=message_text)
                 title = await generate_title(title_seed, model=selected_model)
                 update_title(conv_id, title)
                 title_payload = {"conversation_id": conv_id, "title": title}
-                yield _emit("conversation_title", title_payload)
-                yield _emit("title", title_payload)
+                _publish("conversation_title", title_payload)
+                _publish("title", title_payload)
             except Exception:
                 pass
+
+        if outcome.incomplete:
+            _publish(
+                "partial_saved",
+                {
+                    "conversation_id": conv_id,
+                    "message_id": assistant_msg_id,
+                    "incomplete": True,
+                    "incomplete_reason": outcome.incomplete_reason or "rate_limit",
+                    "resume_available": True,
+                },
+            )
 
         done_payload: dict[str, Any] = {
             "conversation_id": conv_id,
@@ -537,17 +641,283 @@ async def chat_stream_endpoint(
             "mode": resolved_mode,
             "auto_mode": is_auto_mode,
             "stopped": outcome.stopped,
+            "incomplete": outcome.incomplete,
+            "incomplete_reason": outcome.incomplete_reason,
+            "resume_available": outcome.resume_available,
         }
         if linked_assistant_images:
             done_payload["images"] = linked_assistant_images
-        yield _emit("done", done_payload)
+        _publish("done", done_payload)
         active_stream_registry.finish_stream(conv_id, cancelled=outcome.stopped)
 
+    bg_task = asyncio.create_task(_run_background_generation())
+    active_stream_registry.set_task(conv_id, bg_task)
+    register_generation_task(conv_id, bg_task)
+
+    async def subscriber_stream() -> AsyncIterator[str]:
+        async for seq, event_name, event_data in active_stream_registry.subscribe(
+            conv_id,
+            after_seq=0,
+        ):
+            yield f"id: {seq}\n{_sse(event_name, event_data)}"
+
     return StreamingResponse(
-        _with_sse_keepalive(event_stream()),
+        _with_sse_keepalive(subscriber_stream()),
         media_type="text/event-stream",
         headers=SSE_RESPONSE_HEADERS,
     )
+
+
+async def _start_continue_stream_response(
+    *,
+    conversation_id: str,
+    target_message: dict[str, Any],
+    explicit_model: Optional[str],
+    assistant: str,
+    request: Request,
+) -> StreamingResponse:
+    conv = get_conversation(conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    target_msg_id = int(target_message["id"])
+    existing_content = str(target_message.get("content") or "")
+    all_msgs = get_messages(conversation_id)
+    prior_before_target: list[dict[str, Any]] = []
+    for m in all_msgs:
+        if int(m["id"]) == target_msg_id:
+            break
+        prior_before_target.append(m)
+
+    profile, resolved_mode, is_auto_mode, mode_reason = resolve_mode_and_profile(
+        assistant or conv.get("assistant") or "auto",
+        message=existing_content,
+        recent_messages=prior_before_target,
+    )
+    notebook_id = conv.get("notebook_id")
+    notebook = get_notebook(notebook_id) if notebook_id is not None else None
+    base_prompt = build_messages(
+        messages=prior_before_target,
+        message="",
+        profile=profile,
+        memory_connected=True,
+        notebook=notebook,
+    )
+    # Remove empty trailing user message added by build_messages when message=""
+    if base_prompt and base_prompt[-1].get("role") == "user" and not str(base_prompt[-1].get("content") or "").strip():
+        base_prompt.pop()
+    base_prompt.append({"role": "assistant", "content": existing_content})
+    base_prompt.append(
+        {
+            "role": "system",
+            "content": (
+                "Continue seamlessly from the exact point where the previous assistant "
+                "message stopped. Do NOT repeat text already written."
+            ),
+        }
+    )
+
+    live_models = await freellmapi_client.aget_cached_model_ids(refresh_if_stale=True)
+    routing_decision = resolve_model_for_mode(
+        resolved_mode,
+        explicit_model=explicit_model,
+        profile_model=profile.get("model"),
+        available_models=live_models or None,
+    )
+    selected_model = routing_decision["model"]
+    model_candidates = routing_decision["candidates"]
+    routing_tier = routing_decision["tier"]
+    temperature = float(profile.get("temperature", 0.4))
+
+    cancel_event = start_generation(conversation_id)
+    active_stream_registry.start_stream(conversation_id)
+
+    async def _run_continue_background() -> None:
+        stream_reg_id, _ = active_remote_streams.register(
+            cancel_event=cancel_event,
+            on_cancel=lambda cid=conversation_id: stop_generation(cid),
+        )
+        outcome = AgentLoopOutcome()
+        continuation_parts: list[str] = []
+        need_overlap_trim = True
+        meta_emitted = False
+
+        def _publish(event_name: str, payload: dict[str, Any]) -> None:
+            active_stream_registry.publish(conversation_id, event_name, payload)
+
+        try:
+            _publish(
+                "status",
+                {"stage": "continuing", "message": "Continuing response…"},
+            )
+            async for event_name, event_data in run_agentic_stream(
+                conversation_id=conversation_id,
+                assistant=assistant,
+                prompt_messages=base_prompt,
+                model=selected_model,
+                model_candidates=model_candidates,
+                temperature=temperature,
+                cancel_event=cancel_event,
+                request=None,
+                outcome=outcome,
+                persist_tool_messages=False,
+                agent_mode=False,
+            ):
+                if event_name == "meta":
+                    meta_emitted = True
+                    _publish(
+                        "meta",
+                        {
+                            **event_data,
+                            "mode": resolved_mode,
+                            "auto_mode": is_auto_mode,
+                            "mode_reason": mode_reason,
+                            "routing_tier": routing_tier,
+                        },
+                    )
+                elif event_name == "delta":
+                    delta_text = str(event_data.get("content") or "")
+                    if delta_text and need_overlap_trim:
+                        delta_text = _strip_continuation_overlap(existing_content, delta_text)
+                        need_overlap_trim = False
+                    if delta_text:
+                        continuation_parts.append(delta_text)
+                        _publish("delta", {**event_data, "content": delta_text})
+                    elif event_data.get("reasoning"):
+                        _publish("delta", {"reasoning": event_data["reasoning"]})
+                else:
+                    _publish(event_name, event_data)
+
+            if not meta_emitted:
+                _publish(
+                    "meta",
+                    {
+                        "routed_via": outcome.routed_via or target_message.get("routed_via"),
+                        "mode": resolved_mode,
+                        "auto_mode": is_auto_mode,
+                        "mode_reason": mode_reason,
+                        "routing_tier": routing_tier,
+                    },
+                )
+        except asyncio.CancelledError:
+            outcome.stopped = True
+        except FreeLLMAPIError as exc:
+            outcome.incomplete = True
+            outcome.incomplete_reason = (
+                "rate_limit"
+                if "429" in str(exc).lower() or "rate" in str(exc).lower()
+                else "provider_error"
+            )
+            outcome.resume_available = True
+        except Exception as exc:
+            logger.exception("Unexpected error in continue stream for %s: %s", conversation_id, redact_text(str(exc)))
+            outcome.incomplete = True
+            outcome.incomplete_reason = "provider_error"
+            outcome.resume_available = True
+        finally:
+            active_remote_streams.unregister(stream_reg_id)
+            finish_generation(conversation_id)
+            approval_broker.cancel_for_conversation(conversation_id)
+
+            appended = "".join(continuation_parts)
+            combined = existing_content + appended
+            still_incomplete = bool(outcome.incomplete or outcome.stopped or not appended.strip())
+            next_meta: Optional[dict[str, Any]] = None
+            if still_incomplete:
+                next_meta = {
+                    "incomplete": True,
+                    "incomplete_reason": outcome.incomplete_reason or ("stopped" if outcome.stopped else "rate_limit"),
+                    "resume_available": True,
+                }
+            if get_conversation(conversation_id) is not None:
+                update_message(
+                    target_msg_id,
+                    combined,
+                    routed_via=outcome.routed_via or target_message.get("routed_via"),
+                    metadata=next_meta if still_incomplete else None,
+                    clear_metadata=not still_incomplete,
+                )
+
+        if still_incomplete:
+            _publish(
+                "partial_saved",
+                {
+                    "conversation_id": conversation_id,
+                    "message_id": target_msg_id,
+                    "incomplete": True,
+                    "incomplete_reason": outcome.incomplete_reason or "rate_limit",
+                    "resume_available": True,
+                },
+            )
+
+        _publish(
+            "done",
+            {
+                "conversation_id": conversation_id,
+                "message_id": target_msg_id,
+                "routed_via": outcome.routed_via or target_message.get("routed_via"),
+                "mode": resolved_mode,
+                "auto_mode": is_auto_mode,
+                "stopped": outcome.stopped,
+                "incomplete": still_incomplete,
+                "incomplete_reason": outcome.incomplete_reason if still_incomplete else None,
+                "resume_available": still_incomplete,
+            },
+        )
+        active_stream_registry.finish_stream(conversation_id, cancelled=outcome.stopped)
+
+    bg_task = asyncio.create_task(_run_continue_background())
+    active_stream_registry.set_task(conversation_id, bg_task)
+    register_generation_task(conversation_id, bg_task)
+
+    async def subscriber_stream() -> AsyncIterator[str]:
+        async for seq, event_name, event_data in active_stream_registry.subscribe(
+            conversation_id,
+            after_seq=0,
+        ):
+            yield f"id: {seq}\n{_sse(event_name, event_data)}"
+
+    return StreamingResponse(
+        _with_sse_keepalive(subscriber_stream()),
+        media_type="text/event-stream",
+        headers=SSE_RESPONSE_HEADERS,
+    )
+
+
+@router.post("/continue")
+async def chat_continue_endpoint(
+    body: ContinueStreamRequest,
+    request: Request,
+):
+    """
+    Continue a saved incomplete assistant message in place, streaming via
+    ActiveStreamRegistry and updating the saved SQLite row on completion.
+    """
+    conv = get_conversation(body.conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    target = (
+        get_message(body.message_id)
+        if body.message_id is not None
+        else get_last_assistant_message(body.conversation_id)
+    )
+    if target is None or target.get("conversation_id") != body.conversation_id or target.get("role") != "assistant":
+        raise HTTPException(status_code=404, detail="Assistant message not found.")
+    return await _start_continue_stream_response(
+        conversation_id=body.conversation_id,
+        target_message=target,
+        explicit_model=body.model,
+        assistant=body.assistant,
+        request=request,
+    )
+
+
+@router.get("/streams/active")
+async def list_active_streams_endpoint():
+    """Return all conversation IDs that currently have an active background stream."""
+    return {
+        "active_conversation_ids": active_stream_registry.list_active_conversation_ids()
+    }
 
 
 @router.get("/streams/{conversation_id}")
@@ -586,8 +956,11 @@ async def resume_chat_stream_endpoint(
 @router.post("/stop")
 async def chat_stop_endpoint(body: StopGenerationRequest):
     approval_broker.cancel_for_conversation(body.conversation_id)
-    active_stream_registry.cancel_stream(body.conversation_id)
-    return stop_generation(body.conversation_id)
+    result = stop_generation(body.conversation_id)
+    bg_task = active_stream_registry.get_task(body.conversation_id)
+    if bg_task is None or bg_task.done():
+        active_stream_registry.cancel_stream(body.conversation_id)
+    return result
 
 
 @router.post("/regenerate")

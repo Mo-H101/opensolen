@@ -27,6 +27,7 @@ interface ChatTranscriptProps {
   onSubmitEdit: (idx: number) => void;
   onCopy: (msgId: string, content: string) => void;
   onRegenerate: (idx: number) => void;
+  onContinue?: (msg: UIMessage) => void;
   onFeedback: (msgId: string, type: 'up' | 'down') => void;
   onApprovalDecision: (approvalId: string, approved: boolean) => Promise<void>;
   onPreviewArtifact?: (artifact: ArtifactPayload) => void;
@@ -65,6 +66,7 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
   onSubmitEdit,
   onCopy,
   onRegenerate,
+  onContinue,
   onFeedback,
   onApprovalDecision,
   onPreviewArtifact,
@@ -138,6 +140,7 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
         onSubmitEdit={onSubmitEdit}
         onCopy={onCopy}
         onRegenerate={onRegenerate}
+        onContinue={onContinue}
         onFeedback={onFeedback}
         onApprovalDecision={onApprovalDecision}
         onPreviewArtifact={onPreviewArtifact}

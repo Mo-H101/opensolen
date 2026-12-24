@@ -285,6 +285,116 @@ def format_display_name(server_id: str, tool_name: str) -> str:
     return clean.title()
 
 
+def _short_relative_path(raw_path: Any) -> str:
+    text = str(raw_path or "").strip()
+    if not text:
+        return "(unspecified path)"
+    try:
+        from pathlib import Path
+        ws = Path(settings.workspace_dir).resolve()
+        p = Path(text)
+        if p.is_absolute():
+            resolved = p.resolve()
+            if resolved.is_relative_to(ws):
+                rel = resolved.relative_to(ws).as_posix()
+                return rel or "."
+    except Exception:
+        pass
+    return text.replace("\\", "/")
+
+
+def describe_tool_action_plain_english(
+    server_id: str,
+    tool_name: str,
+    arguments: Optional[dict[str, Any]] = None,
+) -> str:
+    """
+    Generate a crisp, accurate single-sentence plain-English description for a
+    tool action so the user immediately understands what they are approving.
+    """
+    args = arguments if isinstance(arguments, dict) else {}
+    normalized = _normalize_tool_name(server_id, tool_name)
+    sid = (server_id or "tool").strip() or "tool"
+
+    # Terminal execution
+    if normalized in ("opensolen_run_command", "run_command"):
+        exe = str(args.get("executable") or "").strip()
+        cmd_args = args.get("args")
+        if exe:
+            if isinstance(cmd_args, list) and cmd_args:
+                cmd = f"{exe} {' '.join(str(a) for a in cmd_args)}"
+            else:
+                cmd = exe
+        else:
+            cmd = str(args.get("command") or args.get("cmd") or "").strip() or "command"
+        if len(cmd) > 120:
+            cmd = cmd[:117].rstrip() + "..."
+        return f"Run the terminal command '{cmd}' inside your workspace."
+
+    # Filesystem operations
+    if normalized in ("create_directory", "mkdir", "make_directory"):
+        rel = _short_relative_path(
+            args.get("path") or args.get("directory") or args.get("dir") or args.get("target")
+        )
+        return f"Create the folder '{rel}' inside your workspace."
+
+    if normalized in ("write_file", "edit_file", "create_file", "update_file", "patch_file"):
+        rel = _short_relative_path(
+            args.get("path") or args.get("file_path") or args.get("filename") or args.get("target")
+        )
+        return f"Write changes to '{rel}' in your workspace."
+
+    if normalized in ("delete_file", "remove_file", "unlink", "delete_directory", "rmdir"):
+        rel = _short_relative_path(
+            args.get("path") or args.get("file_path") or args.get("target")
+        )
+        return f"Delete '{rel}' from your workspace."
+
+    if normalized in ("move_file", "rename_file"):
+        src = _short_relative_path(args.get("source") or args.get("from") or args.get("path"))
+        dst = _short_relative_path(args.get("destination") or args.get("to") or args.get("target"))
+        if dst and dst != "(unspecified path)":
+            return f"Move '{src}' to '{dst}' in your workspace."
+        return f"Move '{src}' in your workspace."
+
+    # Memory operations
+    if normalized in ("memory_write", "write_note", "edit_note", "save_memory"):
+        title = str(
+            args.get("title") or args.get("key") or args.get("path") or "Untitled note"
+        ).strip()
+        return f"Save a note titled '{title}' to your local memory."
+
+    if normalized in ("memory_delete", "delete_note"):
+        title = str(
+            args.get("title") or args.get("key") or args.get("path") or "note"
+        ).strip()
+        return f"Delete the note '{title}' from your local memory."
+
+    # Playwright / browser operations
+    if normalized in ("browser_navigate", "navigate", "goto", "open_url"):
+        url = str(args.get("url") or args.get("href") or "").strip() or "the requested URL"
+        return f"Open '{url}' in the headless browser."
+
+    if normalized in ("browser_take_screenshot", "take_screenshot", "screenshot"):
+        return "Take a screenshot of the current browser page."
+
+    if normalized in ("browser_click", "click"):
+        el = str(
+            args.get("element") or args.get("selector") or args.get("ref") or "the target element"
+        ).strip()
+        return f"Click '{el}' on the current webpage."
+
+    if normalized in ("browser_type", "browser_fill_form", "fill_form", "type"):
+        el = str(
+            args.get("element") or args.get("selector") or args.get("ref") or "the form fields"
+        ).strip()
+        return f"Enter text into '{el}' on the current webpage."
+
+    # Generic fallback for any custom MCP tool
+    display_tool = normalized or tool_name
+    return f"Run '{display_tool}' on connector '{sid}' with the parameters shown below."
+
+
 @dataclass
 class PendingApproval:
     approval_id: str
@@ -300,11 +410,15 @@ class PendingApproval:
     task_title: Optional[str] = None
     isolation_backend: Optional[str] = None
     docker_network: Optional[str] = None
+    summary: Optional[str] = None
     created_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
 
     def to_dict(self) -> dict[str, Any]:
+        plain_summary = self.summary or describe_tool_action_plain_english(
+            self.server_id, self.tool_name, self.arguments
+        )
         payload: dict[str, Any] = {
             "approval_id": self.approval_id,
             "tool_call_id": self.tool_call_id or "",
@@ -314,6 +428,7 @@ class PendingApproval:
             "display_name": format_display_name(self.server_id, self.tool_name),
             "arguments": self.arguments,
             "reason": self.reason,
+            "summary": plain_summary,
             "task_id": self.task_id,
             "run_id": self.run_id,
             "task_title": self.task_title,

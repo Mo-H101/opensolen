@@ -163,6 +163,7 @@ export interface ToolApprovalRequest {
   display_name: string;
   arguments: Record<string, unknown>;
   reason: string;
+  summary?: string;
   task_id?: string | null;
   run_id?: string | null;
   task_title?: string | null;
@@ -258,6 +259,9 @@ export interface BackendMessage {
   branch_index?: number;
   branch_count?: number;
   sibling_ids?: number[];
+  incomplete?: boolean;
+  incomplete_reason?: string | null;
+  resume_available?: boolean;
 }
 
 export interface ResearchSourceItem {
@@ -365,6 +369,25 @@ export interface StreamCallbacks {
     denied?: boolean;
     images?: ImageAttachment[];
   }) => void;
+  onStatus?: (data: {
+    stage?: string;
+    message?: string;
+    auto_web_search?: boolean;
+    source_count?: number;
+  }) => void;
+  onModelSwitch?: (data: {
+    from_model?: string;
+    to_model?: string;
+    reason?: string;
+    message?: string;
+  }) => void;
+  onPartialSaved?: (data: {
+    conversation_id: string;
+    message_id: number | null;
+    incomplete: boolean;
+    incomplete_reason?: string | null;
+    resume_available?: boolean;
+  }) => void;
   onTitle?: (data: { conversation_id: string; title: string }) => void;
   onDone?: (data: {
     conversation_id: string;
@@ -373,6 +396,9 @@ export interface StreamCallbacks {
     mode?: string;
     auto_mode?: boolean;
     stopped: boolean;
+    incomplete?: boolean;
+    incomplete_reason?: string | null;
+    resume_available?: boolean;
     images?: ImageAttachment[];
   }) => void;
   onError?: (error: string) => void;
@@ -1108,7 +1134,7 @@ async function consumeSSE(
         source_count: typeof parsed.source_count === 'number' ? parsed.source_count : 0,
         warnings: Array.isArray(parsed.warnings) ? (parsed.warnings as string[]) : undefined,
       });
-    } else if (eventName === 'tool_approval_required') {
+    } else if (eventName === 'tool_approval_required' || eventName === 'approval_required') {
       callbacks.onToolApprovalRequired?.({
         approval_id: String(parsed.approval_id || ''),
         tool_call_id: String(parsed.tool_call_id || ''),
@@ -1120,10 +1146,34 @@ async function consumeSSE(
             ? (parsed.arguments as Record<string, unknown>)
             : {},
         reason: String(parsed.reason || 'Requires confirmation before executing.'),
+        summary: typeof parsed.summary === 'string' ? parsed.summary : undefined,
         isolation_backend:
           typeof parsed.isolation_backend === 'string' ? parsed.isolation_backend : undefined,
         docker_network:
           typeof parsed.docker_network === 'string' ? parsed.docker_network : undefined,
+      });
+    } else if (eventName === 'status') {
+      callbacks.onStatus?.({
+        stage: typeof parsed.stage === 'string' ? parsed.stage : undefined,
+        message: typeof parsed.message === 'string' ? parsed.message : undefined,
+        auto_web_search: Boolean(parsed.auto_web_search),
+        source_count: typeof parsed.source_count === 'number' ? parsed.source_count : undefined,
+      });
+    } else if (eventName === 'model_switch') {
+      callbacks.onModelSwitch?.({
+        from_model: typeof parsed.from_model === 'string' ? parsed.from_model : undefined,
+        to_model: typeof parsed.to_model === 'string' ? parsed.to_model : undefined,
+        reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+        message: typeof parsed.message === 'string' ? parsed.message : undefined,
+      });
+    } else if (eventName === 'partial_saved') {
+      callbacks.onPartialSaved?.({
+        conversation_id: String(parsed.conversation_id || ''),
+        message_id: typeof parsed.message_id === 'number' ? parsed.message_id : null,
+        incomplete: Boolean(parsed.incomplete),
+        incomplete_reason:
+          typeof parsed.incomplete_reason === 'string' ? parsed.incomplete_reason : null,
+        resume_available: Boolean(parsed.resume_available ?? parsed.incomplete),
       });
     } else if (eventName === 'tool_start') {
       callbacks.onToolStart?.({
@@ -1178,6 +1228,9 @@ async function consumeSSE(
           mode?: string;
           auto_mode?: boolean;
           stopped: boolean;
+          incomplete?: boolean;
+          incomplete_reason?: string | null;
+          resume_available?: boolean;
           images?: ImageAttachment[];
         }
       );
@@ -1207,6 +1260,51 @@ async function consumeSSE(
   if (buffer.trim()) {
     dispatchBlock(buffer);
   }
+}
+
+export async function fetchActiveStreamIds(): Promise<string[]> {
+  try {
+    const res = await apiFetch('/api/chat/streams/active');
+    if (!res.ok) return [];
+    const data = await parseJsonResponse<{ active_conversation_ids?: string[] }>(res);
+    return Array.isArray(data.active_conversation_ids) ? data.active_conversation_ids : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchConversationPendingApprovals(
+  conversationId: string
+): Promise<ToolApprovalRequest[]> {
+  try {
+    const res = await apiFetch(
+      `/api/tasks/pending-approvals?conversation_id=${encodeURIComponent(conversationId)}`
+    );
+    if (!res.ok) return [];
+    const data = await parseJsonResponse<{ approvals?: ToolApprovalRequest[] }>(res);
+    return Array.isArray(data.approvals) ? data.approvals : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function streamContinueMessage(
+  payload: {
+    conversation_id: string;
+    message_id?: number | null;
+    model?: string;
+    assistant?: string;
+  },
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await apiFetch('/api/chat/continue', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  await consumeSSE(res, callbacks);
 }
 
 export async function resumeChatStream(

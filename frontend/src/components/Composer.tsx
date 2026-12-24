@@ -666,7 +666,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 handleSendClick();
               }
             }}
-            placeholder={`Message ${BRAND.display_name}... (type / for personas, paste an image, or drop a PDF)`}
+            placeholder="Ask OpenSolen"
             className="composer-textarea w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-base sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] max-h-[180px]"
           />
 

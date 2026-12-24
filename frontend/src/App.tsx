@@ -22,6 +22,7 @@ import {
   deleteKnowledgeSource,
   deleteNotebook,
   deleteTask,
+  fetchActiveStreamIds,
   fetchAssistants,
   fetchAuthStatus,
   fetchConversation,
@@ -140,6 +141,7 @@ export default function App() {
   // Core navigation & layout state
   const [conversations, setConversations] = useState<UIConversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const [activeStreamIds, setActiveStreamIds] = useState<string[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -394,6 +396,7 @@ export default function App() {
     handleSendMessage,
     handleRegenerate,
     handleSubmitEditMessage,
+    handleContinueMessage,
     handleResumeStream,
   } = useChatStream({
     activeConvId,
@@ -519,8 +522,56 @@ export default function App() {
       }
 
       try {
-        const list = await fetchConversations();
-        if (!cancelled) setConversations(list.map(mapSummary));
+        const [list, liveStreamIds] = await Promise.all([
+          fetchConversations(),
+          fetchActiveStreamIds(),
+        ]);
+        if (!cancelled) {
+          const mappedList = list.map(mapSummary);
+          setConversations(mappedList);
+          setActiveStreamIds(liveStreamIds);
+
+          // Restore active conversation from URL (?chat=<id>) or sessionStorage on refresh
+          let persistedId: string | null = null;
+          try {
+            const urlParams = new URLSearchParams(window.location.search);
+            persistedId =
+              urlParams.get('chat') ||
+              window.sessionStorage.getItem('opensolen.active_conversation_id');
+          } catch {
+            persistedId = null;
+          }
+          if (persistedId && mappedList.some((c) => c.id === persistedId)) {
+            setActiveConvId(persistedId);
+            setInput(getDraftForConversation(persistedId));
+            fetchConversation(persistedId, { limit: 50 })
+              .then((detail) => {
+                if (cancelled) return;
+                if (detail.assistant) setSelectedAssistant(detail.assistant);
+                setActiveNotebookId(detail.notebook_id ?? null);
+                setConversations((prev) =>
+                  prev.map((c) =>
+                    c.id === persistedId
+                      ? {
+                          ...c,
+                          title: detail.title || c.title,
+                          assistant: detail.assistant || c.assistant,
+                          notebookId: detail.notebook_id ?? c.notebookId,
+                          messages: mapBackendMessages(detail.messages || []),
+                          loaded: true,
+                          hasMoreMessages: Boolean(detail.has_more),
+                          nextBeforeId: detail.next_before_id ?? null,
+                        }
+                      : c
+                  )
+                );
+                if (liveStreamIds.includes(persistedId)) {
+                  void handleResumeStream(persistedId);
+                }
+              })
+              .catch(() => {});
+          }
+        }
       } catch {
         if (!cancelled) showToast(`Could not connect to ${BRAND.display_name} backend`);
       }
@@ -783,6 +834,40 @@ export default function App() {
       textareaRef.current?.focus();
     }
   }, [hasOpenOverlay, pendingApproval]);
+
+  // Persist activeConvId to sessionStorage and URL (?chat=<id>) for refresh resilience
+  useEffect(() => {
+    try {
+      if (activeConvId && !activeConvId.startsWith('temp-')) {
+        window.sessionStorage.setItem('opensolen.active_conversation_id', activeConvId);
+        const url = new URL(window.location.href);
+        if (url.searchParams.get('chat') !== activeConvId) {
+          url.searchParams.set('chat', activeConvId);
+          window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+        }
+      } else if (activeConvId === null) {
+        window.sessionStorage.removeItem('opensolen.active_conversation_id');
+        const url = new URL(window.location.href);
+        if (url.searchParams.has('chat')) {
+          url.searchParams.delete('chat');
+          window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+        }
+      }
+    } catch {
+      // Ignore storage/history restrictions
+    }
+  }, [activeConvId]);
+
+  // Keep sidebar activeStreamIds synced with local streamingConvId
+  useEffect(() => {
+    if (streamingConvId) {
+      setActiveStreamIds((prev) =>
+        prev.includes(streamingConvId) ? prev : [...prev, streamingConvId]
+      );
+    } else {
+      void fetchActiveStreamIds().then(setActiveStreamIds).catch(() => {});
+    }
+  }, [streamingConvId]);
 
   useEffect(() => {
     if (!authChecked || isLocked || showDashboard) return;
@@ -1729,6 +1814,7 @@ export default function App() {
         onLinkSourceToNotebook={(nbId, srcId) => void handleLinkSourceToNotebook(nbId, srcId)}
         onDeleteKnowledgeSource={(srcId) => void handleDeleteKnowledgeSource(srcId)}
         activeConvId={activeConvId}
+        activeStreamIds={activeStreamIds}
         filteredConvs={filteredConvs}
         groupedConvs={groupedConvs}
         onSelectConversation={(id) => void handleSelectConversation(id)}
@@ -1971,6 +2057,7 @@ export default function App() {
               onSubmitEdit={(i) => void handleSubmitEditMessage(i)}
               onCopy={handleCopyMessage}
               onRegenerate={(i) => void handleRegenerate(i)}
+              onContinue={(m) => void handleContinueMessage(m)}
               onFeedback={handleFeedback}
               onApprovalDecision={handleToolApprovalDecision}
               onPreviewArtifact={setActiveArtifact}

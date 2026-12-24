@@ -113,8 +113,13 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
     return exe ? [exe, ...rawArgs] : rawArgs;
   }, [isTerminalCmd, approval.arguments]);
 
+  const plainSummary = (approval.summary || '').trim();
+
   const detectedUnicodeCodes = useMemo(() => {
     const codes = new Set<string>();
+    if (plainSummary) {
+      scanUnicodeXray(plainSummary, { mode: 'prose' }).uniqueHexCodes.forEach((c) => codes.add(c));
+    }
     const reasonScan = scanUnicodeXray(displayReason || '', { mode: 'prose' });
     reasonScan.uniqueHexCodes.forEach((c) => codes.add(c));
 
@@ -125,7 +130,7 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
     argsScan.uniqueHexCodes.forEach((c) => codes.add(c));
 
     return Array.from(codes);
-  }, [displayReason, approval.tool_name, serializedArgs]);
+  }, [plainSummary, displayReason, approval.tool_name, serializedArgs]);
 
   return (
     <section
@@ -179,14 +184,27 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
                 />
               </span>
             </div>
-            <p
-              dir="auto"
-              className={`text-[11px] mt-1 leading-relaxed ${
-                isDark ? 'text-zinc-300' : 'text-slate-700'
-              }`}
-            >
-              <XrayText text={displayReason} mode="prose" isDark={isDark} />
-            </p>
+            {plainSummary && (
+              <p
+                dir="auto"
+                data-testid="tool-approval-summary"
+                className={`text-[13px] font-medium mt-1.5 leading-snug ${
+                  isDark ? 'text-zinc-100' : 'text-slate-900'
+                }`}
+              >
+                <XrayText text={plainSummary} mode="prose" isDark={isDark} />
+              </p>
+            )}
+            {displayReason && displayReason !== plainSummary && (
+              <p
+                dir="auto"
+                className={`text-[11px] mt-1 leading-relaxed ${
+                  isDark ? 'text-zinc-400' : 'text-slate-600'
+                }`}
+              >
+                <XrayText text={displayReason} mode="prose" isDark={isDark} />
+              </p>
+            )}
           </div>
         </div>
       </div>

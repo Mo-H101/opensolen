@@ -117,6 +117,7 @@ interface SidebarProps {
   onDeleteKnowledgeSource: (sourceId: string) => void;
   // Conversations
   activeConvId: string | null;
+  activeStreamIds?: string[];
   filteredConvs: UIConversation[];
   groupedConvs: Record<string, UIConversation[]>;
   onSelectConversation: (convId: string) => void;
@@ -203,6 +204,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onLinkSourceToNotebook,
   onDeleteKnowledgeSource,
   activeConvId,
+  activeStreamIds = [],
   filteredConvs,
   groupedConvs,
   onSelectConversation,
@@ -760,6 +762,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <div className="space-y-0.5">
                         {items.map((conv) => {
                           const isActive = conv.id === activeConvId;
+                          const isStreamingRow =
+                            activeStreamIds.includes(conv.id) || (isGenerating && isActive);
                           const isEditing = renamingConvId === conv.id;
                           const isMoveOpen = moveMenuConvId === conv.id;
                           return (
@@ -805,6 +809,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                     <span className="block truncate">{conv.title}</span>
                                   )}
                                 </div>
+                                {isStreamingRow && !isEditing && (
+                                  <Loader2
+                                    data-testid={`sidebar-spinner-${conv.id}`}
+                                    aria-label="Generating response"
+                                    className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)] shrink-0"
+                                  />
+                                )}
 
                                 {!isEditing && (
                                   <div

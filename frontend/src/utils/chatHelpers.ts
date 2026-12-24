@@ -51,6 +51,18 @@ export function classifyConversationDateBucket(
   return 'Older';
 }
 
+function getRecencyTimestamp(item: { updatedAtIso?: string | null }): number {
+  if (!item.updatedAtIso) return 0;
+  const ts = Date.parse(item.updatedAtIso);
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
+export function sortConversationsByRecency<
+  T extends { updatedAtIso?: string | null },
+>(items: T[]): T[] {
+  return [...items].sort((a, b) => getRecencyTimestamp(b) - getRecencyTimestamp(a));
+}
+
 export function groupConversationsByDate<
   T extends { updatedAtIso?: string | null; group?: string },
 >(items: T[], now: Date = new Date()): Record<DateBucketLabel, T[]> {
@@ -61,7 +73,9 @@ export function groupConversationsByDate<
     Older: [],
   };
 
-  for (const item of items) {
+  const sorted = sortConversationsByRecency(items);
+
+  for (const item of sorted) {
     let bucket: DateBucketLabel;
     if (item.updatedAtIso) {
       bucket = classifyConversationDateBucket(item.updatedAtIso, now);

@@ -45,7 +45,7 @@ from app.services.tasks.runner import TaskRunner
 
 
 def test_migrations_idempotent_and_conversation_crud():
-    assert LATEST_DATABASE_VERSION == 15
+    assert LATEST_DATABASE_VERSION >= 15
     # Re-running migrate() on an already-migrated DB must succeed cleanly
     migrate()
 

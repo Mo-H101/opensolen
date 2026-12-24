@@ -21,6 +21,7 @@ from app.database.migrations.v012_indexes import migrate as migrate_v012
 from app.database.migrations.v013_fts5_search import migrate as migrate_v013
 from app.database.migrations.v014_message_images import migrate as migrate_v014
 from app.database.migrations.v015_message_branching import migrate as migrate_v015
+from app.database.migrations.v016_message_metadata import migrate as migrate_v016
 
 logger = logging.getLogger("opensolen.migrations")
 
@@ -39,6 +40,7 @@ MIGRATIONS = [
     (13, migrate_v013),
     (14, migrate_v014),
     (15, migrate_v015),
+    (16, migrate_v016),
 ]
 
 LATEST_DATABASE_VERSION = MIGRATIONS[-1][0]

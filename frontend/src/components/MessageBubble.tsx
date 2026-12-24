@@ -67,6 +67,7 @@ interface MessageBubbleProps {
   onSubmitEdit: (idx: number) => void;
   onCopy: (msgId: string, content: string) => void;
   onRegenerate: (idx: number) => void;
+  onContinue?: (msg: UIMessage) => void;
   onFeedback: (msgId: string, type: 'up' | 'down') => void;
   onApprovalDecision: (approvalId: string, approved: boolean) => Promise<void>;
   onPreviewArtifact?: (artifact: ArtifactPayload) => void;
@@ -104,6 +105,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onSubmitEdit,
   onCopy,
   onRegenerate,
+  onContinue,
   onFeedback,
   onApprovalDecision,
   onPreviewArtifact,
@@ -465,6 +467,16 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               hasFinalAnswer={Boolean(msg.content && msg.content.trim().length > 0)}
             />
 
+            {msg.autoWebSearched && (
+              <div
+                data-testid="auto-web-search-chip"
+                className="mb-2 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l1)] text-[var(--text-secondary)]"
+              >
+                <Sparkles className="w-3 h-3 text-[var(--accent-text)] shrink-0" />
+                <span>Searched the web</span>
+              </div>
+            )}
+
             {shouldShowLoadingShimmer({
               status: streamStatus ?? (isLastStreaming ? 'streaming' : 'idle'),
               latestAssistantContent: msg.content,
@@ -474,9 +486,16 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 data-testid="loading-shimmer"
                 className="pt-1 flex items-center gap-2 text-xs font-medium text-[var(--accent-text)]"
               >
+                <Loader2
+                  data-testid="turn-activity-spinner"
+                  aria-hidden="true"
+                  className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)] shrink-0"
+                />
                 <span className="opensolen-shimmer-text">
                   {pendingApproval
                     ? 'Waiting for your approval…'
+                    : msg.statusLabel
+                    ? msg.statusLabel
                     : msg.toolActivities?.some((t) => t.status === 'running')
                     ? 'Running tool…'
                     : msg.planSteps?.some((s) => s.status === 'in_progress')
@@ -498,6 +517,51 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     onPreviewArtifact={onPreviewArtifact}
                     hasAttachedImages={Boolean(msg.images && msg.images.length > 0)}
                   />
+                )}
+                {isLastStreaming && (
+                  <div
+                    data-testid="streaming-activity-indicator"
+                    className="mt-2 flex items-center gap-2 text-xs font-medium text-[var(--accent-text)]"
+                  >
+                    <Loader2
+                      data-testid="turn-activity-spinner"
+                      aria-hidden="true"
+                      className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)] shrink-0"
+                    />
+                    <span>{msg.statusLabel || 'Generating…'}</span>
+                  </div>
+                )}
+                {msg.modelSwitched && !isLastStreaming && (
+                  <div
+                    data-testid="model-switch-note"
+                    className="mt-2 inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]"
+                  >
+                    <Route className="w-3 h-3 text-[var(--accent-text)] shrink-0" />
+                    <span>Switched model to continue</span>
+                  </div>
+                )}
+                {!isLastStreaming && msg.incomplete && (
+                  <div
+                    data-testid="incomplete-recovery-banner"
+                    className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] px-3.5 py-2.5 text-xs"
+                  >
+                    <span className="text-[var(--text-secondary)]">
+                      {msg.incompleteReason === 'rate_limit'
+                        ? 'Paused — model rate limit reached. Your progress above was saved.'
+                        : 'Paused before completion. Your progress above was saved.'}
+                    </span>
+                    {onContinue && (
+                      <button
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={() => onContinue(msg)}
+                        data-testid="continue-generation-btn"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 transition-all disabled:opacity-50"
+                      >
+                        <span>Continue</span>
+                      </button>
+                    )}
+                  </div>
                 )}
                 {msg.memoryUpdates && msg.memoryUpdates.length > 0 && (
                   <div

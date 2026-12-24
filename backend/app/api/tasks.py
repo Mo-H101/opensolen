@@ -55,8 +55,18 @@ async def get_tasks():
 
 
 @router.get("/pending-approvals")
-async def get_task_pending_approvals():
-    return {"approvals": approval_broker.list_pending(task_only=True)}
+async def get_task_pending_approvals(
+    conversation_id: Optional[str] = Query(default=None),
+    include_chat: bool = Query(default=False),
+):
+    if conversation_id:
+        all_pending = approval_broker.list_pending(task_only=False)
+        return {
+            "approvals": [
+                item for item in all_pending if item.get("conversation_id") == conversation_id
+            ]
+        }
+    return {"approvals": approval_broker.list_pending(task_only=not include_chat)}
 
 
 @router.post("")

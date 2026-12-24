@@ -75,7 +75,7 @@ def _u(scheme: str, rest: str) -> str:
 
 
 def test_v015_migration_and_idempotent_linear_backfill(tmp_path: Path):
-    assert LATEST_DATABASE_VERSION == 15
+    assert LATEST_DATABASE_VERSION >= 15
 
     legacy_db = tmp_path / "legacy_v14.db"
     conn = sqlite3.connect(str(legacy_db))

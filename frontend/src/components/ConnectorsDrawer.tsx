@@ -16,7 +16,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { ToolServerInfo } from '../api/opensolen';
+import { approveToolPin, ToolServerInfo } from '../api/opensolen';
 import {
   CollapsiblePanel,
   CollapsibleRoot,
@@ -370,6 +370,42 @@ export const ConnectorsDrawer: React.FC<ConnectorsDrawerProps> = ({
                     >
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                       <span className="break-words min-w-0">{server.last_error}</span>
+                    </div>
+                  )}
+
+                  {/* Quarantined Tools Banner with One-Click Review & Re-approve */}
+                  {(server.quarantined_tools?.length || server.quarantined_count || 0) > 0 && (
+                    <div
+                      data-testid={`connector-quarantined-${server.id}`}
+                      className={`mt-2.5 px-2.5 py-2 rounded-xl border text-[11px] flex items-center justify-between gap-2 flex-wrap ${
+                        isDark
+                          ? 'bg-amber-500/10 border-amber-500/25 text-amber-200'
+                          : 'bg-amber-50 border-amber-200 text-amber-800'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {server.quarantined_tools?.length || server.quarantined_count} tool
+                          {(server.quarantined_tools?.length || server.quarantined_count) === 1 ? '' : 's'} quarantined
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void runServerAction(server.id, async () => {
+                            for (const pin of server.quarantined_tools || []) {
+                              await approveToolPin(pin.server_id, pin.tool_name);
+                            }
+                            await onReconnectServer(server.id);
+                            await onRefresh();
+                          })
+                        }
+                        className="px-2 py-0.5 rounded-lg text-[10px] font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 disabled:opacity-50"
+                      >
+                        Review &amp; Re-approve
+                      </button>
                     </div>
                   )}
 

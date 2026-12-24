@@ -438,6 +438,67 @@ def _schema_types(prop_schema: Any) -> set[str]:
     return set()
 
 
+_FILESYSTEM_SINGLE_PATH_KEYS: tuple[str, ...] = (
+    "path",
+    "source",
+    "destination",
+    "directory",
+    "dir",
+    "file_path",
+    "target",
+)
+
+
+def _resolve_relative_workspace_path(raw_path: str, workspace_root: Path) -> str:
+    """
+    Resolve a relative path against *workspace_root*, strictly rejecting `..` or
+    symlink escapes outside *workspace_root*. Leaves already-absolute paths intact.
+    """
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        return raw_path
+    p = Path(cleaned)
+    if p.is_absolute():
+        return cleaned
+    root = workspace_root.resolve()
+    candidate = (root / p).resolve()
+    if not candidate.is_relative_to(root):
+        raise ValueError(
+            f"Blocked relative filesystem path '{cleaned}': escapes workspace directory."
+        )
+    return str(candidate)
+
+
+def resolve_filesystem_tool_arguments(
+    args: dict[str, Any],
+    *,
+    workspace_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Resolve relative `path`/`source`/`destination`/`paths[]` arguments for the
+    `filesystem` MCP server against `workspace_dir` after verifying no traversal
+    or symlink escape.
+    """
+    if not isinstance(args, dict):
+        return {}
+    root = (workspace_dir or settings.workspace_path).resolve()
+    updated = dict(args)
+    for key in _FILESYSTEM_SINGLE_PATH_KEYS:
+        val = updated.get(key)
+        if isinstance(val, str) and val.strip():
+            updated[key] = _resolve_relative_workspace_path(val, root)
+    paths_val = updated.get("paths")
+    if isinstance(paths_val, list):
+        resolved_list: list[Any] = []
+        for item in paths_val:
+            if isinstance(item, str) and item.strip():
+                resolved_list.append(_resolve_relative_workspace_path(item, root))
+            else:
+                resolved_list.append(item)
+        updated["paths"] = resolved_list
+    return updated
+
+
 def coerce_tool_arguments(
     raw_name: str,
     args: dict[str, Any],
@@ -1352,11 +1413,27 @@ class MCPManager:
 
     def list_servers(self) -> list[dict[str, Any]]:
         self._ensure_loaded()
-        return [
-            self._servers[sid].to_status_dict()
-            for sid in self._server_order
-            if sid in self._servers
-        ]
+        all_quarantined = mcp_pin_store.list_quarantined()
+        by_server: dict[str, list[dict[str, Any]]] = {}
+        for item in all_quarantined:
+            sid = str(item.get("server_id") or "").strip()
+            if sid:
+                by_server.setdefault(sid, []).append(item)
+
+        result: list[dict[str, Any]] = []
+        for sid in self._server_order:
+            if sid not in self._servers:
+                continue
+            status = self._servers[sid].to_status_dict()
+            q_tools = list(by_server.get(sid, []))
+            for prov in status.get("providers") or []:
+                pid = str(prov.get("id") or "").strip()
+                if pid and pid in by_server:
+                    q_tools.extend(by_server[pid])
+            status["quarantined_tools"] = q_tools
+            status["quarantined_count"] = len(q_tools)
+            result.append(status)
+        return result
 
     def get_server_config(self, server_id: str) -> Optional[dict[str, Any]]:
         self._ensure_loaded()
@@ -1507,6 +1584,21 @@ class MCPManager:
                 server_id,
                 raw_name,
             )
+
+        if server_id == "filesystem":
+            try:
+                safe_args = resolve_filesystem_tool_arguments(
+                    safe_args,
+                    workspace_dir=settings.workspace_path,
+                )
+            except ValueError as exc:
+                logger.warning(
+                    "Blocked unsafe relative filesystem path for '%s__%s': %s",
+                    server_id,
+                    raw_name,
+                    exc,
+                )
+                return str(exc), False, []
 
         if server.transport == "chain":
             output, ok = await self._call_chain_tool(server, raw_name, safe_args)

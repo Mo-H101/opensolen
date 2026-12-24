@@ -18,6 +18,7 @@ import json
 import logging
 from pathlib import Path
 import platform
+import re
 import sys
 import threading
 from typing import Any, Optional
@@ -37,8 +38,11 @@ from app.core.redaction import secret_redactor
 from app.core.vault import SecretsVault, atomic_write_bytes, get_vault
 from app.services.auth import hash_passphrase_async
 from app.services.llm.router_key_sync import (
+    EXTRA_ROUTER_KEYS_VAULT_KEY,
+    MANAGED_ROUTER_PLATFORMS,
     ROUTER_SYNCED_SECRET_FIELDS,
     get_router_active_platforms,
+    load_extra_router_keys,
     sync_vault_keys_to_router,
 )
 from app.services.packs.download_manager import download_manager
@@ -279,9 +283,18 @@ class SettingsStore:
 
     def get_masked_secrets(self) -> dict[str, dict[str, Any]]:
         vault_data = self.vault.load()
+        extra_map = load_extra_router_keys(vault_data)
         masked: dict[str, dict[str, Any]] = {}
         for field_name, vault_key in SECRET_FIELD_TO_VAULT_KEY.items():
-            masked[field_name] = _mask_secret(vault_data.get(vault_key))
+            info = _mask_secret(vault_data.get(vault_key))
+            platform = ROUTER_SYNCED_SECRET_FIELDS.get(field_name)
+            if platform:
+                primary_val = (vault_data.get(vault_key) or "").strip()
+                extras = [k for k in extra_map.get(platform, []) if k != primary_val]
+                total_keys = (1 if primary_val else 0) + len(extras)
+                if total_keys > 1:
+                    info["key_count"] = total_keys
+            masked[field_name] = info
         return masked
 
     def get_settings(self) -> dict[str, Any]:
@@ -472,6 +485,381 @@ class SettingsStore:
         if router_sync_result is not None:
             result["router_sync"] = router_sync_result
         return result
+
+    def import_bulk_keys(
+        self,
+        raw_content: str,
+        *,
+        dry_run: bool = False,
+        router_db_path: Path | None = None,
+        router_encryption_key_hex: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Parse and import multiple provider API keys from `.json`, `.env`, or plain
+        multi-line text into DPAPI `secrets.vault` and sync ALL imported router keys
+        (including multiple keys per provider for rotation/failover) into Model Router.
+
+        NEVER logs or returns raw API keys — returns a strictly masked summary only.
+        """
+        parsed = parse_bulk_api_keys(raw_content)
+        grouped: dict[str, list[str]] = parsed["grouped"]
+        skipped: list[dict[str, Any]] = parsed["skipped"]
+
+        if dry_run:
+            preview_items: list[dict[str, Any]] = []
+            for provider, keys in grouped.items():
+                for key_val in keys:
+                    preview_items.append(
+                        {
+                            "provider": provider,
+                            "provider_label": BULK_PROVIDER_LABELS.get(provider, provider.title()),
+                            "masked_key": mask_api_key_preview(key_val),
+                            "status": "ready",
+                        }
+                    )
+            return {
+                "dry_run": True,
+                "imported_count": 0,
+                "detected_count": len(preview_items),
+                "providers": sorted(grouped.keys()),
+                "items": preview_items,
+                "skipped": skipped,
+            }
+
+        vault_data = self.vault.load()
+        extra_map = load_extra_router_keys(vault_data)
+        vault_updates: dict[str, str] = {}
+        touched_router_platforms: list[str] = []
+        imported_items: list[dict[str, Any]] = []
+
+        for provider, incoming_keys in grouped.items():
+            primary_vault_key = BULK_PROVIDER_TO_VAULT_KEY.get(provider)
+            if not primary_vault_key or not incoming_keys:
+                continue
+
+            if provider in MANAGED_ROUTER_PLATFORMS:
+                existing_primary = (vault_data.get(primary_vault_key) or "").strip()
+                existing_extras = list(extra_map.get(provider, []))
+                merged: list[str] = []
+                for k in [existing_primary, *existing_extras, *incoming_keys]:
+                    cleaned = (k or "").strip()
+                    if cleaned and cleaned not in merged:
+                        secret_redactor.register(cleaned)
+                        merged.append(cleaned)
+                if merged:
+                    vault_updates[primary_vault_key] = merged[0]
+                    if len(merged) > 1:
+                        extra_map[provider] = merged[1:]
+                    elif provider in extra_map:
+                        del extra_map[provider]
+                    touched_router_platforms.append(provider)
+            else:
+                vault_updates[primary_vault_key] = incoming_keys[0]
+
+            for key_val in incoming_keys:
+                imported_items.append(
+                    {
+                        "provider": provider,
+                        "provider_label": BULK_PROVIDER_LABELS.get(provider, provider.title()),
+                        "masked_key": mask_api_key_preview(key_val),
+                        "status": "imported",
+                    }
+                )
+
+        if extra_map:
+            vault_updates[EXTRA_ROUTER_KEYS_VAULT_KEY] = json.dumps(
+                extra_map, sort_keys=True, ensure_ascii=False
+            )
+        elif EXTRA_ROUTER_KEYS_VAULT_KEY in vault_data:
+            self.vault.delete(EXTRA_ROUTER_KEYS_VAULT_KEY)
+
+        if vault_updates:
+            self.vault.update_many(vault_updates)
+
+        router_sync_result: dict[str, Any] | None = None
+        if touched_router_platforms:
+            router_sync_result = sync_vault_keys_to_router(
+                vault=self.vault,
+                db_path=router_db_path,
+                encryption_key_hex=router_encryption_key_hex,
+                platforms=touched_router_platforms,
+            )
+
+        logger.info(
+            "Bulk imported %d API key(s) across providers=%s (skipped=%d).",
+            len(imported_items),
+            sorted(grouped.keys()),
+            len(skipped),
+        )
+
+        return {
+            "dry_run": False,
+            "imported_count": len(imported_items),
+            "detected_count": len(imported_items),
+            "providers": sorted(grouped.keys()),
+            "items": imported_items,
+            "skipped": skipped,
+            "router_sync": router_sync_result,
+            "settings": self.get_settings(),
+        }
+
+
+MAX_BULK_IMPORT_BYTES = 64 * 1024  # 64 KB hard cap
+
+BULK_PROVIDER_TO_VAULT_KEY: dict[str, str] = {
+    "groq": "GROQ_API_KEY",
+    "nvidia": "NVIDIA_API_KEY",
+    "google": "GOOGLE_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+    "cohere": "COHERE_API_KEY",
+    "cerebras": "CEREBRAS_API_KEY",
+    "huggingface": "HUGGINGFACE_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "you": "YOU_API_KEY",
+    "tavily": "TAVILY_API_KEY",
+    "brave": "BRAVE_API_KEY",
+}
+
+BULK_PROVIDER_LABELS: dict[str, str] = {
+    "groq": "GroqCloud",
+    "nvidia": "NVIDIA NIM",
+    "google": "Google AI Studio",
+    "openrouter": "OpenRouter",
+    "mistral": "Mistral",
+    "cohere": "Cohere",
+    "cerebras": "Cerebras",
+    "huggingface": "HuggingFace",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "deepseek": "DeepSeek",
+    "you": "You.com",
+    "tavily": "Tavily",
+    "brave": "Brave Search",
+}
+
+_PROVIDER_ALIAS_MAP: dict[str, str] = {
+    "groq": "groq",
+    "groqcloud": "groq",
+    "nvidia": "nvidia",
+    "nvidia_nim": "nvidia",
+    "nim": "nvidia",
+    "google": "google",
+    "google_ai": "google",
+    "google_ai_studio": "google",
+    "gemini": "google",
+    "openrouter": "openrouter",
+    "mistral": "mistral",
+    "cohere": "cohere",
+    "cerebras": "cerebras",
+    "huggingface": "huggingface",
+    "hf": "huggingface",
+    "openai": "openai",
+    "anthropic": "anthropic",
+    "claude": "anthropic",
+    "deepseek": "deepseek",
+    "you": "you",
+    "youcom": "you",
+    "tavily": "tavily",
+    "brave": "brave",
+}
+
+_PLACEHOLDER_KEY_TOKENS: frozenset[str] = frozenset(
+    {
+        "your-api-key",
+        "your_api_key",
+        "your-api-key-here",
+        "your_api_key_here",
+        "changeme",
+        "replace_me",
+        "replace-me",
+        "none",
+        "null",
+        "todo",
+        "xxx",
+        "xxxx",
+        "test",
+    }
+)
+
+
+def mask_api_key_preview(raw_key: str) -> str:
+    """Return a safe masked preview (never exposing raw secret)."""
+    val = (raw_key or "").strip()
+    if len(val) < 10:
+        return "••••••••"
+    prefix_match = re.match(r"^(gsk_|nvapi-|AIza|sk-or-|sk-ant-|sk-|hf_|csk_|tvly-)", val)
+    if prefix_match:
+        return f"{prefix_match.group(1)}••••{val[-4:]}"
+    return f"••••{val[-4:]}"
+
+
+def detect_provider_from_key(raw_key: str) -> Optional[str]:
+    """Infer canonical provider slug from well-known API key prefixes."""
+    val = (raw_key or "").strip()
+    if not val:
+        return None
+    if val.startswith("gsk_"):
+        return "groq"
+    if val.startswith("nvapi-"):
+        return "nvidia"
+    if val.startswith("AIza"):
+        return "google"
+    if val.startswith("sk-or-"):
+        return "openrouter"
+    if val.startswith("hf_"):
+        return "huggingface"
+    if val.startswith("csk-"):
+        return "cerebras"
+    if val.startswith("sk-ant-"):
+        return "anthropic"
+    if val.startswith("tvly-"):
+        return "tavily"
+    if val.startswith("BSA") and len(val) >= 20:
+        return "brave"
+    if val.startswith("sk-") and len(val) >= 20:
+        return "openai"
+    return None
+
+
+def _normalize_provider_name(raw_name: str) -> Optional[str]:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", str(raw_name or "").strip().lower()).strip("_")
+    if not cleaned:
+        return None
+    # Strip trailing numeric suffixes (e.g. groq_api_key_2, nvidia_2) and _api_key / _token / _key
+    cleaned = re.sub(r"(?:_keys?|_tokens?)?(?:_\d+)+$", "", cleaned)
+    cleaned = re.sub(r"(?:_api_keys?|_api_tokens?|_keys?|_tokens?)$", "", cleaned)
+    cleaned = re.sub(r"(?:_\d+)+$", "", cleaned)
+    return _PROVIDER_ALIAS_MAP.get(cleaned)
+
+
+def _is_plausible_api_key(val: str) -> bool:
+    cleaned = (val or "").strip()
+    if len(cleaned) < 8 or any(ch.isspace() for ch in cleaned):
+        return False
+    low = cleaned.lower()
+    if low in _PLACEHOLDER_KEY_TOKENS or low.startswith(("your_", "your-", "<your", "example")):
+        return False
+    return True
+
+
+def _strip_env_value(raw_val: str) -> str:
+    val = (raw_val or "").strip()
+    if not val:
+        return ""
+    if (val.startswith('"') and '"' in val[1:]) or (val.startswith("'") and "'" in val[1:]):
+        quote = val[0]
+        end_idx = val.find(quote, 1)
+        return val[1:end_idx].strip()
+    if " #" in val:
+        val = val.split(" #", 1)[0].strip()
+    return val.strip()
+
+
+def parse_bulk_api_keys(raw_content: str) -> dict[str, Any]:
+    """
+    Parse bulk API keys from `.json`, `.env`, or plain multi-line text.
+    Registers every detected key with `secret_redactor` immediately.
+    """
+    if not isinstance(raw_content, str):
+        raise ValueError("Import content must be a text string.")
+    encoded_size = len(raw_content.encode("utf-8", errors="ignore"))
+    if encoded_size > MAX_BULK_IMPORT_BYTES:
+        raise ValueError("Import payload exceeds 64 KB limit.")
+    stripped = raw_content.strip()
+    if not stripped:
+        return {"grouped": {}, "skipped": []}
+
+    grouped: dict[str, list[str]] = {}
+    skipped: list[dict[str, Any]] = []
+
+    def _add_key(provider_hint: Optional[str], raw_val: str, source_ref: str) -> None:
+        val = (raw_val or "").strip()
+        if not val:
+            return
+        if not _is_plausible_api_key(val):
+            skipped.append({"source": source_ref, "reason": "Placeholder or too short"})
+            return
+        secret_redactor.register(val)
+        provider = provider_hint or detect_provider_from_key(val)
+        if not provider or provider not in BULK_PROVIDER_TO_VAULT_KEY:
+            skipped.append({"source": source_ref, "reason": "Unrecognized provider"})
+            return
+        bucket = grouped.setdefault(provider, [])
+        if val not in bucket:
+            bucket.append(val)
+
+    # 1. Try JSON format first
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed_json = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed_json = None
+
+        if parsed_json is not None:
+            def _walk_json(node: Any, provider_hint: Optional[str] = None, path_label: str = "json") -> None:
+                if isinstance(node, str):
+                    for part in [p.strip() for p in node.split(",") if p.strip()]:
+                        _add_key(provider_hint, part, path_label)
+                elif isinstance(node, list):
+                    for idx, item in enumerate(node, start=1):
+                        _walk_json(item, provider_hint, f"{path_label}[{idx}]")
+                elif isinstance(node, dict):
+                    # Entry object like {"provider": "groq", "key": "gsk_..."}
+                    raw_prov = node.get("provider") or node.get("platform") or node.get("service")
+                    raw_key = node.get("key") or node.get("api_key") or node.get("apiKey") or node.get("token") or node.get("value")
+                    if raw_prov is not None and raw_key is not None:
+                        p = _normalize_provider_name(str(raw_prov))
+                        _walk_json(raw_key, p, f"{path_label}.{raw_prov}")
+                        return
+                    for k, v in node.items():
+                        k_low = str(k).strip().lower()
+                        if k_low in ("keys", "api_keys", "apikeys", "providers", "secrets", "tokens"):
+                            _walk_json(v, provider_hint, f"{path_label}.{k}")
+                        else:
+                            p = _normalize_provider_name(str(k))
+                            if p is not None:
+                                _walk_json(v, p, str(k))
+                            elif isinstance(v, (dict, list)):
+                                _walk_json(v, provider_hint, f"{path_label}.{k}")
+                            elif isinstance(v, str):
+                                detected = detect_provider_from_key(v)
+                                if detected:
+                                    _add_key(detected, v, str(k))
+                                else:
+                                    skipped.append({"source": str(k), "reason": "Unrecognized provider key"})
+
+            _walk_json(parsed_json)
+            return {"grouped": grouped, "skipped": skipped}
+
+    # 2. Parse `.env` lines and plain multi-line keys
+    for line_no, raw_line in enumerate(stripped.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        if line.lower().startswith("export "):
+            line = line[7:].strip()
+
+        if "=" in line:
+            lhs, rhs = line.split("=", 1)
+            var_name = lhs.strip()
+            val_str = _strip_env_value(rhs)
+            if not val_str:
+                continue
+            prov_hint = _normalize_provider_name(var_name)
+            parts = [p.strip() for p in val_str.split(",") if p.strip()]
+            for part in parts:
+                _add_key(prov_hint, part, var_name or f"line {line_no}")
+        else:
+            # Plain single-key-per-line (strip trailing commas/quotes)
+            token = line.strip(" ,;\"'")
+            if not token:
+                continue
+            _add_key(None, token, f"line {line_no}")
+
+    return {"grouped": grouped, "skipped": skipped}
 
 
 settings_store = SettingsStore()

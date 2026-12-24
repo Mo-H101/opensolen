@@ -68,11 +68,11 @@ function formatStatusLabel(pack: PackItem): string {
     case 'queued':
       return 'Queued';
     case 'downloading':
-      return `${Math.round(pack.progress_pct || 0)}%`;
+      return `${Math.min(99, Math.round(pack.progress_pct || 0))}%`;
     case 'paused':
       return `Paused (${Math.round(pack.progress_pct || 0)}%)`;
     case 'verifying':
-      return 'Verifying…';
+      return 'Verifying SHA-256…';
     case 'extracting':
       return 'Extracting…';
     default:
@@ -133,27 +133,56 @@ export const DownloadsPill: React.FC<DownloadsPillProps> = ({
     return null;
   }
 
+  const failedPacks = activePacks.filter((p) => p.status === 'failed');
+
+  const handleClearFailed = () => {
+    if (failedPacks.length === 0) return;
+    setDismissedFailedIds((prev) => {
+      const next = new Set(prev);
+      for (const fp of failedPacks) {
+        next.add(fp.id);
+      }
+      return next;
+    });
+    for (const fp of failedPacks) {
+      void onCancel(fp.id);
+    }
+  };
+
   return (
     <section
       aria-label="Active pack downloads"
       data-testid="sidebar-downloads-pill"
       className="mx-3 mb-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] p-2.5 space-y-2 shadow-sm"
     >
-      <button
-        type="button"
-        onClick={onOpenPacksSettings}
-        className="w-full flex items-center justify-between gap-2 text-start rounded-lg px-1 py-0.5 hover:bg-[var(--bg-l3)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-colors"
-      >
-        <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]">
-          <Download className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
-          <span>
-            Downloads ({activePacks.length})
+      <div className="flex items-center justify-between gap-1.5">
+        <button
+          type="button"
+          onClick={onOpenPacksSettings}
+          className="flex-1 min-w-0 flex items-center justify-between gap-2 text-start rounded-lg px-1 py-0.5 hover:bg-[var(--bg-l3)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-colors"
+        >
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)] truncate">
+            <Download className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+            <span className="truncate">
+              Downloads ({activePacks.length})
+            </span>
           </span>
-        </span>
-        <span className="text-[10px] font-medium text-[var(--accent-text)]">
-          Manage
-        </span>
-      </button>
+          <span className="text-[10px] font-medium text-[var(--accent-text)] shrink-0">
+            Manage
+          </span>
+        </button>
+
+        {failedPacks.length > 0 && (
+          <button
+            type="button"
+            onClick={handleClearFailed}
+            data-testid="downloads-clear-failed"
+            className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold border border-[var(--danger)]/40 text-[var(--danger)] hover:bg-[var(--danger)]/10 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-colors shrink-0"
+          >
+            Clear failed
+          </button>
+        )}
+      </div>
 
       <div className="space-y-2">
         {activePacks.map((pack) => {
@@ -207,7 +236,11 @@ export const DownloadsPill: React.FC<DownloadsPillProps> = ({
                     }}
                     aria-label={isFailed ? `Dismiss ${pack.name}` : `Cancel ${pack.name}`}
                     title={isFailed ? `Dismiss ${pack.name}` : `Cancel ${pack.name}`}
-                    className="p-1 rounded-md text-[var(--text-secondary)] hover:text-[var(--danger)] hover:bg-[var(--bg-l3)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-colors"
+                    className={
+                      isFailed
+                        ? 'inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border border-[var(--danger)]/40 text-[var(--danger)] hover:bg-[var(--danger)]/10 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-colors'
+                        : 'p-1 rounded-md text-[var(--text-secondary)] hover:text-[var(--danger)] hover:bg-[var(--bg-l3)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-colors'
+                    }
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -223,7 +256,7 @@ export const DownloadsPill: React.FC<DownloadsPillProps> = ({
                 </div>
               ) : (
                 <Progress
-                  value={isIndeterminate ? null : Math.round(pack.progress_pct || 0)}
+                  value={isIndeterminate ? null : Math.min(99, Math.round(pack.progress_pct || 0))}
                   label={formatStatusLabel(pack)}
                   aria-label={`${pack.name} download progress`}
                 />

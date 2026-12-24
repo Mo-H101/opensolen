@@ -93,6 +93,27 @@ ALLOWED_PACK_HOSTS: frozenset[str] = frozenset(
     }
 )
 
+# Explicit trusted HuggingFace CDN suffixes (dot-prefixed so lookalikes like
+# `evil-hf.co` or `hf.co.evil.com` are always rejected).
+ALLOWED_PACK_HOST_SUFFIXES: tuple[str, ...] = (
+    ".cdn.hf.co",
+    ".xethub.hf.co",
+    ".huggingface.co",
+)
+
+
+def is_allowed_pack_host(host: str) -> bool:
+    """Return True iff *host* is an exact trusted host or a subdomain of an allowed HuggingFace CDN suffix."""
+    normalized = (host or "").strip().rstrip(".").lower()
+    if not normalized:
+        return False
+    if normalized in ALLOWED_PACK_HOSTS:
+        return True
+    for suffix in ALLOWED_PACK_HOST_SUFFIXES:
+        if normalized.endswith(suffix) and len(normalized) > len(suffix):
+            return True
+    return False
+
 MAX_REDIRECT_HOPS = 5
 _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 DISK_SPACE_RESERVE_BYTES = 500 * 1024 * 1024  # 500 MiB
@@ -380,9 +401,9 @@ async def validate_pack_url(
     if not host:
         raise PackSecurityError("Pack download URL is missing a hostname.")
 
-    if host not in ALLOWED_PACK_HOSTS:
+    if not is_allowed_pack_host(host):
         raise PackSecurityError(
-            f"Blocked disallowed pack download host '{host}'. Allowed hosts: {sorted(ALLOWED_PACK_HOSTS)}"
+            f"Blocked disallowed pack download host '{host}'. Allowed hosts: {sorted(ALLOWED_PACK_HOSTS)} or suffixes {ALLOWED_PACK_HOST_SUFFIXES}"
         )
 
     port = parsed.port or 443
@@ -525,11 +546,14 @@ class PackDownloadManager:
                 status = "installed"
             bytes_downloaded = int(st.get("bytes_downloaded") or 0)
             total_bytes = int(st.get("total_bytes") or spec.get("expected_bytes") or 0)
-            progress_pct = (
-                100.0
-                if status == "installed"
-                else (round(min(100.0, (bytes_downloaded / total_bytes) * 100.0), 1) if total_bytes > 0 else 0.0)
-            )
+            if status == "installed":
+                progress_pct = 100.0
+            elif total_bytes > 0:
+                raw_pct = (bytes_downloaded / total_bytes) * 100.0
+                cap = 99.0 if status == "downloading" else 100.0
+                progress_pct = round(min(cap, raw_pct), 1)
+            else:
+                progress_pct = 0.0
             items.append(
                 {
                     **spec,
@@ -790,12 +814,44 @@ class PackDownloadManager:
 
         if proc.returncode != 0:
             err_text = (stderr_b or stdout_b or b"").decode("utf-8", errors="replace").strip()
-            if "No module named playwright" in err_text or "no module named 'playwright'" in err_text.lower():
+            missing_py_pw = (
+                "No module named playwright" in err_text
+                or "no module named 'playwright'" in err_text.lower()
+            )
+            npx_bin = shutil.which("npx") or shutil.which("npx.cmd")
+            if missing_py_pw and npx_bin:
+                try:
+                    npx_proc = await asyncio.create_subprocess_exec(
+                        npx_bin,
+                        "--yes",
+                        "playwright",
+                        "install",
+                        "chromium",
+                        env=env,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        creationflags=creationflags,
+                    )
+                    npx_out, npx_err = await asyncio.wait_for(npx_proc.communicate(), timeout=600.0)
+                    if npx_proc.returncode == 0:
+                        proc = npx_proc
+                    else:
+                        err_text = (npx_err or npx_out or b"").decode("utf-8", errors="replace").strip()
+                        short_err = err_text.splitlines()[-1] if err_text else f"exit code {npx_proc.returncode}"
+                        raise PackError(f"Playwright Chromium install via npx failed: {short_err}")
+                except PackError:
+                    raise
+                except asyncio.TimeoutError as exc:
+                    raise PackError("Playwright Chromium installation via npx timed out after 10 minutes.") from exc
+                except OSError as exc:
+                    raise PackError(f"Could not launch npx to install Playwright Chromium: {exc}") from exc
+            elif missing_py_pw:
                 raise PackError(
-                    "Playwright is not installed in the Python runtime yet. Run `pip install playwright` (or install Node.js) and retry to enable Web Browser Agent."
+                    "Playwright is not installed in the Python runtime and Node/npx was not found. Install Node.js or run `pip install playwright`, then retry."
                 )
-            short_err = err_text.splitlines()[-1] if err_text else f"exit code {proc.returncode}"
-            raise PackError(f"Playwright Chromium install failed: {short_err}")
+            else:
+                short_err = err_text.splitlines()[-1] if err_text else f"exit code {proc.returncode}"
+                raise PackError(f"Playwright Chromium install failed: {short_err}")
 
         marker = {
             "pack_id": pack_id,
@@ -928,26 +984,28 @@ class PackDownloadManager:
                     expected_map=verified_exes,
                 )
 
-            # Write install marker inside extracted_dir before atomic move
+            # Write install marker inside extracted_dir before atomic move (off event loop)
             marker = {
                 "pack_id": pack_id,
                 "sha256": actual_sha256,
                 "installed_at": _utc_now_iso(),
                 "license": spec.get("license"),
             }
-            (extracted_dir / ".installed.json").write_text(
-                json.dumps(marker, indent=2, sort_keys=True),
-                encoding="utf-8",
-            )
+            marker_text = json.dumps(marker, indent=2, sort_keys=True)
+            install_dir = (self.packs_root / pack_id).resolve()
+
+            def _finalize_install_dir() -> None:
+                (extracted_dir / ".installed.json").write_text(marker_text, encoding="utf-8")
+                if install_dir.exists():
+                    shutil.rmtree(install_dir, ignore_errors=True)
+                try:
+                    os.replace(extracted_dir, install_dir)
+                except OSError:
+                    shutil.move(str(extracted_dir), str(install_dir))
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
             # 6. Atomic move into <app_data_dir>/packs/<pack_id>
-            install_dir = (self.packs_root / pack_id).resolve()
-            if install_dir.exists():
-                shutil.rmtree(install_dir, ignore_errors=True)
-            os.replace(extracted_dir, install_dir)
-
-            # Clean staging
-            shutil.rmtree(staging_dir, ignore_errors=True)
+            await asyncio.to_thread(_finalize_install_dir)
 
             return self._update_pack_state(
                 pack_id,

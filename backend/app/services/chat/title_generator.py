@@ -18,7 +18,15 @@ _REASONING_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _REASONING_ONLY_RE = re.compile(
-    r"^(?:thinking\s+process|thinking|reasoning\s+process|reasoning|thought\s+process|thought|analysis|let'?s\s+think|first,\s+let'?s|step\s+1|the\s+user\s+(?:wants|is\s+asking|asked))\b",
+    r"^(?:thinking\s+process|thinking|reasoning\s+process|reasoning|thought\s+process|thought|analysis|"
+    r"let'?s\b|let\s+us\b|first,\s+let'?s|step\s+1|okay[,!.]?\s|ok[,!.]?\s|"
+    r"here\s+is\s+a\s+title|here'?s\s+a\s+title|i\s+need\s+to\b|i\s+should\b|i\s+will\b|"
+    r"we\s+need\s+to\b|we\s+should\b|the\s+user\s+(?:says|said|wants|is\s+asking|is\s+saying|asked|greeted|just)\b|"
+    r"user\s+(?:says|is\s+asking|wants|asked)\b|based\s+on\s+the\b|the\s+conversation\b)",
+    re.IGNORECASE,
+)
+_META_REASONING_SUBSTR_RE = re.compile(
+    r"\b(?:the\s+user\s+(?:says|said|is\s+asking|wants|asked)|here\s+is\s+a\s+title|generate\s+a\s+(?:short\s+)?title|conversation\s+title)\b",
     re.IGNORECASE,
 )
 
@@ -27,6 +35,8 @@ def _fallback_title(message: str, max_len: int = 50) -> str:
     clean = " ".join((message or "").split()).strip()
     if not clean:
         return "New Conversation"
+    if clean and clean[0].islower():
+        clean = clean[0].upper() + clean[1:]
     if len(clean) <= max_len:
         return clean
     truncated = clean[:max_len]
@@ -55,9 +65,7 @@ def _clean_generated_title(raw: str) -> str:
         stripped = line.strip().strip("\"'`*#_ ")
         if not stripped:
             continue
-        if _REASONING_ONLY_RE.match(stripped) and (
-            stripped.endswith(":") or len(stripped) <= 24
-        ):
+        if _REASONING_ONLY_RE.match(stripped) or _META_REASONING_SUBSTR_RE.search(stripped):
             continue
         stripped = _REASONING_PREFIX_RE.sub("", stripped).strip()
         stripped = stripped.strip("\"'`*#_ ")
@@ -68,8 +76,12 @@ def _clean_generated_title(raw: str) -> str:
     if not candidate:
         return ""
 
-    # Reject if it still looks like a reasoning preamble or trailing label
-    if _REASONING_ONLY_RE.match(candidate) or candidate.endswith(":"):
+    # Reject if it still looks like a reasoning preamble, meta-commentary, or trailing label
+    if (
+        _REASONING_ONLY_RE.match(candidate)
+        or _META_REASONING_SUBSTR_RE.search(candidate)
+        or candidate.endswith(":")
+    ):
         return ""
 
     candidate = " ".join(candidate.split()).strip("\"'` ")
@@ -83,7 +95,7 @@ async def generate_title(
     """
     Generate a short (<= 5 words) conversation title via FreeLLMAPI.
     Strips reasoning blocks/prefixes and falls back cleanly to a
-    word-boundary truncated snippet of the user prompt when needed.
+    capitalized word-boundary summary of the user prompt when needed.
     """
     selected_model = model or resolve_quick_model()["model"]
     payload = {
@@ -92,9 +104,8 @@ async def generate_title(
             {
                 "role": "system",
                 "content": (
-                    "Generate a very short conversation title (maximum 5 words). "
-                    "Output ONLY the plain title with no quotes, markdown, "
-                    "trailing punctuation, or reasoning."
+                    "Return ONLY a concise 2-5 word conversation title. "
+                    "No quotes, no explanations, no reasoning."
                 ),
             },
             {

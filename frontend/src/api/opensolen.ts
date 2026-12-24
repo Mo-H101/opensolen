@@ -132,6 +132,13 @@ export interface ChainProviderStatus {
   last_error: string | null;
 }
 
+export interface QuarantinedToolPin {
+  server_id: string;
+  tool_name: string;
+  reason?: string;
+  quarantined_at?: string;
+}
+
 export interface ToolServerInfo {
   id: string;
   label?: string;
@@ -141,6 +148,8 @@ export interface ToolServerInfo {
   connected: boolean;
   tool_count: number;
   blocked_tool_count: number;
+  quarantined_count?: number;
+  quarantined_tools?: QuarantinedToolPin[];
   last_error: string | null;
   tools: ToolServerTool[];
   providers?: ChainProviderStatus[];
@@ -1706,6 +1715,7 @@ export async function verifyPack(packId: string): Promise<{
 export interface MaskedSecretStatus {
   configured: boolean;
   last4: string | null;
+  key_count?: number;
 }
 
 export interface SettingsPayload {
@@ -1784,7 +1794,33 @@ export interface SettingsPayload {
   router_sync?: {
     available: boolean;
     platforms: string[];
+    platform_counts?: Record<string, number>;
   };
+}
+
+export interface ImportKeyPreviewItem {
+  provider: string;
+  provider_label?: string;
+  masked_key: string;
+  status: 'ready' | 'imported' | string;
+}
+
+export interface ImportKeysResponse {
+  dry_run: boolean;
+  imported_count: number;
+  detected_count: number;
+  providers: string[];
+  items: ImportKeyPreviewItem[];
+  skipped: Array<{ source: string; reason: string }>;
+  router_sync?: {
+    synced: boolean;
+    synced_platforms?: string[];
+    synced_key_counts?: Record<string, number>;
+    removed_platforms?: string[];
+    reason?: string;
+    detail?: string;
+  } | null;
+  settings?: SettingsPayload;
 }
 
 export interface PatchSettingsResponse {
@@ -1795,6 +1831,7 @@ export interface PatchSettingsResponse {
   router_sync?: {
     synced: boolean;
     synced_platforms?: string[];
+    synced_key_counts?: Record<string, number>;
     removed_platforms?: string[];
     reason?: string;
     detail?: string;
@@ -1851,6 +1888,35 @@ export async function patchSettings(
     body: JSON.stringify(patch),
   });
   return parseJsonResponse<PatchSettingsResponse>(res);
+}
+
+export async function importKeys(
+  content: string,
+  dryRun = false
+): Promise<ImportKeysResponse> {
+  const res = await apiFetch('/api/settings/import-keys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content, dry_run: dryRun }),
+  });
+  return parseJsonResponse<ImportKeysResponse>(res);
+}
+
+export async function listQuarantinedToolPins(): Promise<{ quarantined: QuarantinedToolPin[] }> {
+  const res = await apiFetch('/api/tools/pins/quarantined');
+  return parseJsonResponse<{ quarantined: QuarantinedToolPin[] }>(res);
+}
+
+export async function approveToolPin(
+  serverId: string,
+  toolName: string
+): Promise<{ approved: boolean }> {
+  const res = await apiFetch('/api/tools/pins/approve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ server_id: serverId, tool_name: toolName }),
+  });
+  return parseJsonResponse<{ approved: boolean }>(res);
 }
 
 export async function getDiagnosticsBundle(): Promise<Record<string, unknown>> {

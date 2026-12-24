@@ -21,6 +21,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -36,6 +37,7 @@ from app.core.vault import SecretsVault, get_vault
 logger = logging.getLogger("opensolen.router_key_sync")
 
 SYNC_LABEL_PREFIX = "opensolen-vault:"
+EXTRA_ROUTER_KEYS_VAULT_KEY = "ROUTER_EXTRA_KEYS_JSON"
 _PLACEHOLDER_ENCRYPTION_KEY = "your-64-char-hex-key-here"
 _KEY_HEX_LEN = 64
 
@@ -141,7 +143,7 @@ def resolve_router_db_path(db_path: Path | None = None) -> Path | None:
         return None
 
     candidates = [
-        settings.app_data_dir / "freeapi.db",
+        settings.app_data_path / "freeapi.db",
         REPO_ROOT / "data" / "freeapi.db",
         REPO_ROOT / "router" / "freellmapi" / "server" / "data" / "freeapi.db",
     ]
@@ -210,8 +212,39 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return row is not None
 
 
+def load_extra_router_keys(vault_data: dict[str, str]) -> dict[str, list[str]]:
+    """Parse optional `ROUTER_EXTRA_KEYS_JSON` from vault data as `platform -> [keys...]`."""
+    raw = (vault_data.get(EXTRA_ROUTER_KEYS_VAULT_KEY) or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for raw_plat, raw_list in parsed.items():
+        plat = str(raw_plat or "").strip().lower()
+        if plat not in MANAGED_ROUTER_PLATFORMS:
+            continue
+        if isinstance(raw_list, str):
+            raw_list = [raw_list]
+        if not isinstance(raw_list, list):
+            continue
+        cleaned: list[str] = []
+        for item in raw_list:
+            key_val = str(item or "").strip()
+            if key_val and key_val not in cleaned:
+                secret_redactor.register(key_val)
+                cleaned.append(key_val)
+        if cleaned:
+            out[plat] = cleaned
+    return out
+
+
 def _collect_vault_router_keys(vault_data: dict[str, str]) -> dict[str, str]:
-    """Extract `platform -> plaintext_key` from vault data (primary keys win over aliases)."""
+    """Extract `platform -> primary_plaintext_key` from vault data (primary keys win over aliases)."""
     resolved: dict[str, str] = {}
     for vault_key, platform in VAULT_KEY_TO_ROUTER_PLATFORM:
         if platform in resolved:
@@ -223,6 +256,23 @@ def _collect_vault_router_keys(vault_data: dict[str, str]) -> dict[str, str]:
     return resolved
 
 
+def _collect_vault_router_key_lists(vault_data: dict[str, str]) -> dict[str, list[str]]:
+    """Extract `platform -> [primary_key, extra_key_1, ...]` (deduplicated) from vault data."""
+    primary = _collect_vault_router_keys(vault_data)
+    extras = load_extra_router_keys(vault_data)
+    combined: dict[str, list[str]] = {}
+    for platform in MANAGED_ROUTER_PLATFORMS:
+        keys: list[str] = []
+        if platform in primary:
+            keys.append(primary[platform])
+        for extra_k in extras.get(platform, []):
+            if extra_k not in keys:
+                keys.append(extra_k)
+        if keys:
+            combined[platform] = keys
+    return combined
+
+
 def sync_vault_keys_to_router(
     *,
     vault: SecretsVault | None = None,
@@ -231,18 +281,20 @@ def sync_vault_keys_to_router(
     platforms: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Synchronize provider API keys from OpenSolen's DPAPI vault into Model Router's
-    `freeapi.db` `api_keys` table using Model Router's exact AES-256-GCM format.
+    Synchronize provider API keys (primary + extra rotation keys) from OpenSolen's
+    DPAPI vault into Model Router's `freeapi.db` `api_keys` table using Model Router's
+    exact AES-256-GCM format.
 
-    - Upserts OpenSolen-managed rows (`label = 'opensolen-vault:<platform>'`) with
+    - Upserts primary key as `label = 'opensolen-vault:<platform>'` and extra rotation
+      keys as `label = 'opensolen-vault:<platform>:<index>'` (2, 3, ...) with
       `status = 'healthy', enabled = 1`.
-    - Deletes OpenSolen-managed rows for platforms whose key was removed from the vault.
+    - Deletes stale OpenSolen-managed rows for platforms whose keys were removed.
     - Leaves non-OpenSolen rows in `api_keys` untouched.
     - Never logs raw API keys or encryption keys.
     """
     active_vault = vault or get_vault()
     vault_data = active_vault.load()
-    desired_keys = _collect_vault_router_keys(vault_data)
+    desired_key_lists = _collect_vault_router_key_lists(vault_data)
 
     target_db = resolve_router_db_path(db_path)
     if target_db is None:
@@ -285,48 +337,61 @@ def sync_vault_keys_to_router(
 
         synced_platforms: list[str] = []
         removed_platforms: list[str] = []
+        synced_key_counts: dict[str, int] = {}
 
         with conn:
             for platform in target_platforms:
-                label = f"{SYNC_LABEL_PREFIX}{platform}"
-                plaintext = desired_keys.get(platform)
-                if plaintext:
-                    encrypted_hex, iv_hex, auth_tag_hex = encrypt_router_api_key(
-                        plaintext, key_bytes
+                base_label = f"{SYNC_LABEL_PREFIX}{platform}"
+                extra_pattern = f"{base_label}:%"
+                keys_list = desired_key_lists.get(platform) or []
+                if keys_list:
+                    active_labels: list[str] = []
+                    for idx, plaintext in enumerate(keys_list):
+                        label = base_label if idx == 0 else f"{base_label}:{idx + 1}"
+                        active_labels.append(label)
+                        encrypted_hex, iv_hex, auth_tag_hex = encrypt_router_api_key(
+                            plaintext, key_bytes
+                        )
+                        existing = conn.execute(
+                            "SELECT id FROM api_keys WHERE platform = ? AND label = ? ORDER BY id ASC LIMIT 1",
+                            (platform, label),
+                        ).fetchone()
+                        if existing:
+                            conn.execute(
+                                """
+                                UPDATE api_keys
+                                SET encrypted_key = ?, iv = ?, auth_tag = ?, status = 'healthy', enabled = 1
+                                WHERE id = ?
+                                """,
+                                (encrypted_hex, iv_hex, auth_tag_hex, existing[0]),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT INTO api_keys (platform, label, encrypted_key, iv, auth_tag, status, enabled)
+                                VALUES (?, ?, ?, ?, ?, 'healthy', 1)
+                                """,
+                                (platform, label, encrypted_hex, iv_hex, auth_tag_hex),
+                            )
+                    placeholders = ",".join("?" for _ in active_labels)
+                    conn.execute(
+                        f"DELETE FROM api_keys WHERE platform = ? AND (label = ? OR label LIKE ?) AND label NOT IN ({placeholders})",
+                        (platform, base_label, extra_pattern, *active_labels),
                     )
-                    existing = conn.execute(
-                        "SELECT id FROM api_keys WHERE platform = ? AND label = ? ORDER BY id ASC LIMIT 1",
-                        (platform, label),
-                    ).fetchone()
-                    if existing:
-                        conn.execute(
-                            """
-                            UPDATE api_keys
-                            SET encrypted_key = ?, iv = ?, auth_tag = ?, status = 'healthy', enabled = 1
-                            WHERE id = ?
-                            """,
-                            (encrypted_hex, iv_hex, auth_tag_hex, existing[0]),
-                        )
-                    else:
-                        conn.execute(
-                            """
-                            INSERT INTO api_keys (platform, label, encrypted_key, iv, auth_tag, status, enabled)
-                            VALUES (?, ?, ?, ?, ?, 'healthy', 1)
-                            """,
-                            (platform, label, encrypted_hex, iv_hex, auth_tag_hex),
-                        )
                     synced_platforms.append(platform)
+                    synced_key_counts[platform] = len(keys_list)
                 else:
                     cur = conn.execute(
-                        "DELETE FROM api_keys WHERE platform = ? AND label = ?",
-                        (platform, label),
+                        "DELETE FROM api_keys WHERE platform = ? AND (label = ? OR label LIKE ?)",
+                        (platform, base_label, extra_pattern),
                     )
                     if cur.rowcount and cur.rowcount > 0:
                         removed_platforms.append(platform)
 
         logger.info(
-            "Synced OpenSolen vault provider keys to Model Router (synced=%s, removed=%s).",
+            "Synced OpenSolen vault provider keys to Model Router (synced=%s, counts=%s, removed=%s).",
             synced_platforms,
+            synced_key_counts,
             removed_platforms,
         )
         return {
@@ -334,6 +399,7 @@ def sync_vault_keys_to_router(
             "db_path": str(target_db),
             "synced_platforms": sorted(synced_platforms),
             "removed_platforms": sorted(removed_platforms),
+            "synced_key_counts": synced_key_counts,
         }
     except RouterKeySyncError as exc:
         logger.warning("Router key sync skipped: %s", secret_redactor.redact(str(exc)))
@@ -362,21 +428,29 @@ def sync_vault_keys_to_router(
 
 
 def get_router_active_platforms(*, db_path: Path | None = None) -> dict[str, Any]:
-    """Read-only inspection of enabled provider platforms in Model Router's `freeapi.db`."""
+    """Read-only inspection of enabled provider platforms and key counts in Model Router's `freeapi.db`."""
     target_db = resolve_router_db_path(db_path)
     if target_db is None:
-        return {"available": False, "platforms": []}
+        return {"available": False, "platforms": [], "platform_counts": {}}
 
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(f"{target_db.as_uri()}?mode=ro", uri=True, timeout=1.0)
         if not _table_exists(conn, "api_keys"):
-            return {"available": False, "platforms": []}
+            return {"available": False, "platforms": [], "platform_counts": {}}
         rows = conn.execute(
-            "SELECT DISTINCT platform FROM api_keys WHERE enabled = 1 AND length(encrypted_key) > 0"
+            "SELECT platform, COUNT(*) FROM api_keys WHERE enabled = 1 AND length(encrypted_key) > 0 GROUP BY platform"
         ).fetchall()
-        platforms = sorted({str(r[0]).strip().lower() for r in rows if r and r[0]})
-        return {"available": True, "platforms": platforms}
+        platform_counts: dict[str, int] = {}
+        for r in rows:
+            if r and r[0]:
+                plat = str(r[0]).strip().lower()
+                platform_counts[plat] = int(r[1] or 0)
+        platforms = sorted(platform_counts.keys())
+        res: dict[str, Any] = {"available": True, "platforms": platforms}
+        if any(c > 1 for c in platform_counts.values()):
+            res["platform_counts"] = platform_counts
+        return res
     except Exception:
         return {"available": False, "platforms": []}
     finally:

@@ -33,6 +33,7 @@ import { restartDesktopServices } from '../api/desktopIpc';
 import {
   type AboutInfoResponse,
   type HostProbesResponse,
+  type ImportKeysResponse,
   type ModelItem,
   type PackDiskStatus,
   type PackItem,
@@ -41,6 +42,7 @@ import {
   type TestSearchResponse,
   type ToolServerInfo,
   type VaultStatusResponse,
+  approveToolPin,
   cancelPack,
   createPersona,
   deletePersona,
@@ -51,6 +53,7 @@ import {
   getSettings,
   getVaultStatus,
   importEnvToVault,
+  importKeys,
   installPack,
   listPacks,
   listPersonas,
@@ -464,6 +467,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [packs, setPacks] = useState<PackItem[]>([]);
   const [diskStatus, setDiskStatus] = useState<PackDiskStatus | null>(null);
   const [licenseDialogPack, setLicenseDialogPack] = useState<PackItem | null>(null);
+  const [bulkImportOpen, setBulkImportOpen] = useState(false);
+  const [bulkImportText, setBulkImportText] = useState('');
+  const [bulkPreview, setBulkPreview] = useState<ImportKeysResponse | null>(null);
+  const [bulkPreviewLoading, setBulkPreviewLoading] = useState(false);
+  const [bulkImporting, setBulkImporting] = useState(false);
+  const [bulkImportError, setBulkImportError] = useState<string | null>(null);
+  const [recoveringBaseUrl, setRecoveringBaseUrl] = useState(false);
+  const [reapprovingServerId, setReapprovingServerId] = useState<string | null>(null);
+  const bulkFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [testingSearch, setTestingSearch] = useState(false);
   const [searchTestResult, setSearchTestResult] = useState<TestSearchResponse | null>(null);
@@ -845,7 +857,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const refreshPacksState = async () => {
+  const refreshPacksState = useCallback(async () => {
     try {
       const res = await listPacks();
       setPacks(res.packs || []);
@@ -853,6 +865,106 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onPacksChanged?.(res.packs || []);
     } catch {
       // Non-fatal
+    }
+  }, [onPacksChanged]);
+
+  const hasInFlightPacks = useMemo(
+    () => packs.some((p) => ['queued', 'downloading', 'verifying', 'extracting'].includes(p.status)),
+    [packs]
+  );
+
+  useEffect(() => {
+    if (!isOpen || !hasInFlightPacks) return;
+    const timer = window.setInterval(() => {
+      void refreshPacksState();
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isOpen, hasInFlightPacks, refreshPacksState]);
+
+  const handlePreviewBulkKeys = async (textOverride?: string) => {
+    const raw = (textOverride ?? bulkImportText).trim();
+    if (!raw) {
+      setBulkPreview(null);
+      setBulkImportError(null);
+      return;
+    }
+    setBulkPreviewLoading(true);
+    setBulkImportError(null);
+    try {
+      const res = await importKeys(raw, true);
+      setBulkPreview(res);
+    } catch (err) {
+      setBulkPreview(null);
+      setBulkImportError(err instanceof Error ? err.message : 'Failed to parse keys.');
+    } finally {
+      setBulkPreviewLoading(false);
+    }
+  };
+
+  const handleCommitBulkKeys = async () => {
+    const raw = bulkImportText.trim();
+    if (!raw) return;
+    setBulkImporting(true);
+    setBulkImportError(null);
+    try {
+      const res = await importKeys(raw, false);
+      if (res.settings) {
+        setSettingsData(res.settings);
+      }
+      const labels = Array.from(
+        new Set((res.items || []).map((it) => it.provider_label || it.provider))
+      );
+      onToast?.(
+        res.imported_count > 0
+          ? `Imported ${res.imported_count} key${res.imported_count === 1 ? '' : 's'} across ${labels.join(', ')}`
+          : 'No recognized API keys found to import.'
+      );
+      if (res.imported_count > 0) {
+        setBulkImportText('');
+        setBulkPreview(null);
+        setBulkImportOpen(false);
+      } else {
+        setBulkPreview(res);
+      }
+    } catch (err) {
+      setBulkImportError(err instanceof Error ? err.message : 'Bulk key import failed.');
+    } finally {
+      setBulkImporting(false);
+    }
+  };
+
+  const detectMisplacedBaseUrlKey = (rawVal: string): { field: string; label: string } | null => {
+    const trimmed = rawVal.trim();
+    if (trimmed.startsWith('nvapi-')) return { field: 'nvidia_api_key', label: 'NVIDIA NIM' };
+    if (trimmed.startsWith('gsk_')) return { field: 'groq_api_key', label: 'GroqCloud' };
+    if (trimmed.startsWith('AIza')) return { field: 'google_api_key', label: 'Google AI Studio' };
+    if (trimmed.startsWith('sk-or-')) return { field: 'openrouter_api_key', label: 'OpenRouter' };
+    if (trimmed.startsWith('sk-')) return { field: 'openai_api_key', label: 'OpenAI' };
+    return null;
+  };
+
+  const misplacedBaseUrlKey = detectMisplacedBaseUrlKey(highImpactDraft.custom_base_url);
+
+  const handleRecoverMisplacedBaseUrl = async (moveToProvider: boolean) => {
+    const rawKey = highImpactDraft.custom_base_url.trim();
+    setRecoveringBaseUrl(true);
+    try {
+      const patch: Record<string, unknown> = { models: { custom_base_url: '' } };
+      if (moveToProvider && misplacedBaseUrlKey && rawKey) {
+        patch.secrets = { [misplacedBaseUrlKey.field]: rawKey };
+      }
+      const res = await patchSettings(patch);
+      setSettingsData(res.settings);
+      syncDraftFromSettings(res.settings);
+      onToast?.(
+        moveToProvider && misplacedBaseUrlKey
+          ? `Moved key to ${misplacedBaseUrlKey.label} and cleared invalid Custom Base URL.`
+          : 'Cleared invalid Custom OpenAI-Compatible Base URL.'
+      );
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Failed to update Custom Base URL.');
+    } finally {
+      setRecoveringBaseUrl(false);
     }
   };
 
@@ -1163,7 +1275,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             >
               <TabsList
                 aria-label="Settings sections"
-                className="flex md:flex-col items-stretch gap-1 overflow-x-auto md:overflow-y-auto md:w-[228px] shrink-0 rounded-none border-0 border-b md:border-b-0 md:border-e border-[var(--border-subtle)] bg-[var(--bg-l1)] p-2.5"
+                className="flex md:flex-col items-stretch gap-1 overflow-x-auto md:overflow-y-auto md:w-[244px] shrink-0 rounded-none border-0 border-b md:border-b-0 md:border-e border-[var(--border-subtle)] bg-[var(--bg-l1)] p-2.5"
               >
                 {SETTINGS_TABS.map((tab) => {
                   const Icon = tab.icon;
@@ -1555,9 +1667,158 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </h2>
 
                       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] p-3.5 space-y-3">
-                        <div className="text-xs font-semibold text-[var(--text-primary)]">
-                          Built-in Free Router Keys (DPAPI Encrypted Vault)
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="text-xs font-semibold text-[var(--text-primary)]">
+                            Built-in Free Router Keys (DPAPI Encrypted Vault)
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="open-bulk-key-import"
+                            onClick={() => {
+                              setBulkImportOpen((prev) => !prev);
+                              setBulkImportError(null);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-[var(--border-interactive)] bg-[var(--bg-l2)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors"
+                          >
+                            <Upload className="w-3 h-3 text-[var(--accent-text)]" />
+                            <span>Import Keys (.json / .env)</span>
+                          </button>
                         </div>
+
+                        {bulkImportOpen && (
+                          <div
+                            data-testid="bulk-key-import-panel"
+                            className="rounded-xl border border-[var(--border-interactive)] bg-[var(--bg-l2)] p-3 space-y-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="text-[11px] font-semibold text-[var(--text-primary)]">
+                                Bulk Import Provider Keys (.json, .env, or one key per line)
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  ref={bulkFileInputRef}
+                                  type="file"
+                                  accept=".json,.env,.txt"
+                                  className="hidden"
+                                  aria-label="Choose .json or .env key file"
+                                  onChange={(e) => {
+                                    const file = e.target.files?.[0];
+                                    if (!file) return;
+                                    const reader = new FileReader();
+                                    reader.onload = () => {
+                                      const text = typeof reader.result === 'string' ? reader.result : '';
+                                      setBulkImportText(text);
+                                      void handlePreviewBulkKeys(text);
+                                    };
+                                    reader.readAsText(file);
+                                    e.target.value = '';
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => bulkFileInputRef.current?.click()}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l1)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)]"
+                                >
+                                  <Upload className="w-3 h-3" />
+                                  <span>Choose .json / .env file</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setBulkImportOpen(false)}
+                                  aria-label="Close bulk key import"
+                                  className="p-1 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <textarea
+                              rows={4}
+                              aria-label="Paste .json, .env, or one API key per line"
+                              data-testid="bulk-key-import-textarea"
+                              value={bulkImportText}
+                              onChange={(e) => {
+                                setBulkImportText(e.target.value);
+                                setBulkImportError(null);
+                              }}
+                              placeholder={'GROQ_API_KEY=gsk_...\nNVIDIA_API_KEY=nvapi-...\n# or paste JSON {"groq": ["gsk_1...", "gsk_2..."]} or one key per line'}
+                              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] px-3 py-2 text-[11px] font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            />
+
+                            {bulkImportError && (
+                              <div role="alert" className="text-[11px] text-[var(--danger)]">
+                                {bulkImportError}
+                              </div>
+                            )}
+
+                            {bulkPreview && (
+                              <div
+                                data-testid="bulk-key-preview"
+                                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l1)] p-2.5 space-y-1.5"
+                              >
+                                <div className="text-[11px] font-semibold text-[var(--text-primary)]">
+                                  Detected {bulkPreview.detected_count} key{bulkPreview.detected_count === 1 ? '' : 's'}
+                                  {bulkPreview.skipped.length > 0
+                                    ? ` · ${bulkPreview.skipped.length} skipped`
+                                    : ''}
+                                </div>
+                                {bulkPreview.items.length > 0 ? (
+                                  <ul className="space-y-1 max-h-28 overflow-y-auto opensolen-scrollbar">
+                                    {bulkPreview.items.map((item, idx) => (
+                                      <li
+                                        key={`${item.provider}-${item.masked_key}-${idx}`}
+                                        className="flex items-center justify-between gap-2 text-[11px]"
+                                      >
+                                        <span className="font-medium text-[var(--text-primary)]">
+                                          {item.provider_label || item.provider}
+                                        </span>
+                                        <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+                                          {item.masked_key}
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : (
+                                  <p className="text-[11px] text-[var(--text-muted)]">
+                                    No recognized keys detected yet.
+                                  </p>
+                                )}
+                                {bulkPreview.skipped.length > 0 && (
+                                  <div className="text-[10px] text-[var(--warning)]">
+                                    Skipped: {bulkPreview.skipped.map((s) => `${s.source} (${s.reason})`).join(', ')}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            <div className="flex items-center justify-end gap-2 flex-wrap">
+                              <button
+                                type="button"
+                                disabled={bulkPreviewLoading || !bulkImportText.trim()}
+                                onClick={() => void handlePreviewBulkKeys()}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l1)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] disabled:opacity-50"
+                              >
+                                {bulkPreviewLoading && <Loader2 className="w-3 h-3 animate-spin" />}
+                                <span>Preview</span>
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="bulk-key-import-submit"
+                                disabled={bulkImporting || !bulkImportText.trim()}
+                                onClick={() => void handleCommitBulkKeys()}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 disabled:opacity-50"
+                              >
+                                {bulkImporting ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Check className="w-3 h-3" />
+                                )}
+                                <span>Import &amp; Sync to Model Router</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
                         {(
                           [
                             ['groq_api_key', 'groq', 'GroqCloud', 'gsk_...'],
@@ -1570,6 +1831,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           const isSyncedToRouter = Boolean(
                             settingsData?.router_sync?.platforms?.includes(providerSlug)
                           );
+                          const activeKeyCount = Math.max(
+                            masked?.key_count || 0,
+                            settingsData?.router_sync?.platform_counts?.[providerSlug] || 0
+                          );
+                          const countSuffix = activeKeyCount > 1 ? ` · ${activeKeyCount} keys` : '';
                           const isSavingKey = Boolean(savingProviderKey[field]);
                           const feedback = providerKeyFeedback[field];
                           const draftVal = highImpactDraft[field] || '';
@@ -1589,8 +1855,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 >
                                   {masked?.configured
                                     ? isSyncedToRouter
-                                      ? `Connected to Model Router${masked.last4 ? ` (••••${masked.last4})` : ''}`
-                                      : `Configured${masked.last4 ? ` (••••${masked.last4})` : ''} · Ready`
+                                      ? `Connected to Model Router${countSuffix}${masked.last4 ? ` (••••${masked.last4})` : ''}`
+                                      : `Configured${countSuffix}${masked.last4 ? ` (••••${masked.last4})` : ''} · Ready`
                                     : 'Not configured'}
                                 </span>
                               </div>
@@ -1736,9 +2002,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               <div
                                 role="alert"
                                 data-testid="custom-base-url-error"
-                                className="text-[11px] text-[var(--danger)]"
+                                className="rounded-lg border border-[var(--danger)]/40 bg-[var(--bg-l2)] p-2 space-y-1.5 text-[11px] text-[var(--danger)]"
                               >
-                                {customBaseUrlError}
+                                <div>{customBaseUrlError}</div>
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  {misplacedBaseUrlKey && (
+                                    <button
+                                      type="button"
+                                      disabled={recoveringBaseUrl}
+                                      data-testid="recover-base-url-move-key"
+                                      onClick={() => void handleRecoverMisplacedBaseUrl(true)}
+                                      className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 disabled:opacity-50"
+                                    >
+                                      Move key to {misplacedBaseUrlKey.label} &amp; clear URL
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={recoveringBaseUrl}
+                                    data-testid="recover-base-url-clear"
+                                    onClick={() => void handleRecoverMisplacedBaseUrl(false)}
+                                    className="px-2 py-0.5 rounded-md text-[10px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l1)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] disabled:opacity-50"
+                                  >
+                                    Clear
+                                  </button>
+                                </div>
                               </div>
                             )}
                           </div>
@@ -2031,8 +2319,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                               {(isBusy || isPaused) && (
                                 <Progress
-                                  value={isIndeterminate ? null : Math.round(pack.progress_pct || 0)}
-                                  label={pack.status}
+                                  value={isIndeterminate ? null : Math.min(99, Math.round(pack.progress_pct || 0))}
+                                  label={
+                                    pack.status === 'verifying'
+                                      ? 'Verifying SHA-256…'
+                                      : pack.status === 'extracting'
+                                      ? 'Extracting…'
+                                      : pack.status === 'downloading'
+                                      ? `${Math.min(99, Math.round(pack.progress_pct || 0))}%`
+                                      : pack.status
+                                  }
                                   aria-label={`${pack.name} progress`}
                                 />
                               )}
@@ -2170,42 +2466,78 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </p>
                         ) : (
                           <div className="space-y-2">
-                            {toolServers.map((srv) => (
-                              <div
-                                key={srv.id}
-                                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-2 flex items-center justify-between gap-2"
-                              >
-                                <div className="min-w-0">
-                                  <div className="text-xs font-medium text-[var(--text-primary)]">
-                                    {srv.label || srv.id}
+                            {toolServers.map((srv) => {
+                              const qTools = srv.quarantined_tools || [];
+                              const qCount = qTools.length || srv.quarantined_count || 0;
+                              return (
+                                <div
+                                  key={srv.id}
+                                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-2 flex items-center justify-between gap-2 flex-wrap"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="text-xs font-medium text-[var(--text-primary)]">
+                                        {srv.label || srv.id}
+                                      </span>
+                                      {qCount > 0 && (
+                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-[var(--accent-tint)] text-[var(--warning)]">
+                                          {qCount} tool{qCount === 1 ? '' : 's'} quarantined
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] text-[var(--text-secondary)]">
+                                      {srv.connected ? 'Connected' : 'Offline'} · {srv.tool_count} tools
+                                    </div>
                                   </div>
-                                  <div className="text-[10px] text-[var(--text-secondary)]">
-                                    {srv.connected ? 'Connected' : 'Offline'} · {srv.tool_count} tools
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    {qCount > 0 && (
+                                      <button
+                                        type="button"
+                                        disabled={reapprovingServerId === srv.id}
+                                        onClick={() => {
+                                          setReapprovingServerId(srv.id);
+                                          void (async () => {
+                                            try {
+                                              for (const pin of qTools) {
+                                                await approveToolPin(pin.server_id, pin.tool_name);
+                                              }
+                                              await onReconnectToolServer?.(srv.id);
+                                              onToast?.(`Re-approved ${qCount} tool${qCount === 1 ? '' : 's'} on ${srv.label || srv.id}.`);
+                                            } catch (err) {
+                                              onToast?.(err instanceof Error ? err.message : 'Failed to re-approve tools.');
+                                            } finally {
+                                              setReapprovingServerId(null);
+                                            }
+                                          })();
+                                        }}
+                                        className="px-2 py-1 rounded-md text-[11px] font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 disabled:opacity-50"
+                                      >
+                                        Review &amp; Re-approve
+                                      </button>
+                                    )}
+                                    {onReconnectToolServer && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void onReconnectToolServer(srv.id)}
+                                        className="px-2 py-1 rounded-md text-[11px] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                      >
+                                        Reconnect
+                                      </button>
+                                    )}
+                                    {onToggleToolServer && (
+                                      <Switch
+                                        size="sm"
+                                        aria-label={`Toggle ${srv.label || srv.id}`}
+                                        checked={srv.enabled}
+                                        onCheckedChange={(checked) =>
+                                          void onToggleToolServer(srv.id, checked)
+                                        }
+                                      />
+                                    )}
                                   </div>
                                 </div>
-                                <div className="flex items-center gap-2 shrink-0">
-                                  {onReconnectToolServer && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void onReconnectToolServer(srv.id)}
-                                      className="px-2 py-1 rounded-md text-[11px] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                                    >
-                                      Reconnect
-                                    </button>
-                                  )}
-                                  {onToggleToolServer && (
-                                    <Switch
-                                      size="sm"
-                                      aria-label={`Toggle ${srv.label || srv.id}`}
-                                      checked={srv.enabled}
-                                      onCheckedChange={(checked) =>
-                                        void onToggleToolServer(srv.id, checked)
-                                      }
-                                    />
-                                  )}
-                                </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         )}
                       </div>

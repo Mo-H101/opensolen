@@ -405,6 +405,20 @@ def _finalize_tool_calls(acc: dict[int, dict[str, Any]]) -> list[dict[str, Any]]
     return calls
 
 
+def _is_transient_rate_limit_error(err: Any) -> bool:
+    """Detect transient HTTP 429 / provider rate-limit errors suitable for brief backoff retry."""
+    text = str(err or "").lower()
+    if not text:
+        return False
+    return (
+        "429" in text
+        or "rate limit" in text
+        or "rate_limit" in text
+        or "too many requests" in text
+        or "requests per minute" in text
+    )
+
+
 async def _stream_with_fallback(
     base_payload: dict[str, Any],
     candidates: list[str],
@@ -574,49 +588,99 @@ async def run_agentic_stream(
         tool_call_acc: dict[int, dict[str, Any]] = {}
         finish_reason: Optional[str] = None
 
-        async for used_model, chunk in _stream_with_fallback(payload, candidates):
-            active_model = used_model
-            if used_model != candidates[0] and used_model in candidates:
-                candidates = candidates[candidates.index(used_model):]
-            if cancel_event.is_set() or await _is_disconnected(request):
-                outcome.stopped = True
-                return
+        max_429_retries = 2
+        backoff_schedule = (2.0, 4.0)
+        attempt = 0
+        while True:
+            emitted_any_in_attempt = False
+            rate_limited_err: Optional[str] = None
+            try:
+                async for used_model, chunk in _stream_with_fallback(payload, candidates):
+                    active_model = used_model
+                    if used_model != candidates[0] and used_model in candidates:
+                        candidates = candidates[candidates.index(used_model):]
+                    if cancel_event.is_set() or await _is_disconnected(request):
+                        outcome.stopped = True
+                        return
 
-            chunk_type = chunk.get("type")
-            if chunk_type == "meta":
-                outcome.routed_via = chunk.get("routed_via")
-                yield ("meta", {"routed_via": outcome.routed_via})
-            elif chunk_type == "delta":
-                content = _INTERNAL_XML_TAG_RE.sub("", chunk.get("content") or "")
-                reasoning = chunk.get("reasoning")
-                delta_tool_calls = chunk.get("tool_calls")
-                raw_chunk = chunk.get("chunk") or {}
-                choices = raw_chunk.get("choices") or []
-                if choices and isinstance(choices[0], dict):
-                    fr = choices[0].get("finish_reason")
-                    if fr:
-                        finish_reason = str(fr)
+                    chunk_type = chunk.get("type")
+                    if chunk_type == "meta":
+                        outcome.routed_via = chunk.get("routed_via")
+                        yield ("meta", {"routed_via": outcome.routed_via})
+                    elif chunk_type == "delta":
+                        emitted_any_in_attempt = True
+                        content = _INTERNAL_XML_TAG_RE.sub("", chunk.get("content") or "")
+                        reasoning = chunk.get("reasoning")
+                        delta_tool_calls = chunk.get("tool_calls")
+                        raw_chunk = chunk.get("chunk") or {}
+                        choices = raw_chunk.get("choices") or []
+                        if choices and isinstance(choices[0], dict):
+                            fr = choices[0].get("finish_reason")
+                            if fr:
+                                finish_reason = str(fr)
 
-                if delta_tool_calls and isinstance(delta_tool_calls, list):
-                    _merge_tool_call_delta(tool_call_acc, delta_tool_calls)
+                        if delta_tool_calls and isinstance(delta_tool_calls, list):
+                            _merge_tool_call_delta(tool_call_acc, delta_tool_calls)
 
-                if content:
-                    round_text_parts.append(content)
+                        if content:
+                            round_text_parts.append(content)
 
-                delta_payload: dict[str, Any] = {}
-                if content:
-                    delta_payload["content"] = content
-                if reasoning:
-                    delta_payload["reasoning"] = reasoning
-                if delta_payload:
-                    yield ("delta", delta_payload)
-            elif chunk_type == "usage":
-                yield ("usage", {"usage": chunk.get("usage")})
-            elif chunk_type == "error":
-                err_msg = redact_text(str(chunk.get("error", "Stream error")))
-                outcome.error = err_msg
-                yield ("error", {"error": err_msg})
-                return
+                        delta_payload: dict[str, Any] = {}
+                        if content:
+                            delta_payload["content"] = content
+                        if reasoning:
+                            delta_payload["reasoning"] = reasoning
+                        if delta_payload:
+                            yield ("delta", delta_payload)
+                    elif chunk_type == "usage":
+                        yield ("usage", {"usage": chunk.get("usage")})
+                    elif chunk_type == "error":
+                        raw_err = str(chunk.get("error", "Stream error"))
+                        if (
+                            not emitted_any_in_attempt
+                            and attempt < max_429_retries
+                            and _is_transient_rate_limit_error(raw_err)
+                        ):
+                            rate_limited_err = raw_err
+                            break
+                        err_msg = redact_text(raw_err)
+                        outcome.error = err_msg
+                        yield ("error", {"error": err_msg})
+                        return
+            except FreeLLMAPIError as exc:
+                if (
+                    not emitted_any_in_attempt
+                    and attempt < max_429_retries
+                    and _is_transient_rate_limit_error(str(exc))
+                ):
+                    rate_limited_err = str(exc)
+                else:
+                    raise
+
+            if rate_limited_err is not None:
+                delay = backoff_schedule[min(attempt, len(backoff_schedule) - 1)]
+                attempt += 1
+                logger.warning(
+                    "Transient 429/rate-limit on agent round %d (attempt %d/%d); retrying in %.1fs.",
+                    round_idx,
+                    attempt,
+                    max_429_retries + 1,
+                    delay,
+                )
+                try:
+                    await asyncio.wait_for(cancel_event.wait(), timeout=delay)
+                    outcome.stopped = True
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                if await _is_disconnected(request):
+                    outcome.stopped = True
+                    return
+                round_text_parts.clear()
+                tool_call_acc.clear()
+                finish_reason = None
+                continue
+            break
 
         round_text = "".join(round_text_parts)
         tool_calls = _finalize_tool_calls(tool_call_acc)

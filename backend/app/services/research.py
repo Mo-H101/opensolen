@@ -19,14 +19,17 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import html as html_lib
 import ipaddress
 import json
 import logging
 import re
 from typing import Any, AsyncIterator, Optional
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qs, unquote, urlparse, urlunparse
+import xml.etree.ElementTree as ET
 
 from fastapi import Request
+import httpx
 
 from app.core.config import settings
 from app.services.chat.agent_loop import (
@@ -502,6 +505,311 @@ async def execute_parallel_search(
     return deduped, warnings
 
 
+_DDG_RESULT_LINK_RE = re.compile(
+    r'<a[^>]+class="[^"]*(?:result__a|result-link)[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+_DDG_SNIPPET_RE = re.compile(
+    r'<(?:a|div|td)[^>]+class="[^"]*(?:result__snippet|result-snippet)[^"]*"[^>]*>(.*?)</(?:a|div|td)>',
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def _unwrap_ddg_url(raw_href: str) -> str:
+    href = html_lib.unescape((raw_href or "").strip())
+    if href.startswith("//"):
+        href = "https:" + href
+    parsed = urlparse(href)
+    if "duckduckgo.com" in (parsed.hostname or "").lower() and parsed.path.startswith("/l/"):
+        qs = parse_qs(parsed.query)
+        uddg = qs.get("uddg")
+        if uddg and uddg[0]:
+            return unquote(uddg[0]).strip()
+    return href
+
+
+def _parse_ddg_html_results(raw_html: str, max_results: int = 5) -> list[dict[str, str]]:
+    """Extract public web search results from DuckDuckGo HTML or Lite pages."""
+    if not raw_html:
+        return []
+    links = _DDG_RESULT_LINK_RE.findall(raw_html)
+    snippets = _DDG_SNIPPET_RE.findall(raw_html)
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for idx, (raw_href, raw_title) in enumerate(links):
+        url = _unwrap_ddg_url(raw_href)
+        if not is_safe_public_url(url):
+            continue
+        norm = _normalize_url(url)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        title_txt = html_lib.unescape(_HTML_TAG_STRIP_RE.sub("", raw_title or "")).strip()
+        snip_raw = snippets[idx] if idx < len(snippets) else ""
+        snip_txt = html_lib.unescape(_HTML_TAG_STRIP_RE.sub("", snip_raw or "")).strip()
+        results.append(
+            {
+                "title": _normalize_source_title(title_txt, url),
+                "domain": _extract_domain(url),
+                "url": url,
+                "snippet": _clean_text(snip_txt, max_len=260),
+            }
+        )
+        if len(results) >= max_results:
+            break
+    return results
+
+
+async def direct_python_web_search(
+    query: str,
+    *,
+    max_results: int = 5,
+    timeout_seconds: float = 12.0,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> list[dict[str, str]]:
+    """
+    Built-in direct Python search chain (configured Tavily / Brave / You / SearXNG
+    + DuckDuckGo HTML/Lite fallback). Used automatically whenever MCP web_search
+    is unavailable or quarantined.
+    """
+    cleaned = (query or "").strip()[:240]
+    if not cleaned:
+        return []
+
+    from app.services.settings_store import settings_store
+
+    vault_data: dict[str, str] = {}
+    searxng_url = ""
+    try:
+        vault_data = settings_store.vault.load()
+        cfg = settings_store.load_raw()
+        searxng_url = str((cfg.get("connectors") or {}).get("searxng_url") or "").strip().rstrip("/")
+    except Exception:
+        pass
+
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=4.0, read=min(timeout_seconds, 12.0), write=4.0, pool=4.0),
+        follow_redirects=True,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+
+    try:
+        # 1. Tavily (if configured)
+        tavily_key = (vault_data.get("TAVILY_API_KEY") or "").strip()
+        if tavily_key:
+            try:
+                resp = await client.post(
+                    "https://api.tavily.com/search",
+                    json={"api_key": tavily_key, "query": cleaned, "max_results": max_results},
+                )
+                if resp.status_code == 200:
+                    parsed = parse_search_results(resp.text)
+                    if parsed:
+                        return parsed[:max_results]
+            except Exception:
+                pass
+
+        # 2. Brave Search (if configured)
+        brave_key = (vault_data.get("BRAVE_API_KEY") or "").strip()
+        if brave_key:
+            try:
+                resp = await client.get(
+                    "https://api.search.brave.com/res/v1/web/search",
+                    params={"q": cleaned, "count": max_results},
+                    headers={"X-Subscription-Token": brave_key, "Accept": "application/json"},
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    web_results = (data.get("web") or {}).get("results") or []
+                    parsed = parse_search_results(json.dumps({"results": web_results}))
+                    if parsed:
+                        return parsed[:max_results]
+            except Exception:
+                pass
+
+        # 3. You.com (if configured)
+        you_key = (vault_data.get("YOU_API_KEY") or "").strip()
+        if you_key:
+            try:
+                resp = await client.get(
+                    "https://ydc-index.io/v1/search",
+                    params={"query": cleaned},
+                    headers={"X-API-Key": you_key},
+                )
+                if resp.status_code == 200:
+                    parsed = parse_search_results(resp.text)
+                    if parsed:
+                        return parsed[:max_results]
+            except Exception:
+                pass
+
+        # 4. SearXNG (if configured)
+        if searxng_url and is_safe_public_url(searxng_url):
+            try:
+                endpoint = searxng_url if searxng_url.endswith("/search") else f"{searxng_url}/search"
+                resp = await client.get(
+                    endpoint,
+                    params={"q": cleaned, "format": "json"},
+                    headers={"Accept": "application/json"},
+                )
+                if resp.status_code == 200:
+                    parsed = parse_search_results(resp.text)
+                    if parsed:
+                        return parsed[:max_results]
+            except Exception:
+                pass
+
+        # 5. DuckDuckGo HTML / Lite direct fallback (keyless)
+        for ddg_endpoint in (
+            "https://html.duckduckgo.com/html/",
+            "https://lite.duckduckgo.com/lite/",
+        ):
+            try:
+                resp = await client.post(
+                    ddg_endpoint,
+                    data={"q": cleaned, "kl": "us-en"},
+                )
+                if resp.status_code == 200:
+                    parsed = _parse_ddg_html_results(resp.text, max_results=max_results)
+                    if parsed:
+                        return parsed
+            except Exception:
+                continue
+
+        # 6. Bing RSS keyless live web search fallback (standard XML feed, zero bot-challenge)
+        try:
+            rss_resp = await client.get(
+                "https://www.bing.com/search",
+                params={"q": cleaned, "format": "rss"},
+            )
+            if rss_resp.status_code == 200 and "<item>" in rss_resp.text:
+                root = ET.fromstring(rss_resp.text)
+                rss_results: list[dict[str, str]] = []
+                seen_rss: set[str] = set()
+                for item in root.findall(".//item"):
+                    link = (item.findtext("link") or "").strip()
+                    if not link or not is_safe_public_url(link):
+                        continue
+                    norm = _normalize_url(link)
+                    if norm in seen_rss:
+                        continue
+                    seen_rss.add(norm)
+                    title = (item.findtext("title") or "").strip()
+                    desc = html_lib.unescape(
+                        _HTML_TAG_STRIP_RE.sub("", (item.findtext("description") or "").strip())
+                    ).strip()
+                    rss_results.append(
+                        {
+                            "title": _normalize_source_title(title, link),
+                            "domain": _extract_domain(link),
+                            "url": link,
+                            "snippet": _clean_text(desc, max_len=260),
+                        }
+                    )
+                    if len(rss_results) >= max_results:
+                        break
+                if rss_results:
+                    return rss_results
+        except Exception:
+            pass
+
+        # 7. DuckDuckGo Instant Answer JSON API (keyless, zero bot-challenge)
+        try:
+            ia_resp = await client.get(
+                "https://api.duckduckgo.com/",
+                params={"q": cleaned, "format": "json", "no_html": "1", "skip_disambig": "1"},
+            )
+            if ia_resp.status_code == 200:
+                ia = ia_resp.json()
+                ia_results: list[dict[str, str]] = []
+                abs_url = str(ia.get("AbstractURL") or "").strip()
+                abs_txt = str(ia.get("AbstractText") or "").strip()
+                heading = str(ia.get("Heading") or "").strip()
+                if abs_url and is_safe_public_url(abs_url) and abs_txt:
+                    ia_results.append(
+                        {
+                            "title": _normalize_source_title(heading, abs_url),
+                            "domain": _extract_domain(abs_url),
+                            "url": abs_url,
+                            "snippet": _clean_text(abs_txt, max_len=260),
+                        }
+                    )
+                for topic in ia.get("RelatedTopics") or []:
+                    if not isinstance(topic, dict):
+                        continue
+                    t_url = str(topic.get("FirstURL") or "").strip()
+                    t_txt = str(topic.get("Text") or "").strip()
+                    if t_url and is_safe_public_url(t_url) and t_txt:
+                        ia_results.append(
+                            {
+                                "title": _normalize_source_title(t_txt.split(" - ", 1)[0], t_url),
+                                "domain": _extract_domain(t_url),
+                                "url": t_url,
+                                "snippet": _clean_text(t_txt, max_len=260),
+                            }
+                        )
+                    if len(ia_results) >= max_results:
+                        break
+                if ia_results:
+                    return ia_results[:max_results]
+        except Exception:
+            pass
+
+        # 7. Wikipedia Search API (keyless reliable fallback)
+        try:
+            wiki_resp = await client.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": cleaned,
+                    "srlimit": max_results,
+                    "format": "json",
+                    "utf8": "1",
+                },
+            )
+            if wiki_resp.status_code == 200:
+                wdata = wiki_resp.json()
+                hits = ((wdata.get("query") or {}).get("search") or [])
+                wiki_results: list[dict[str, str]] = []
+                for hit in hits:
+                    if not isinstance(hit, dict):
+                        continue
+                    title = str(hit.get("title") or "").strip()
+                    if not title:
+                        continue
+                    slug = title.replace(" ", "_")
+                    url = f"https://en.wikipedia.org/wiki/{slug}"
+                    snippet = html_lib.unescape(
+                        _HTML_TAG_STRIP_RE.sub("", str(hit.get("snippet") or ""))
+                    ).strip()
+                    wiki_results.append(
+                        {
+                            "title": title,
+                            "domain": "en.wikipedia.org",
+                            "url": url,
+                            "snippet": _clean_text(snippet, max_len=260),
+                        }
+                    )
+                if wiki_results:
+                    return wiki_results[:max_results]
+        except Exception:
+            pass
+
+        return []
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
 async def run_fast_web_search(
     query: str,
     *,
@@ -511,8 +819,8 @@ async def run_fast_web_search(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """
     Fast single-pass live web search for standard Web Search mode (distinct from
-    multi-query Deep Research). Keeps snippets concise so responses stay well
-    within free-tier context limits.
+    multi-query Deep Research). Automatically falls back to OpenSolen's built-in
+    direct Python search chain whenever MCP search is unavailable or quarantined.
     """
     cleaned_query = (query or "").strip()[:240]
     if not cleaned_query:
@@ -523,6 +831,25 @@ async def run_fast_web_search(
         timeout_seconds=timeout_seconds,
         max_concurrency=1,
     )
+    if not sources and not (cancel_event is not None and cancel_event.is_set()):
+        try:
+            direct_hits = await asyncio.wait_for(
+                direct_python_web_search(
+                    cleaned_query,
+                    max_results=max(1, min(max_results, 5)),
+                    timeout_seconds=min(timeout_seconds, 12.0),
+                ),
+                timeout=min(timeout_seconds, 13.0),
+            )
+            if direct_hits:
+                sources = direct_hits
+                warnings = []
+        except Exception as exc:
+            logger.warning(
+                "Direct Python web search fallback failed for '%s': %s",
+                cleaned_query[:80],
+                redact_text(str(exc)),
+            )
     concise: list[dict[str, Any]] = []
     for idx, src in enumerate(sources[: max(1, min(max_results, 5))], start=1):
         concise.append(

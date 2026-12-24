@@ -677,3 +677,26 @@ async def test_pack_http_range_pause_resume_completes_cleanly(tmp_path: Path):
     assert mgr.is_installed("rag-bge-small") is True
     installed_model = tmp_path / "packs" / "rag-bge-small" / "model.onnx"
     assert installed_model.read_bytes() == payload_data
+
+
+@pytest.mark.asyncio
+async def test_pack_hf_regional_cdn_host_allowed_and_lookalike_blocked():
+    from app.services.packs.download_manager import PackSecurityError, validate_pack_url
+
+    async def _public_dns(_host: str, _port: int) -> list[str]:
+        return ["52.84.125.10"]
+
+    good_host = "ea.aws.cdn.hf.co"
+    bad_host = "evil-cdn.hf.co.attacker.invalid"
+
+    scheme, host, port, ip = await validate_pack_url(
+        f"https://{good_host}/repos/test/model.onnx",
+        dns_resolver=_public_dns,
+    )
+    assert (scheme, host, port, ip) == ("https", good_host, 443, "52.84.125.10")
+
+    with pytest.raises(PackSecurityError):
+        await validate_pack_url(
+            f"https://{bad_host}/model.onnx",
+            dns_resolver=_public_dns,
+        )

@@ -14,6 +14,7 @@ import {
   Loader2,
   Lock,
   Moon,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
@@ -28,6 +29,7 @@ import {
   Sun,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   KnowledgeSource,
@@ -39,6 +41,13 @@ import {
   ToolServerInfo,
 } from '../api/opensolen';
 import { DownloadsPill } from './DownloadsPill';
+import {
+  DrawerBackdrop,
+  DrawerPopup,
+  DrawerPortal,
+  DrawerRoot,
+  DrawerTitle,
+} from './ui/Drawer';
 import {
   MenuGroup,
   MenuGroupLabel,
@@ -214,6 +223,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [renameDraft, setRenameDraft] = useState('');
   const [moveMenuConvId, setMoveMenuConvId] = useState<string | null>(null);
   const [linkDocMenuOpen, setLinkDocMenuOpen] = useState(false);
+  const [allNotebooksOpen, setAllNotebooksOpen] = useState(false);
+  const [notebookFilter, setNotebookFilter] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState<number>(264);
   const resizingRef = useRef(false);
   const notebookFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -255,6 +266,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
       : tasks.filter((t) => t.status === 'running' || t.status === 'waiting_approval').length ||
         tasks.length;
   const memoryCount = typeof memoryStatus?.note_count === 'number' ? memoryStatus.note_count : 0;
+
+  // Gemini-style inline Notebooks: most-recently-updated first, max 3 shown,
+  // always including the currently active notebook if outside top 3.
+  const orderedNotebooks = [...notebooks].sort((a, b) => {
+    const aTime = a.updated_at || a.created_at || '';
+    const bTime = b.updated_at || b.created_at || '';
+    return bTime.localeCompare(aTime);
+  });
+  let visibleNotebooks = orderedNotebooks.slice(0, 3);
+  if (
+    activeNotebookId != null &&
+    !visibleNotebooks.some((nb) => nb.id === activeNotebookId)
+  ) {
+    const activeNb = orderedNotebooks.find((nb) => nb.id === activeNotebookId);
+    if (activeNb) {
+      visibleNotebooks = [...orderedNotebooks.slice(0, 2), activeNb];
+    }
+  }
+  const filteredDrawerNotebooks = orderedNotebooks.filter((nb) => {
+    const q = notebookFilter.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      nb.name.toLowerCase().includes(q) ||
+      (nb.description || '').toLowerCase().includes(q)
+    );
+  });
 
   const renderSidebarContent = () => (
     <div className="flex flex-col h-full">
@@ -506,63 +543,158 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
         ) : (
-          /* Compact Borderless Workspace Navigation */
-          <nav aria-label="Workspace" className="mb-2">
-            <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
-              Workspace
-            </div>
-            <div className="space-y-0.5">
-              {/* Notebooks row with inline expand + quiet '+' button */}
-              <div>
-                <div className="flex items-center justify-between rounded-lg hover:bg-[var(--bg-l2)] transition-colors pe-1">
-                  <button
-                    type="button"
-                    onClick={onToggleNotebooksSection}
-                    aria-expanded={notebooksSectionOpen}
-                    className="flex-1 flex items-center justify-between h-[33px] px-2.5 text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
-                  >
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      <BookMarked className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
-                      <span className="truncate">Notebooks</span>
+          <>
+            {/* Compact Borderless Workspace Navigation (Stable Top Tools) */}
+            <nav aria-label="Workspace" data-testid="sidebar-workspace-section" className="mb-2">
+              <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
+                Workspace
+              </div>
+              <div className="space-y-0.5">
+                <button
+                  type="button"
+                  onClick={onOpenMemoryDrawer}
+                  title={
+                    memoryStatus?.connected
+                      ? 'Basic Memory MCP connected'
+                      : 'Basic Memory MCP offline'
+                  }
+                  className="w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <BookOpen className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+                    <span className="truncate">Memory</span>
+                  </span>
+                  {memoryCount > 0 && (
+                    <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
+                      {memoryCount}
                     </span>
-                    <span className="flex items-center gap-1.5 shrink-0">
-                      {notebooks.length > 0 && (
-                        <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]">
-                          {notebooks.length}
-                        </span>
-                      )}
-                      <ChevronRight
-                        className={`w-3 h-3 text-[var(--text-muted)] transition-transform duration-150 rtl:-scale-x-100 ${
-                          notebooksSectionOpen ? 'rotate-90 rtl:-rotate-90' : ''
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenKnowledgeDrawer}
+                  title="Knowledge & Files"
+                  className={`w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium transition-colors ${
+                    attachedSourceIds.length > 0 || searchAllDocs
+                      ? 'bg-[var(--accent-tint)] text-[var(--accent-text)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <FolderOpen className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+                    <span className="truncate">Files</span>
+                  </span>
+                  {knowledgeSources.length > 0 && (
+                    <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
+                      {knowledgeSources.length}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenConnectorsDrawer}
+                  title="Manage MCP Connectors & Tools"
+                  className="w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Plug className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+                    <span className="truncate">Connectors</span>
+                  </span>
+                  {connectedConnectorsCount > 0 && (
+                    <span className="text-[11px] font-mono tabular-nums text-[var(--success)] shrink-0">
+                      {connectedConnectorsCount}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenTasksDrawer}
+                  title="Background & Scheduled Tasks"
+                  className={`w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium transition-colors ${
+                    taskPendingApprovals.length > 0
+                      ? 'bg-[var(--accent-tint)] text-[var(--warning)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <CalendarClock className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+                    <span className="truncate">Tasks</span>
+                  </span>
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    {activeTaskBadgeCount > 0 && (
+                      <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]">
+                        {activeTaskBadgeCount}
+                      </span>
+                    )}
+                    {(hasActiveBackgroundTasks || taskPendingApprovals.length > 0) && (
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full animate-pulse ${
+                          taskPendingApprovals.length > 0 ? 'bg-[var(--warning)]' : 'bg-[var(--accent-fill)]'
                         }`}
                       />
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onCreateNotebook}
-                    className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors"
-                    title="Create new Notebook"
-                    aria-label="Create new Notebook"
-                  >
-                    <Plus className="w-3.5 h-3.5" strokeWidth={1.7} />
-                  </button>
-                </div>
+                    )}
+                  </span>
+                </button>
+              </div>
+            </nav>
+
+            {/* Gemini-Style Notebooks Section (Below Workspace, Above Chats, Max 3 Inline) */}
+            <section aria-label="Notebooks" data-testid="sidebar-notebooks-section" className="mb-2 pt-1">
+              <div className="flex items-center justify-between px-1.5 pb-0.5">
+                <button
+                  type="button"
+                  onClick={onToggleNotebooksSection}
+                  aria-expanded={notebooksSectionOpen}
+                  className="flex items-center gap-1 px-1 py-1 rounded-md text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+                >
+                  <ChevronRight
+                    className={`w-3 h-3 transition-transform duration-150 rtl:-scale-x-100 ${
+                      notebooksSectionOpen ? 'rotate-90 rtl:-rotate-90' : ''
+                    }`}
+                  />
+                  <span>Notebooks</span>
+                </button>
+                {notebooks.length > 0 && (
+                  <span className="px-1 text-[10px] font-mono tabular-nums text-[var(--text-muted)]">
+                    {notebooks.length}
+                  </span>
+                )}
+              </div>
+
+              <div className="space-y-0.5">
+                <button
+                  type="button"
+                  onClick={onCreateNotebook}
+                  aria-label="Create new Notebook"
+                  title="Create new Notebook"
+                  data-testid="sidebar-new-notebook-btn"
+                  className="w-full flex items-center gap-2.5 h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+                >
+                  <Plus className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.7} />
+                  <span className="truncate">New notebook</span>
+                </button>
 
                 <CollapsibleSection isOpen={notebooksSectionOpen}>
-                  {notebooks.length > 0 && (
-                    <div className="ps-5 pe-1 py-0.5 space-y-0.5">
-                      {notebooks.map((nb) => (
+                  {visibleNotebooks.length > 0 && (
+                    <div className="space-y-0.5" data-testid="sidebar-notebooks-inline-list">
+                      {visibleNotebooks.map((nb) => (
                         <button
                           key={nb.id}
                           type="button"
+                          data-testid={`sidebar-notebook-item-${nb.id}`}
                           onClick={() => {
                             onSelectNotebook(nb.id);
                             onCloseMobileDrawer();
                           }}
-                          className="w-full text-start flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+                          className="w-full text-start flex items-center justify-between gap-2 h-[33px] px-2.5 rounded-lg text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
                         >
-                          <span className="truncate">{nb.name}</span>
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <BookMarked className="w-[14px] h-[14px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+                            <span className="truncate">{nb.name}</span>
+                          </span>
                           {(nb.conversation_count > 0 || nb.file_count > 0) && (
                             <span className="text-[10px] font-mono text-[var(--text-muted)] shrink-0">
                               {nb.conversation_count}c · {nb.file_count}f
@@ -573,98 +705,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     </div>
                   )}
                 </CollapsibleSection>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotebookFilter('');
+                    setAllNotebooksOpen(true);
+                  }}
+                  data-testid="sidebar-all-notebooks-btn"
+                  className="w-full flex items-center gap-2.5 h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+                >
+                  <MoreHorizontal className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.7} />
+                  <span className="truncate">All notebooks</span>
+                </button>
               </div>
-
-              <button
-                type="button"
-                onClick={onOpenMemoryDrawer}
-                title={
-                  memoryStatus?.connected
-                    ? 'Basic Memory MCP connected'
-                    : 'Basic Memory MCP offline'
-                }
-                className="w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
-              >
-                <span className="flex items-center gap-2.5 min-w-0">
-                  <BookOpen className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
-                  <span className="truncate">Memory</span>
-                </span>
-                {memoryCount > 0 && (
-                  <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
-                    {memoryCount}
-                  </span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenKnowledgeDrawer}
-                title="Knowledge & Files"
-                className={`w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium transition-colors ${
-                  attachedSourceIds.length > 0 || searchAllDocs
-                    ? 'bg-[var(--accent-tint)] text-[var(--accent-text)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)]'
-                }`}
-              >
-                <span className="flex items-center gap-2.5 min-w-0">
-                  <FolderOpen className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
-                  <span className="truncate">Files</span>
-                </span>
-                {knowledgeSources.length > 0 && (
-                  <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
-                    {knowledgeSources.length}
-                  </span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenConnectorsDrawer}
-                title="Manage MCP Connectors & Tools"
-                className="w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
-              >
-                <span className="flex items-center gap-2.5 min-w-0">
-                  <Plug className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
-                  <span className="truncate">Connectors</span>
-                </span>
-                {connectedConnectorsCount > 0 && (
-                  <span className="text-[11px] font-mono tabular-nums text-[var(--success)] shrink-0">
-                    {connectedConnectorsCount}
-                  </span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenTasksDrawer}
-                title="Background & Scheduled Tasks"
-                className={`w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium transition-colors ${
-                  taskPendingApprovals.length > 0
-                    ? 'bg-[var(--accent-tint)] text-[var(--warning)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)]'
-                }`}
-              >
-                <span className="flex items-center gap-2.5 min-w-0">
-                  <CalendarClock className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
-                  <span className="truncate">Tasks</span>
-                </span>
-                <span className="flex items-center gap-1.5 shrink-0">
-                  {activeTaskBadgeCount > 0 && (
-                    <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]">
-                      {activeTaskBadgeCount}
-                    </span>
-                  )}
-                  {(hasActiveBackgroundTasks || taskPendingApprovals.length > 0) && (
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full animate-pulse ${
-                        taskPendingApprovals.length > 0 ? 'bg-[var(--warning)]' : 'bg-[var(--accent-fill)]'
-                      }`}
-                    />
-                  )}
-                </span>
-              </button>
-            </div>
-          </nav>
+            </section>
+          </>
         )}
 
         {/* Chats List (Date-Grouped Recency History) */}
@@ -963,18 +1019,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       <button
         type="button"
-        onClick={() => {
-          onOpenSidebar?.();
-          if (!notebooksSectionOpen) onToggleNotebooksSection();
-        }}
-        className="p-2 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
-        aria-label="Notebooks"
-        title="Notebooks"
-      >
-        <BookMarked className="w-[17px] h-[17px]" strokeWidth={1.6} />
-      </button>
-      <button
-        type="button"
         onClick={onOpenMemoryDrawer}
         className="p-2 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
         aria-label="Memory"
@@ -1008,6 +1052,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
         title="Tasks"
       >
         <CalendarClock className="w-[17px] h-[17px]" strokeWidth={1.6} />
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setNotebookFilter('');
+          setAllNotebooksOpen(true);
+        }}
+        className="p-2 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+        aria-label="Notebooks"
+        title="Notebooks"
+      >
+        <BookMarked className="w-[17px] h-[17px]" strokeWidth={1.6} />
       </button>
 
       <div className="mt-auto flex flex-col items-center gap-1.5">
@@ -1095,6 +1151,106 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </aside>
         </div>
       )}
+
+      {/* All Notebooks Drawer */}
+      <DrawerRoot open={allNotebooksOpen} onOpenChange={setAllNotebooksOpen}>
+        <DrawerPortal>
+          <DrawerBackdrop />
+          <DrawerPopup className="max-w-md" data-testid="all-notebooks-drawer">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border-subtle)]">
+              <div className="flex items-center gap-2.5">
+                <BookMarked className="w-4 h-4 text-[var(--accent-text)]" />
+                <DrawerTitle className="text-sm font-semibold text-[var(--text-primary)]">
+                  All Notebooks ({notebooks.length})
+                </DrawerTitle>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAllNotebooksOpen(false);
+                    onCreateNotebook();
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>New</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAllNotebooksOpen(false)}
+                  aria-label="Close all notebooks drawer"
+                  className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-4 space-y-3 flex-1 overflow-y-auto opensolen-scrollbar">
+              <input
+                type="search"
+                value={notebookFilter}
+                onChange={(e) => setNotebookFilter(e.target.value)}
+                placeholder="Filter notebooks…"
+                aria-label="Filter notebooks"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+              />
+
+              {filteredDrawerNotebooks.length === 0 ? (
+                <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+                  {notebooks.length === 0
+                    ? 'No notebooks yet. Create your first notebook to group chats and permanent files.'
+                    : 'No notebooks match your filter.'}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {filteredDrawerNotebooks.map((nb) => (
+                    <div
+                      key={nb.id}
+                      className="flex items-center justify-between gap-2 p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] hover:bg-[var(--bg-l3)] transition-colors"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAllNotebooksOpen(false);
+                          onSelectNotebook(nb.id);
+                          onCloseMobileDrawer();
+                        }}
+                        className="flex-1 min-w-0 text-start"
+                      >
+                        <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                          {nb.name}
+                        </div>
+                        {nb.description && (
+                          <div className="text-[11px] text-[var(--text-secondary)] line-clamp-1 mt-0.5">
+                            {nb.description}
+                          </div>
+                        )}
+                        <div className="text-[10px] font-mono text-[var(--text-muted)] mt-1">
+                          {nb.conversation_count} chats · {nb.file_count} files
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAllNotebooksOpen(false);
+                          onEditNotebook(nb);
+                        }}
+                        aria-label={`Edit ${nb.name}`}
+                        title="Edit notebook"
+                        className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l1)] shrink-0"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </DrawerPopup>
+        </DrawerPortal>
+      </DrawerRoot>
     </>
   );
 };

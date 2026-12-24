@@ -224,9 +224,15 @@ class ActiveStreamRegistry:
         """Reset all sessions (primarily for unit tests)."""
         for session in list(self._sessions.values()):
             if session.task and not session.task.done():
-                session.task.cancel()
+                try:
+                    session.task.cancel()
+                except RuntimeError:
+                    pass
             if session.cleanup_task and not session.cleanup_task.done():
-                session.cleanup_task.cancel()
+                try:
+                    session.cleanup_task.cancel()
+                except RuntimeError:
+                    pass
         self._sessions.clear()
 
 

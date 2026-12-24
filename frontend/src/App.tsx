@@ -141,6 +141,7 @@ export default function App() {
   // Core navigation & layout state
   const [conversations, setConversations] = useState<UIConversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const hasRestoredInitialConvRef = useRef(false);
   const [activeStreamIds, setActiveStreamIds] = useState<string[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -531,16 +532,18 @@ export default function App() {
           setConversations(mappedList);
           setActiveStreamIds(liveStreamIds);
 
-          // Restore active conversation from URL (?chat=<id>) or sessionStorage on refresh
+          // Restore active conversation from URL (?chat=<id>) or localStorage on refresh
           let persistedId: string | null = null;
           try {
             const urlParams = new URLSearchParams(window.location.search);
             persistedId =
               urlParams.get('chat') ||
+              window.localStorage.getItem('opensolen.active_conversation_id') ||
               window.sessionStorage.getItem('opensolen.active_conversation_id');
           } catch {
             persistedId = null;
           }
+          hasRestoredInitialConvRef.current = true;
           if (persistedId && mappedList.some((c) => c.id === persistedId)) {
             setActiveConvId(persistedId);
             setInput(getDraftForConversation(persistedId));
@@ -835,17 +838,20 @@ export default function App() {
     }
   }, [hasOpenOverlay, pendingApproval]);
 
-  // Persist activeConvId to sessionStorage and URL (?chat=<id>) for refresh resilience
+  // Persist activeConvId to localStorage and URL (?chat=<id>) for refresh resilience.
+  // Guarded by hasRestoredInitialConvRef so initial mount (activeConvId === null)
+  // NEVER wipes the saved conversation ID before loadInitial() restores it.
   useEffect(() => {
     try {
       if (activeConvId && !activeConvId.startsWith('temp-')) {
-        window.sessionStorage.setItem('opensolen.active_conversation_id', activeConvId);
+        window.localStorage.setItem('opensolen.active_conversation_id', activeConvId);
         const url = new URL(window.location.href);
         if (url.searchParams.get('chat') !== activeConvId) {
           url.searchParams.set('chat', activeConvId);
           window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
         }
-      } else if (activeConvId === null) {
+      } else if (activeConvId === null && hasRestoredInitialConvRef.current) {
+        window.localStorage.removeItem('opensolen.active_conversation_id');
         window.sessionStorage.removeItem('opensolen.active_conversation_id');
         const url = new URL(window.location.href);
         if (url.searchParams.has('chat')) {

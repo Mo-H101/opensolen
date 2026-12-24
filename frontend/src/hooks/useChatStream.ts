@@ -568,6 +568,7 @@ export function useChatStream({
               );
             },
             onDelta: ({ content, reasoning }) => {
+              setStreamStatus('streaming');
               if (content) rawContent += content;
               if (reasoning) streamReasoning += reasoning;
               const parsed = splitThinkingTags(rawContent);
@@ -929,7 +930,25 @@ export function useChatStream({
                 )
               );
             },
+            onStatus: ({ stage, message }) => {
+              setStreamStatus('streaming');
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? { ...m, statusLabel: stage === 'web_search_done' ? null : (message || m.statusLabel) }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
             onDelta: ({ content, reasoning }) => {
+              setStreamStatus('streaming');
               if (content) rawContent += content;
               if (reasoning) streamReasoning += reasoning;
               const parsed = splitThinkingTags(rawContent);
@@ -943,7 +962,7 @@ export function useChatStream({
                         ...c,
                         messages: c.messages.map((m) =>
                           m.id === targetUiId
-                            ? { ...m, content: parsed.content, reasoning: combinedReasoning }
+                            ? { ...m, content: parsed.content, reasoning: combinedReasoning, statusLabel: null }
                             : m
                         ),
                       }
@@ -1013,6 +1032,7 @@ export function useChatStream({
         }
       } finally {
         setIsGenerating(false);
+        setStreamStatus('idle');
         setStreamingConvId(null);
         setPendingApproval(null);
         abortControllerRef.current = null;
@@ -1196,7 +1216,28 @@ export function useChatStream({
                 )
               );
             },
+            onConversation: () => {
+              setStreamStatus('streaming');
+            },
+            onStatus: ({ stage, message }) => {
+              setStreamStatus('streaming');
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? { ...m, statusLabel: stage === 'web_search_done' ? null : (message || m.statusLabel) }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
             onDelta: ({ content, reasoning }) => {
+              setStreamStatus('streaming');
               if (content) rawContent += content;
               if (reasoning) streamReasoning += reasoning;
               const parsed = splitThinkingTags(rawContent);
@@ -1209,7 +1250,7 @@ export function useChatStream({
                         ...c,
                         messages: c.messages.map((m) =>
                           m.id === assistantMsgId
-                            ? { ...m, content: parsed.content, reasoning: combinedReasoning }
+                            ? { ...m, content: parsed.content, reasoning: combinedReasoning, statusLabel: null }
                             : m
                         ),
                       }
@@ -1263,6 +1304,7 @@ export function useChatStream({
         }
       } finally {
         setIsGenerating(false);
+        setStreamStatus('idle');
         setStreamingConvId(null);
         setPendingApproval(null);
         abortControllerRef.current = null;

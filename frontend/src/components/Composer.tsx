@@ -141,9 +141,7 @@ export const Composer: React.FC<ComposerProps> = ({
   uploadingImages = false,
   onUploadImages,
   onRemoveImage,
-  models,
   selectedModelId,
-  onSelectModel,
   centered = false,
   onSend,
   onStop,
@@ -157,9 +155,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [docsMenuOpen, setDocsMenuOpen] = useState(false);
   const [docsMenuQuery, setDocsMenuQuery] = useState('');
-  const [personaMenuOpen, setPersonaMenuOpen] = useState(false);
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [modelPickerQuery, setModelPickerQuery] = useState('');
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef(input);
@@ -256,6 +252,15 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const canSend = Boolean(input.trim() || pendingImages.length > 0);
 
+  const CORE_MODE_IDS = new Set(['auto', 'general', 'coding', 'research', 'tutor']);
+  const activeCustomPersona =
+    !CORE_MODE_IDS.has(selectedAssistant)
+      ? personas.find((p) => p.id === selectedAssistant) || null
+      : null;
+  const activeModeName = agentMode
+    ? 'Agent'
+    : assistants.find((a) => a.id === selectedAssistant && CORE_MODE_IDS.has(a.id))?.name || 'Auto';
+
   const showBadges =
     attachedSourceIds.length > 0 ||
     searchAllDocs ||
@@ -263,6 +268,7 @@ export const Composer: React.FC<ComposerProps> = ({
     agentMode ||
     deepResearch ||
     escalate ||
+    Boolean(activeCustomPersona) ||
     uploadingKnowledge ||
     uploadingImages ||
     isListening ||
@@ -274,14 +280,6 @@ export const Composer: React.FC<ComposerProps> = ({
         d.display_name.toLowerCase().includes(docsQ)
       )
     : knowledgeSources;
-
-  const filteredPickerModels = modelPickerQuery.trim()
-    ? (models || []).filter(
-        (m) =>
-          m.id.toLowerCase().includes(modelPickerQuery.trim().toLowerCase()) ||
-          m.owned_by.toLowerCase().includes(modelPickerQuery.trim().toLowerCase())
-      )
-    : models || [];
 
   const activeModelLabel =
     !selectedModelId || selectedModelId === 'auto' ? 'Auto' : selectedModelId;
@@ -461,6 +459,28 @@ export const Composer: React.FC<ComposerProps> = ({
                     onClick={onToggleDeepThink}
                     className="ms-0.5 opacity-60 hover:opacity-100"
                     aria-label="Disable Deep Think"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+
+              {activeCustomPersona && (
+                <div
+                  data-testid="active-persona-chip"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
+                    isDark
+                      ? 'bg-indigo-500/15 border-indigo-500/35 text-indigo-300'
+                      : 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                  }`}
+                >
+                  <UserCheck className="w-3 h-3" />
+                  <span>Persona: {activeCustomPersona.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => onSelectAssistant('auto')}
+                    className="ms-0.5 opacity-60 hover:opacity-100"
+                    aria-label={`Clear persona ${activeCustomPersona.name}`}
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -1012,6 +1032,69 @@ export const Composer: React.FC<ComposerProps> = ({
                         </button>
                       </div>
 
+                      {/* Personas Picker Section inside '+' menu */}
+                      {personas.length > 0 && (
+                        <div
+                          className={`mt-2 pt-2 border-t ${
+                            isDark ? 'border-white/[0.07]' : 'border-slate-200/80'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between px-2 mb-1.5">
+                            <span
+                              className={`text-[10px] font-semibold uppercase tracking-wider ${
+                                isDark ? 'text-zinc-500' : 'text-slate-400'
+                              }`}
+                            >
+                              Persona
+                            </span>
+                            {onOpenPersonasSettings && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDocsMenuOpen(false);
+                                  onOpenPersonasSettings();
+                                }}
+                                className={`text-[10px] font-medium transition-colors ${
+                                  isDark
+                                    ? 'text-indigo-400 hover:text-indigo-300'
+                                    : 'text-indigo-600 hover:text-indigo-700'
+                                }`}
+                              >
+                                Manage
+                              </button>
+                            )}
+                          </div>
+                          <div className="max-h-36 overflow-y-auto opensolen-scrollbar space-y-0.5">
+                            {personas.map((persona) => {
+                              const active = persona.id === selectedAssistant;
+                              return (
+                                <button
+                                  key={persona.id}
+                                  type="button"
+                                  onClick={() => {
+                                    onSelectAssistant(persona.id);
+                                    setDocsMenuOpen(false);
+                                  }}
+                                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-start transition-colors ${
+                                    active
+                                      ? 'bg-[var(--accent-tint)] text-[var(--accent-text)]'
+                                      : isDark
+                                      ? 'hover:bg-white/[0.05] text-zinc-300'
+                                      : 'hover:bg-slate-100 text-slate-700'
+                                  }`}
+                                >
+                                  <span className="flex items-center gap-2 min-w-0">
+                                    <UserCheck className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                                    <span className="text-xs font-medium truncate">{persona.name}</span>
+                                  </span>
+                                  {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
                       {/* Indexed Files Picker Section */}
                       <div
                         className={`mt-2 pt-2 border-t ${
@@ -1123,66 +1206,73 @@ export const Composer: React.FC<ComposerProps> = ({
                 </PopoverPortal>
               </PopoverRoot>
 
-              {/* Persona / Mode Selector moved to / slash command and compact menu to avoid duplicate Auto pills */}
+              {/* Single Clean Mode Selector Pill (Auto / Agent / Coding / Research / Tutor / General) */}
               <MenuRoot
                 modal={false}
-                open={personaMenuOpen}
-                onOpenChange={setPersonaMenuOpen}
+                open={modeMenuOpen}
+                onOpenChange={setModeMenuOpen}
               >
                 <MenuTrigger
-                  className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-all ${
-                    selectedAssistant !== 'auto'
+                  data-testid="composer-mode-pill"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-all ${
+                    agentMode || (CORE_MODE_IDS.has(selectedAssistant) && selectedAssistant !== 'auto')
                       ? 'bg-[var(--accent-tint)] border-[var(--accent-fill)] text-[var(--accent-text)]'
                       : 'bg-transparent border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
                   }`}
-                  title="Mode: Auto adapts per turn, or pin a specific persona"
-                  aria-label="Persona mode selector"
+                  title="Mode: Auto adapts per turn, or pick Agent, Coding, Research, or Tutor"
+                  aria-label={`Mode selector: ${activeModeName}`}
                 >
-                  <UserCheck className="w-3.5 h-3.5" />
-                  <span>
-                    Mode: {(personas.find((p) => p.id === selectedAssistant) ||
-                      assistants.find((a) => a.id === selectedAssistant))?.name || 'Auto'}
-                  </span>
-                  <ChevronDown className="w-3 h-3 text-[var(--text-muted)]" />
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                  <span>Mode: {activeModeName}</span>
+                  <ChevronDown className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
                 </MenuTrigger>
 
                 <MenuPortal>
                   <MenuPositioner side="top" align="start">
                     <MenuPopup className="w-64 max-h-72 overflow-y-auto opensolen-scrollbar">
-                      {(personas.length > 0 ? personas : assistants).map((persona) => {
-                        const active = persona.id === selectedAssistant;
-                        return (
-                          <MenuItem
-                            key={persona.id}
-                            onClick={() => {
-                              onSelectAssistant(persona.id);
-                              setPersonaMenuOpen(false);
-                            }}
-                            className={`flex-col items-stretch gap-0.5 ${
-                              active ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]' : ''
-                            }`}
-                          >
-                            <div className="flex items-center justify-between">
-                              <span className="text-xs font-medium">{persona.name}</span>
-                              {active && <Check className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
-                            </div>
-                            <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
-                              {persona.description}
-                            </p>
-                          </MenuItem>
-                        );
-                      })}
-                      {onOpenPersonasSettings && (
-                        <MenuItem
-                          onClick={() => {
-                            setPersonaMenuOpen(false);
-                            onOpenPersonasSettings();
-                          }}
-                          className="border-t border-[var(--border-subtle)] mt-1 pt-1.5 text-[var(--accent-text)] font-medium"
-                        >
-                          Manage Personas in Settings…
-                        </MenuItem>
-                      )}
+                      {assistants
+                        .filter((a) => CORE_MODE_IDS.has(a.id))
+                        .map((modeItem) => {
+                          const active = !agentMode && modeItem.id === selectedAssistant;
+                          return (
+                            <MenuItem
+                              key={modeItem.id}
+                              onClick={() => {
+                                if (agentMode) onToggleAgentMode();
+                                onSelectAssistant(modeItem.id);
+                                setModeMenuOpen(false);
+                              }}
+                              className={`flex-col items-stretch gap-0.5 ${
+                                active ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]' : ''
+                              }`}
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-medium">{modeItem.name}</span>
+                                {active && <Check className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
+                              </div>
+                              <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
+                                {modeItem.description}
+                              </p>
+                            </MenuItem>
+                          );
+                        })}
+                      <MenuItem
+                        onClick={() => {
+                          if (!agentMode) onToggleAgentMode();
+                          setModeMenuOpen(false);
+                        }}
+                        className={`flex-col items-stretch gap-0.5 border-t border-[var(--border-subtle)] mt-1 pt-1.5 ${
+                          agentMode ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]' : ''
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-medium">Agent</span>
+                          {agentMode && <Check className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
+                        </div>
+                        <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
+                          Autonomous multi-step plan with tools (up to 25 rounds).
+                        </p>
+                      </MenuItem>
                     </MenuPopup>
                   </MenuPositioner>
                 </MenuPortal>
@@ -1204,70 +1294,6 @@ export const Composer: React.FC<ComposerProps> = ({
                   <Search className="w-3.5 h-3.5" />
                   <span>Web Search</span>
                 </button>
-              )}
-
-              {/* Searchable Model Selector Pill */}
-              {models && models.length > 0 && onSelectModel && (
-                <PopoverRoot
-                  modal={false}
-                  open={modelPickerOpen}
-                  onOpenChange={(next) => {
-                    setModelPickerOpen(next);
-                    if (!next) setModelPickerQuery('');
-                  }}
-                >
-                  <PopoverTrigger
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium border border-[var(--border-subtle)] bg-transparent hover:bg-[var(--bg-l3)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors max-w-[160px]"
-                    title={`Model: ${activeModelLabel}`}
-                    aria-label={`Composer model selector: ${activeModelLabel}`}
-                  >
-                    <Sparkles className="w-3 h-3 text-[var(--accent-text)] shrink-0" />
-                    <span className="truncate">{activeModelLabel}</span>
-                    <ChevronDown className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
-                  </PopoverTrigger>
-                  <PopoverPortal>
-                    <PopoverPositioner side="top" align="start">
-                      <PopoverPopup className="w-72 p-1.5 space-y-1.5">
-                        <div className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l3)] text-xs">
-                          <Search className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
-                          <input
-                            type="text"
-                            value={modelPickerQuery}
-                            onChange={(e) => setModelPickerQuery(e.target.value)}
-                            placeholder="Filter models..."
-                            className="w-full bg-transparent outline-none text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-                          />
-                        </div>
-                        <div className="max-h-48 overflow-y-auto opensolen-scrollbar space-y-0.5">
-                          {filteredPickerModels.map((m) => {
-                            const isSelected = m.id === (selectedModelId || 'auto');
-                            return (
-                              <button
-                                key={m.id}
-                                type="button"
-                                onClick={() => {
-                                  onSelectModel(m.id);
-                                  setModelPickerOpen(false);
-                                  setModelPickerQuery('');
-                                }}
-                                className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-start text-xs transition-colors ${
-                                  isSelected
-                                    ? 'bg-[var(--accent-tint)] text-[var(--accent-text)] font-medium'
-                                    : 'text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
-                                }`}
-                              >
-                                <span className="truncate font-mono-ids">
-                                  {m.id === 'auto' ? 'Auto Router' : m.id}
-                                </span>
-                                {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </PopoverPopup>
-                    </PopoverPositioner>
-                  </PopoverPortal>
-                </PopoverRoot>
               )}
             </div>
 

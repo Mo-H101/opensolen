@@ -810,6 +810,199 @@ async def direct_python_web_search(
             await client.aclose()
 
 
+_WEATHER_INTENT_RE = re.compile(
+    r"\b(?:weather|forecast|temperature|temp|raining|rain|snowing|snow|humid|humidity|wind|sunny|cloudy|degrees)\b",
+    re.IGNORECASE,
+)
+_WEATHER_LOCATION_IN_RE = re.compile(
+    r"\b(?:in|for|at|around)\s+([a-zA-Z][a-zA-Z\s'\-\.]{1,60})",
+    re.IGNORECASE,
+)
+_WEATHER_LOCATION_PREFIX_RE = re.compile(
+    r"^\s*([a-zA-Z][a-zA-Z\s'\-\.]{1,40})\s+(?:weather|forecast|temperature)\b",
+    re.IGNORECASE,
+)
+_WEATHER_TRAILING_NOISE_RE = re.compile(
+    r"\b(?:today|tonight|tomorrow|right now|now|currently|this week|this weekend|please|like)\b.*$",
+    re.IGNORECASE,
+)
+
+_WMO_WEATHER_CODES: dict[int, str] = {
+    0: "Clear sky",
+    1: "Mainly clear",
+    2: "Partly cloudy",
+    3: "Overcast",
+    45: "Fog",
+    48: "Depositing rime fog",
+    51: "Light drizzle",
+    53: "Moderate drizzle",
+    55: "Dense drizzle",
+    56: "Light freezing drizzle",
+    57: "Dense freezing drizzle",
+    61: "Slight rain",
+    63: "Moderate rain",
+    65: "Heavy rain",
+    66: "Light freezing rain",
+    67: "Heavy freezing rain",
+    71: "Slight snow",
+    73: "Moderate snow",
+    75: "Heavy snow",
+    77: "Snow grains",
+    80: "Slight rain showers",
+    81: "Moderate rain showers",
+    82: "Violent rain showers",
+    85: "Slight snow showers",
+    86: "Heavy snow showers",
+    95: "Thunderstorm",
+    96: "Thunderstorm with slight hail",
+    99: "Thunderstorm with heavy hail",
+}
+
+
+def _extract_weather_location(query: str) -> Optional[str]:
+    """Extract a target city/place name from a live weather query, or return None."""
+    text = (query or "").strip()
+    if not text or not _WEATHER_INTENT_RE.search(text):
+        return None
+    cleaned = re.sub(r"[?!]+", " ", text).strip()
+    match = _WEATHER_LOCATION_IN_RE.search(cleaned)
+    raw_loc = ""
+    if match:
+        raw_loc = match.group(1)
+    else:
+        prefix = _WEATHER_LOCATION_PREFIX_RE.search(cleaned)
+        if prefix:
+            raw_loc = prefix.group(1)
+    if not raw_loc:
+        return None
+    loc = _WEATHER_TRAILING_NOISE_RE.sub("", raw_loc).strip(" ,.-?!")
+    if not loc or len(loc) < 2:
+        return None
+    # Strip leading question words if accidentally captured
+    loc = re.sub(r"^(?:the|what|how|is|was)\s+", "", loc, flags=re.IGNORECASE).strip()
+    if not loc or len(loc) < 2:
+        return None
+    return loc[:60]
+
+
+def _c_to_f(celsius: float) -> float:
+    return (celsius * 9.0 / 5.0) + 32.0
+
+
+async def fetch_live_weather_source(
+    query: str,
+    *,
+    timeout_seconds: float = 4.0,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Query Open-Meteo's keyless, SSRF-safe public geocoding + current weather APIs
+    for weather queries and return a structured source dict ready to prepend to
+    `run_fast_web_search` results.
+    """
+    location = _extract_weather_location(query)
+    if not location:
+        return None
+
+    geo_url = "https://geocoding-api.open-meteo.com/v1/search"
+    forecast_url = "https://api.open-meteo.com/v1/forecast"
+    if not is_safe_public_url(geo_url) or not is_safe_public_url(forecast_url):
+        return None
+
+    owns_client = http_client is None
+    eff_timeout = max(1.0, min(float(timeout_seconds), 4.0))
+    client = http_client or httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=eff_timeout, read=eff_timeout, write=eff_timeout, pool=eff_timeout),
+        follow_redirects=True,
+    )
+    try:
+        geo_resp = await client.get(
+            geo_url,
+            params={"name": location, "count": 1, "language": "en", "format": "json"},
+        )
+        if geo_resp.status_code != 200:
+            return None
+        geo_data = geo_resp.json()
+        geo_results = geo_data.get("results") if isinstance(geo_data, dict) else None
+        if not geo_results or not isinstance(geo_results, list):
+            return None
+        place = geo_results[0]
+        if not isinstance(place, dict):
+            return None
+        lat = place.get("latitude")
+        lon = place.get("longitude")
+        if lat is None or lon is None:
+            return None
+
+        place_name = str(place.get("name") or location).strip()
+        admin1 = str(place.get("admin1") or "").strip()
+        country = str(place.get("country") or "").strip()
+        label_parts = [p for p in (place_name, admin1 if admin1 and admin1 != place_name else "", country) if p]
+        place_label = ", ".join(label_parts)
+
+        wx_resp = await client.get(
+            forecast_url,
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+                "daily": "temperature_2m_max,temperature_2m_min",
+                "timezone": "auto",
+            },
+        )
+        if wx_resp.status_code != 200:
+            return None
+        wx = wx_resp.json()
+        current = wx.get("current") if isinstance(wx, dict) else None
+        if not isinstance(current, dict) or current.get("temperature_2m") is None:
+            return None
+
+        temp_c = float(current["temperature_2m"])
+        temp_f = _c_to_f(temp_c)
+        feels_c = current.get("apparent_temperature")
+        humidity = current.get("relative_humidity_2m")
+        wind_kmh = current.get("wind_speed_10m")
+        wmo_code = current.get("weather_code")
+        condition = _WMO_WEATHER_CODES.get(int(wmo_code), f"Condition code {wmo_code}") if wmo_code is not None else "Unknown"
+
+        parts = [f"Current weather in {place_label}: {temp_c:.1f}°C ({temp_f:.1f}°F)"]
+        if feels_c is not None:
+            fc = float(feels_c)
+            parts.append(f"feels like {fc:.1f}°C ({_c_to_f(fc):.1f}°F)")
+        parts.append(condition)
+        if humidity is not None:
+            parts.append(f"humidity {int(round(float(humidity)))}%")
+        if wind_kmh is not None:
+            w = float(wind_kmh)
+            parts.append(f"wind {w:.1f} km/h ({w * 0.621371:.1f} mph)")
+
+        daily = wx.get("daily") if isinstance(wx, dict) else None
+        if isinstance(daily, dict):
+            max_arr = daily.get("temperature_2m_max") or []
+            min_arr = daily.get("temperature_2m_min") or []
+            if max_arr and min_arr and max_arr[0] is not None and min_arr[0] is not None:
+                hi_c = float(max_arr[0])
+                lo_c = float(min_arr[0])
+                parts.append(
+                    f"Today's high {hi_c:.1f}°C ({_c_to_f(hi_c):.1f}°F), "
+                    f"low {lo_c:.1f}°C ({_c_to_f(lo_c):.1f}°F)"
+                )
+
+        summary = ", ".join(parts) + "."
+        return {
+            "title": f"Live Weather — {place_label}",
+            "domain": "open-meteo.com",
+            "url": "https://open-meteo.com/",
+            "snippet": summary,
+        }
+    except Exception as exc:
+        logger.debug("Open-Meteo live weather enrichment skipped for '%s': %s", location, redact_text(str(exc)))
+        return None
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
 async def run_fast_web_search(
     query: str,
     *,
@@ -819,12 +1012,18 @@ async def run_fast_web_search(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """
     Fast single-pass live web search for standard Web Search mode (distinct from
-    multi-query Deep Research). Automatically falls back to OpenSolen's built-in
-    direct Python search chain whenever MCP search is unavailable or quarantined.
+    multi-query Deep Research). Automatically enriches weather queries with live
+    Open-Meteo observations and falls back to OpenSolen's built-in direct Python
+    search chain whenever MCP search is unavailable or quarantined.
     """
     cleaned_query = (query or "").strip()[:240]
     if not cleaned_query:
         return [], []
+
+    weather_task = asyncio.create_task(
+        fetch_live_weather_source(cleaned_query, timeout_seconds=min(4.0, timeout_seconds))
+    )
+
     sources, warnings = await execute_parallel_search(
         [cleaned_query],
         cancel_event=cancel_event,
@@ -850,15 +1049,32 @@ async def run_fast_web_search(
                 cleaned_query[:80],
                 redact_text(str(exc)),
             )
+
+    weather_source: Optional[dict[str, Any]] = None
+    try:
+        weather_source = await weather_task
+    except Exception:
+        weather_source = None
+
+    # Strip empty link-only results when richer snippet-bearing results are available
+    rich_sources = [s for s in sources if (s.get("snippet") or "").strip()]
+    filtered_sources = rich_sources if rich_sources else sources
+
+    if weather_source is not None:
+        filtered_sources = [weather_source] + list(filtered_sources)
+        warnings = []
+
+    limit = max(1, min(max_results, 5))
     concise: list[dict[str, Any]] = []
-    for idx, src in enumerate(sources[: max(1, min(max_results, 5))], start=1):
+    for idx, src in enumerate(filtered_sources[:limit], start=1):
+        max_snip = 360 if src.get("domain") == "open-meteo.com" else 220
         concise.append(
             {
                 "index": idx,
                 "title": _normalize_source_title(src.get("title") or "", src["url"]),
                 "domain": src.get("domain") or _extract_domain(src["url"]),
                 "url": src["url"],
-                "snippet": _clean_text(src.get("snippet") or "", max_len=220),
+                "snippet": _clean_text(src.get("snippet") or "", max_len=max_snip),
             }
         )
     return concise, warnings
@@ -895,7 +1111,8 @@ def build_fast_web_search_context(
         title = src["title"]
         domain = src.get("domain") or _extract_domain(src["url"])
         url = src["url"]
-        snippet = _clean_text(src.get("snippet") or "", max_len=220)
+        max_snip = 360 if domain == "open-meteo.com" else 220
+        snippet = _clean_text(src.get("snippet") or "", max_len=max_snip)
         blocks.append(
             f"[{idx}] {title} ({domain}) — {url}\nSnippet: {snippet or '(no snippet)'}"
         )

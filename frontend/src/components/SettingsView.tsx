@@ -1535,7 +1535,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   return (
                     <div
                       data-testid="settings-section-header"
-                      className="sticky top-0 z-10 px-6 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-l0)]/95 backdrop-blur-sm"
+                      className="sticky top-0 z-20 px-6 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-l1)]"
                     >
                       <div className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
                         {activeMeta.label}

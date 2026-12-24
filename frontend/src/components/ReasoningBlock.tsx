@@ -25,14 +25,11 @@ export const ReasoningBlock: React.FC<ReasoningBlockProps> = ({
 
   const isActivelyThinking = Boolean(isStreaming && reasoning && !hasFinalAnswer);
 
-  // Track thinking duration while actively reasoning
+  // Track thinking duration while actively reasoning (keep collapsed by default so raw CoT stays hidden)
   useEffect(() => {
     if (isActivelyThinking) {
       if (startTimeRef.current === null) {
         startTimeRef.current = Date.now();
-      }
-      if (!userToggledRef.current) {
-        setOpen(true);
       }
       const interval = window.setInterval(() => {
         if (startTimeRef.current !== null) {

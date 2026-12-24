@@ -6,9 +6,11 @@ import {
   Copy,
   Download,
   Eye,
+  Loader2,
   X,
 } from 'lucide-react';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { showAppToast } from './ui/Toast';
 import { sanitizeMermaidSvg } from '../utils/sanitizeSvg';
 
 export type ArtifactLanguage = 'html' | 'svg' | 'mermaid';
@@ -94,12 +96,15 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'preview' | 'code'>('preview');
   const [copied, setCopied] = useState(false);
+  const [downloadState, setDownloadState] = useState<'idle' | 'downloading' | 'downloaded' | 'failed'>('idle');
   const [mermaidSvg, setMermaidSvg] = useState<string>('');
   const [mermaidError, setMermaidError] = useState<string | null>(null);
   const [mermaidLoading, setMermaidLoading] = useState(false);
 
   const uniqueId = useId().replace(/[^a-zA-Z0-9]/g, '');
   const copyTimerRef = useRef<number | null>(null);
+  const downloadPhaseTimerRef = useRef<number | null>(null);
+  const downloadResetTimerRef = useRef<number | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   // Strict postMessage origin/source validation (only accept messages from our sandboxed iframe)
@@ -137,6 +142,12 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (downloadPhaseTimerRef.current !== null) {
+        window.clearTimeout(downloadPhaseTimerRef.current);
+      }
+      if (downloadResetTimerRef.current !== null) {
+        window.clearTimeout(downloadResetTimerRef.current);
       }
     };
   }, []);
@@ -223,21 +234,49 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
   };
 
   const handleDownload = () => {
-    const mime =
-      artifact.language === 'html'
-        ? 'text/html;charset=utf-8'
-        : artifact.language === 'svg'
-        ? 'image/svg+xml;charset=utf-8'
-        : 'text/plain;charset=utf-8';
-    const blob = new Blob([artifact.code], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = sanitizeDownloadFilename(artifact.title, artifact.language);
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    if (downloadPhaseTimerRef.current !== null) {
+      window.clearTimeout(downloadPhaseTimerRef.current);
+      downloadPhaseTimerRef.current = null;
+    }
+    if (downloadResetTimerRef.current !== null) {
+      window.clearTimeout(downloadResetTimerRef.current);
+      downloadResetTimerRef.current = null;
+    }
+    const filename = sanitizeDownloadFilename(artifact.title, artifact.language);
+    setDownloadState('downloading');
+    try {
+      const mime =
+        artifact.language === 'html'
+          ? 'text/html;charset=utf-8'
+          : artifact.language === 'svg'
+          ? 'image/svg+xml;charset=utf-8'
+          : 'text/plain;charset=utf-8';
+      const blob = new Blob([artifact.code], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      downloadPhaseTimerRef.current = window.setTimeout(() => {
+        downloadPhaseTimerRef.current = null;
+        setDownloadState('downloaded');
+        showAppToast(`Downloaded ${filename}`);
+        downloadResetTimerRef.current = window.setTimeout(() => {
+          setDownloadState('idle');
+          downloadResetTimerRef.current = null;
+        }, 2200);
+      }, 120);
+    } catch {
+      setDownloadState('failed');
+      showAppToast(`Download failed (${filename})`);
+      downloadResetTimerRef.current = window.setTimeout(() => {
+        setDownloadState('idle');
+        downloadResetTimerRef.current = null;
+      }, 2200);
+    }
   };
 
   const [widthPercent, setWidthPercent] = useState<number>(46);
@@ -392,15 +431,41 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
           <button
             type="button"
             onClick={handleDownload}
-            className={`p-1.5 rounded-lg transition-colors ${
+            disabled={downloadState === 'downloading'}
+            aria-live="polite"
+            data-testid="artifact-download-btn"
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs transition-colors disabled:opacity-75 ${
               isDark
                 ? 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
                 : 'text-slate-500 hover:text-slate-900 hover:bg-slate-200/70'
             }`}
             title={`Download .${artifact.language === 'mermaid' ? 'mmd' : artifact.language}`}
-            aria-label="Download artifact"
+            aria-label={
+              downloadState === 'downloading'
+                ? 'Downloading artifact'
+                : downloadState === 'downloaded'
+                ? `Downloaded .${artifact.language === 'mermaid' ? 'mmd' : artifact.language}`
+                : 'Download artifact'
+            }
           >
-            <Download className="w-4 h-4" />
+            {downloadState === 'downloading' ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)]" />
+                <span>Downloading…</span>
+              </>
+            ) : downloadState === 'downloaded' ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                <span className="text-emerald-500 font-medium">Downloaded</span>
+              </>
+            ) : downloadState === 'failed' ? (
+              <>
+                <Download className="w-3.5 h-3.5 text-[var(--danger)]" />
+                <span className="text-[var(--danger)]">Failed</span>
+              </>
+            ) : (
+              <Download className="w-4 h-4" />
+            )}
           </button>
 
           <button

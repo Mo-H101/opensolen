@@ -76,6 +76,15 @@ _UNTITLED_CONVERSATION_TITLES: frozenset[str] = frozenset(
 )
 
 
+async def _safe_is_disconnected(request: Optional[Request]) -> bool:
+    if request is None:
+        return False
+    try:
+        return await request.is_disconnected()
+    except RuntimeError:
+        return False
+
+
 def _sse(event: str, data: dict) -> str:
     from app.core.redaction import secret_redactor
 
@@ -659,6 +668,8 @@ async def chat_stream_endpoint(
             conv_id,
             after_seq=0,
         ):
+            if await _safe_is_disconnected(request):
+                break
             yield f"id: {seq}\n{_sse(event_name, event_data)}"
 
     return StreamingResponse(
@@ -875,6 +886,8 @@ async def _start_continue_stream_response(
             conversation_id,
             after_seq=0,
         ):
+            if await _safe_is_disconnected(request):
+                break
             yield f"id: {seq}\n{_sse(event_name, event_data)}"
 
     return StreamingResponse(
@@ -942,7 +955,7 @@ async def resume_chat_stream_endpoint(
             conversation_id,
             after_seq=max(0, int(after_seq)),
         ):
-            if await request.is_disconnected():
+            if await _safe_is_disconnected(request):
                 break
             yield f"id: {seq}\n{_sse(event_name, event_data)}"
 
@@ -1010,47 +1023,56 @@ async def chat_regenerate_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
+    live_models = await freellmapi_client.aget_cached_model_ids(refresh_if_stale=True)
     routing_decision = resolve_model_for_mode(
         resolved_mode,
         explicit_model=body.model,
         profile_model=profile.get("model"),
         escalate=body.escalate,
         has_images=has_images,
+        available_models=live_models or None,
     )
     selected_model = routing_decision["model"]
     model_candidates = routing_decision["candidates"]
     routing_tier = routing_decision["tier"]
     temperature = float(profile.get("temperature", 0.4))
 
-    async def regen_stream() -> AsyncIterator[str]:
-        cancel_event = start_generation(body.conversation_id)
+    conv_id = body.conversation_id
+    cancel_event = start_generation(conv_id)
+    active_stream_registry.start_stream(conv_id)
+
+    async def _run_regen_background() -> None:
         stream_reg_id, _ = active_remote_streams.register(
             cancel_event=cancel_event,
-            on_cancel=lambda cid=body.conversation_id: stop_generation(cid),
+            on_cancel=lambda cid=conv_id: stop_generation(cid),
         )
         outcome = AgentLoopOutcome()
         new_assistant_msg_id: Optional[int] = None
         meta_emitted = False
+        linked_regen_images: list[dict[str, Any]] = []
+
+        def _publish(event_name: str, payload: dict[str, Any]) -> None:
+            active_stream_registry.publish(conv_id, event_name, payload)
 
         try:
             if rag_sources:
-                yield _sse("sources", {"sources": rag_sources})
+                _publish("sources", {"sources": rag_sources})
 
             async for event_name, event_data in run_agentic_stream(
-                conversation_id=body.conversation_id,
+                conversation_id=conv_id,
                 assistant=body.assistant,
                 prompt_messages=prompt,
                 model=selected_model,
                 model_candidates=model_candidates,
                 temperature=temperature,
                 cancel_event=cancel_event,
-                request=request,
+                request=None,
                 outcome=outcome,
                 persist_tool_messages=False,
             ):
                 if event_name == "meta":
                     meta_emitted = True
-                    yield _sse(
+                    _publish(
                         "meta",
                         {
                             **event_data,
@@ -1062,10 +1084,10 @@ async def chat_regenerate_endpoint(
                         },
                     )
                 else:
-                    yield _sse(event_name, event_data)
+                    _publish(event_name, event_data)
 
             if not meta_emitted:
-                yield _sse(
+                _publish(
                     "meta",
                     {
                         "routed_via": outcome.routed_via,
@@ -1079,48 +1101,77 @@ async def chat_regenerate_endpoint(
         except asyncio.CancelledError:
             outcome.stopped = True
         except FreeLLMAPIError as exc:
-            yield _sse("error", {"error": redact_text(str(exc))})
+            if outcome.final_text.strip():
+                outcome.incomplete = True
+                outcome.incomplete_reason = "rate_limit" if "429" in str(exc).lower() or "rate" in str(exc).lower() else "provider_error"
+                outcome.resume_available = True
+            else:
+                _publish("error", {"error": redact_text(str(exc))})
         except Exception as exc:
-            logger.exception("Unexpected error in regen stream for %s: %s", body.conversation_id, redact_text(str(exc)))
-            yield _sse("error", {"error": "An internal error occurred while regenerating the response."})
+            logger.exception("Unexpected error in regen stream for %s: %s", conv_id, redact_text(str(exc)))
+            if outcome.final_text.strip():
+                outcome.incomplete = True
+                outcome.incomplete_reason = "provider_error"
+                outcome.resume_available = True
+            else:
+                _publish("error", {"error": "An internal error occurred while regenerating the response."})
         finally:
             active_remote_streams.unregister(stream_reg_id)
-            finish_generation(body.conversation_id)
-            approval_broker.cancel_for_conversation(body.conversation_id)
-            linked_regen_images: list[dict[str, Any]] = []
-            conv_row = get_conversation(body.conversation_id)
-            if (outcome.final_text or outcome.captured_images) and conv_row is not None:
+            finish_generation(conv_id)
+            approval_broker.cancel_for_conversation(conv_id)
+            msg_metadata: Optional[dict[str, Any]] = None
+            if outcome.incomplete:
+                msg_metadata = {
+                    "incomplete": True,
+                    "incomplete_reason": outcome.incomplete_reason or "rate_limit",
+                    "resume_available": True,
+                }
+            conv_row = get_conversation(conv_id)
+            if (outcome.final_text or outcome.captured_images or outcome.incomplete) and conv_row is not None:
                 new_assistant_msg_id = add_message(
-                    body.conversation_id,
+                    conv_id,
                     body.assistant,
                     "assistant",
                     outcome.final_text,
                     routed_via=outcome.routed_via,
                     parent_id=branch_parent_id,
+                    metadata=msg_metadata,
                 )
                 if outcome.captured_images:
                     linked_regen_images = await asyncio.to_thread(
                         link_message_images,
                         new_assistant_msg_id,
                         [img["file_id"] for img in outcome.captured_images],
-                        body.conversation_id,
+                        conv_id,
                         conv_row.get("notebook_id"),
                     )
 
         # Auto-title if this conversation is still untitled after regeneration
-        if (outcome.final_text or outcome.captured_images) and _needs_auto_title(get_conversation(body.conversation_id)):
+        if (outcome.final_text or outcome.captured_images) and not outcome.stopped and _needs_auto_title(get_conversation(conv_id)):
             try:
-                title_seed = _extract_first_user_seed(body.conversation_id)
+                title_seed = _extract_first_user_seed(conv_id)
                 title = await generate_title(title_seed, model=selected_model)
-                update_title(body.conversation_id, title)
-                title_payload = {"conversation_id": body.conversation_id, "title": title}
-                yield _sse("conversation_title", title_payload)
-                yield _sse("title", title_payload)
+                update_title(conv_id, title)
+                title_payload = {"conversation_id": conv_id, "title": title}
+                _publish("conversation_title", title_payload)
+                _publish("title", title_payload)
             except Exception:
                 pass
 
+        if outcome.incomplete:
+            _publish(
+                "partial_saved",
+                {
+                    "conversation_id": conv_id,
+                    "message_id": new_assistant_msg_id,
+                    "incomplete": True,
+                    "incomplete_reason": outcome.incomplete_reason or "rate_limit",
+                    "resume_available": True,
+                },
+            )
+
         regen_done: dict[str, Any] = {
-            "conversation_id": body.conversation_id,
+            "conversation_id": conv_id,
             "message_id": new_assistant_msg_id if new_assistant_msg_id is not None else target["id"],
             "parent_id": branch_parent_id,
             "version": version,
@@ -1128,13 +1179,30 @@ async def chat_regenerate_endpoint(
             "mode": resolved_mode,
             "auto_mode": is_auto_mode,
             "stopped": outcome.stopped,
+            "incomplete": outcome.incomplete,
+            "incomplete_reason": outcome.incomplete_reason,
+            "resume_available": outcome.resume_available,
         }
         if linked_regen_images:
             regen_done["images"] = linked_regen_images
-        yield _sse("done", regen_done)
+        _publish("done", regen_done)
+        active_stream_registry.finish_stream(conv_id, cancelled=outcome.stopped)
+
+    bg_task = asyncio.create_task(_run_regen_background())
+    active_stream_registry.set_task(conv_id, bg_task)
+    register_generation_task(conv_id, bg_task)
+
+    async def subscriber_stream() -> AsyncIterator[str]:
+        async for seq, event_name, event_data in active_stream_registry.subscribe(
+            conv_id,
+            after_seq=0,
+        ):
+            if await _safe_is_disconnected(request):
+                break
+            yield f"id: {seq}\n{_sse(event_name, event_data)}"
 
     return StreamingResponse(
-        _with_sse_keepalive(regen_stream()),
+        _with_sse_keepalive(subscriber_stream()),
         media_type="text/event-stream",
         headers=SSE_RESPONSE_HEADERS,
     )
@@ -1189,56 +1257,65 @@ async def chat_edit_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
+    live_models = await freellmapi_client.aget_cached_model_ids(refresh_if_stale=True)
     routing_decision = resolve_model_for_mode(
         resolved_mode,
         explicit_model=body.model,
         profile_model=profile.get("model"),
         escalate=body.escalate,
         has_images=has_images,
+        available_models=live_models or None,
     )
     selected_model = routing_decision["model"]
     model_candidates = routing_decision["candidates"]
     routing_tier = routing_decision["tier"]
     temperature = float(profile.get("temperature", 0.4))
 
-    async def edit_stream() -> AsyncIterator[str]:
-        cancel_event = start_generation(body.conversation_id)
+    conv_id = body.conversation_id
+    cancel_event = start_generation(conv_id)
+    active_stream_registry.start_stream(conv_id)
+
+    async def _run_edit_background() -> None:
         stream_reg_id, _ = active_remote_streams.register(
             cancel_event=cancel_event,
-            on_cancel=lambda cid=body.conversation_id: stop_generation(cid),
+            on_cancel=lambda cid=conv_id: stop_generation(cid),
         )
         outcome = AgentLoopOutcome()
         assistant_msg_id: Optional[int] = None
         meta_emitted = False
+        linked_edit_images: list[dict[str, Any]] = []
+
+        def _publish(event_name: str, payload: dict[str, Any]) -> None:
+            active_stream_registry.publish(conv_id, event_name, payload)
 
         try:
-            yield _sse(
+            _publish(
                 "conversation",
                 {
-                    "conversation_id": body.conversation_id,
+                    "conversation_id": conv_id,
                     "user_message_id": new_user_message_id,
                     "images": linked_images,
                 },
             )
 
             if rag_sources:
-                yield _sse("sources", {"sources": rag_sources})
+                _publish("sources", {"sources": rag_sources})
 
             async for event_name, event_data in run_agentic_stream(
-                conversation_id=body.conversation_id,
+                conversation_id=conv_id,
                 assistant=body.assistant,
                 prompt_messages=prompt,
                 model=selected_model,
                 model_candidates=model_candidates,
                 temperature=temperature,
                 cancel_event=cancel_event,
-                request=request,
+                request=None,
                 outcome=outcome,
                 persist_tool_messages=True,
             ):
                 if event_name == "meta":
                     meta_emitted = True
-                    yield _sse(
+                    _publish(
                         "meta",
                         {
                             **event_data,
@@ -1250,10 +1327,10 @@ async def chat_edit_endpoint(
                         },
                     )
                 else:
-                    yield _sse(event_name, event_data)
+                    _publish(event_name, event_data)
 
             if not meta_emitted:
-                yield _sse(
+                _publish(
                     "meta",
                     {
                         "routed_via": outcome.routed_via,
@@ -1267,59 +1344,106 @@ async def chat_edit_endpoint(
         except asyncio.CancelledError:
             outcome.stopped = True
         except FreeLLMAPIError as exc:
-            yield _sse("error", {"error": redact_text(str(exc))})
+            if outcome.final_text.strip():
+                outcome.incomplete = True
+                outcome.incomplete_reason = "rate_limit" if "429" in str(exc).lower() or "rate" in str(exc).lower() else "provider_error"
+                outcome.resume_available = True
+            else:
+                _publish("error", {"error": redact_text(str(exc))})
         except Exception as exc:
-            logger.exception("Unexpected error in edit stream for %s: %s", body.conversation_id, redact_text(str(exc)))
-            yield _sse("error", {"error": "An internal error occurred while editing the message."})
+            logger.exception("Unexpected error in edit stream for %s: %s", conv_id, redact_text(str(exc)))
+            if outcome.final_text.strip():
+                outcome.incomplete = True
+                outcome.incomplete_reason = "provider_error"
+                outcome.resume_available = True
+            else:
+                _publish("error", {"error": "An internal error occurred while editing the message."})
         finally:
             active_remote_streams.unregister(stream_reg_id)
-            finish_generation(body.conversation_id)
-            approval_broker.cancel_for_conversation(body.conversation_id)
-            linked_edit_images: list[dict[str, Any]] = []
-            conv_row = get_conversation(body.conversation_id)
-            if (outcome.final_text or outcome.captured_images) and conv_row is not None:
+            finish_generation(conv_id)
+            approval_broker.cancel_for_conversation(conv_id)
+            msg_metadata: Optional[dict[str, Any]] = None
+            if outcome.incomplete:
+                msg_metadata = {
+                    "incomplete": True,
+                    "incomplete_reason": outcome.incomplete_reason or "rate_limit",
+                    "resume_available": True,
+                }
+            conv_row = get_conversation(conv_id)
+            if (outcome.final_text or outcome.captured_images or outcome.incomplete) and conv_row is not None:
                 assistant_msg_id = add_message(
-                    body.conversation_id,
+                    conv_id,
                     body.assistant,
                     "assistant",
                     outcome.final_text,
                     routed_via=outcome.routed_via,
+                    parent_id=new_user_message_id,
+                    metadata=msg_metadata,
                 )
                 if outcome.captured_images:
                     linked_edit_images = await asyncio.to_thread(
                         link_message_images,
                         assistant_msg_id,
                         [img["file_id"] for img in outcome.captured_images],
-                        body.conversation_id,
+                        conv_id,
                         conv_row.get("notebook_id"),
                     )
 
         # Auto-title if this conversation is still untitled after editing a message
-        if (outcome.final_text or outcome.captured_images) and _needs_auto_title(get_conversation(body.conversation_id)):
+        if (outcome.final_text or outcome.captured_images) and not outcome.stopped and _needs_auto_title(get_conversation(conv_id)):
             try:
-                title_seed = _extract_first_user_seed(body.conversation_id, fallback=body.content)
+                title_seed = _extract_first_user_seed(conv_id, fallback=body.content)
                 title = await generate_title(title_seed, model=selected_model)
-                update_title(body.conversation_id, title)
-                title_payload = {"conversation_id": body.conversation_id, "title": title}
-                yield _sse("conversation_title", title_payload)
-                yield _sse("title", title_payload)
+                update_title(conv_id, title)
+                title_payload = {"conversation_id": conv_id, "title": title}
+                _publish("conversation_title", title_payload)
+                _publish("title", title_payload)
             except Exception:
                 pass
 
+        if outcome.incomplete:
+            _publish(
+                "partial_saved",
+                {
+                    "conversation_id": conv_id,
+                    "message_id": assistant_msg_id,
+                    "incomplete": True,
+                    "incomplete_reason": outcome.incomplete_reason or "rate_limit",
+                    "resume_available": True,
+                },
+            )
+
         edit_done: dict[str, Any] = {
-            "conversation_id": body.conversation_id,
+            "conversation_id": conv_id,
             "message_id": assistant_msg_id,
             "routed_via": outcome.routed_via,
             "mode": resolved_mode,
             "auto_mode": is_auto_mode,
             "stopped": outcome.stopped,
+            "incomplete": outcome.incomplete,
+            "incomplete_reason": outcome.incomplete_reason,
+            "resume_available": outcome.resume_available,
         }
         if linked_edit_images:
             edit_done["images"] = linked_edit_images
-        yield _sse("done", edit_done)
+        _publish("done", edit_done)
+        active_stream_registry.finish_stream(conv_id, cancelled=outcome.stopped)
+
+    bg_task = asyncio.create_task(_run_edit_background())
+    active_stream_registry.set_task(conv_id, bg_task)
+    register_generation_task(conv_id, bg_task)
+
+    async def subscriber_stream() -> AsyncIterator[str]:
+        async for seq, event_name, event_data in active_stream_registry.subscribe(
+            conv_id,
+            after_seq=0,
+        ):
+            if await _safe_is_disconnected(request):
+                break
+            yield f"id: {seq}\n{_sse(event_name, event_data)}"
 
     return StreamingResponse(
-        _with_sse_keepalive(edit_stream()),
+        _with_sse_keepalive(subscriber_stream()),
         media_type="text/event-stream",
         headers=SSE_RESPONSE_HEADERS,
     )

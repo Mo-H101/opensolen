@@ -54,7 +54,7 @@ export function focusOldestPendingApproval(): boolean {
  * - Ctrl+K: Command Palette
  * - Ctrl+,: Settings
  * - Ctrl+/: Keyboard Shortcuts Modal
- * - Ctrl+Shift+O: New Chat
+ * - Ctrl+N / Ctrl+Shift+O: New Chat
  * - Alt+L: Jump focus to latest assistant reply
  * - Alt+A: Jump focus to oldest pending ToolApprovalCard heading/Deny (never Approve)
  * - Alt+C: Focus Composer textarea
@@ -102,6 +102,16 @@ export function useGlobalShortcuts(options: GlobalShortcutsOptions): void {
       if (mod && !e.altKey && !e.shiftKey && (e.key === '/' || e.code === 'Slash')) {
         e.preventDefault();
         onToggleShortcutsModal();
+        return;
+      }
+
+      // Ctrl/Cmd + N -> New Chat (even inside composer textarea, unless a modal/drawer is open)
+      if (mod && !e.shiftKey && !e.altKey && key === 'n') {
+        if (!hasOpenModalOrDrawer) {
+          e.preventDefault();
+          e.stopPropagation();
+          onNewChat();
+        }
         return;
       }
 
@@ -162,8 +172,8 @@ export function useGlobalShortcuts(options: GlobalShortcutsOptions): void {
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', handleKeyDown, { capture: true });
   }, [
     enabled,
     hasOpenPopoverOrMenu,

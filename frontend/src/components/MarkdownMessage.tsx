@@ -11,8 +11,10 @@ import {
   ExternalLink,
   Eye,
   Image as ImageIcon,
+  Loader2,
   WrapText,
 } from 'lucide-react';
+import { showAppToast } from './ui/Toast';
 import { extractProseTextFromNode, resolveBlockDir } from '../utils/bidi';
 import { copyTextToClipboard } from '../utils/clipboard';
 import {
@@ -135,15 +137,24 @@ const CodeBlock: React.FC<{
   onPreviewArtifact?: (artifact: ArtifactPayload) => void;
 }> = ({ language, code, isDark, isStreaming = false, onPreviewArtifact }) => {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [downloadState, setDownloadState] = useState<'idle' | 'downloading' | 'downloaded' | 'failed'>('idle');
   const [wrapped, setWrapped] = useState(false);
   const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
+  const downloadPhaseTimerRef = useRef<number | null>(null);
+  const downloadResetTimerRef = useRef<number | null>(null);
   const previewLang = resolveArtifactLanguage(language);
 
   useEffect(() => {
     return () => {
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
+      }
+      if (downloadPhaseTimerRef.current !== null) {
+        window.clearTimeout(downloadPhaseTimerRef.current);
+      }
+      if (downloadResetTimerRef.current !== null) {
+        window.clearTimeout(downloadResetTimerRef.current);
       }
     };
   }, []);
@@ -180,16 +191,44 @@ const CodeBlock: React.FC<{
   };
 
   const handleDownload = () => {
+    if (downloadPhaseTimerRef.current !== null) {
+      window.clearTimeout(downloadPhaseTimerRef.current);
+      downloadPhaseTimerRef.current = null;
+    }
+    if (downloadResetTimerRef.current !== null) {
+      window.clearTimeout(downloadResetTimerRef.current);
+      downloadResetTimerRef.current = null;
+    }
     const ext = getExtensionForLanguage(language);
-    const blob = new Blob([code], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `opensolen-snippet.${ext}`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    const filename = ext === 'mmd' ? 'diagram.mmd' : `snippet.${ext}`;
+    setDownloadState('downloading');
+    try {
+      const blob = new Blob([code], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      downloadPhaseTimerRef.current = window.setTimeout(() => {
+        downloadPhaseTimerRef.current = null;
+        setDownloadState('downloaded');
+        showAppToast(`Downloaded ${filename}`);
+        downloadResetTimerRef.current = window.setTimeout(() => {
+          setDownloadState('idle');
+          downloadResetTimerRef.current = null;
+        }, 2200);
+      }, 120);
+    } catch {
+      setDownloadState('failed');
+      showAppToast(`Download failed (${filename})`);
+      downloadResetTimerRef.current = window.setTimeout(() => {
+        setDownloadState('idle');
+        downloadResetTimerRef.current = null;
+      }, 2200);
+    }
   };
 
   return (
@@ -239,12 +278,42 @@ const CodeBlock: React.FC<{
           <button
             type="button"
             onClick={handleDownload}
-            className="flex items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors px-2 py-0.5 rounded-md"
+            disabled={downloadState === 'downloading'}
+            aria-live="polite"
+            data-testid="code-download-btn"
+            className="flex items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors px-2 py-0.5 rounded-md disabled:opacity-75"
             title={`Download .${getExtensionForLanguage(language)}`}
-            aria-label="Download code snippet"
+            aria-label={
+              downloadState === 'downloading'
+                ? 'Downloading code snippet'
+                : downloadState === 'downloaded'
+                ? `Downloaded .${getExtensionForLanguage(language)}`
+                : 'Download code snippet'
+            }
           >
-            <Download className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Download</span>
+            {downloadState === 'downloading' ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)]" />
+                <span>Downloading…</span>
+              </>
+            ) : downloadState === 'downloaded' ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                <span className="text-emerald-500 font-medium">
+                  Downloaded .{getExtensionForLanguage(language)}
+                </span>
+              </>
+            ) : downloadState === 'failed' ? (
+              <>
+                <Download className="w-3.5 h-3.5 text-[var(--danger)]" />
+                <span className="text-[var(--danger)]">Failed</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Download</span>
+              </>
+            )}
           </button>
           <button
             type="button"

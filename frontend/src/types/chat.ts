@@ -163,14 +163,22 @@ export function classifyDateGroup(iso?: string | null): 'Today' | 'Previous 7 Da
 }
 
 export function splitThinkingTags(raw: string): { content: string; reasoning: string | null } {
-  const match = raw.match(/<thinking>([\s\S]*?)<\/thinking>/i);
-  if (!match) {
-    return { content: raw, reasoning: null };
+  if (!raw) return { content: '', reasoning: null };
+  // Handle completed <thinking>...</thinking> or <think>...</think> blocks
+  const closedMatch = raw.match(/<(think|thinking)>([\s\S]*?)<\/\1>/i);
+  if (closedMatch) {
+    const reasoning = closedMatch[2].trim() || null;
+    const content = raw.replace(/<(think|thinking)>[\s\S]*?<\/\1>/i, '').trimStart();
+    return { content, reasoning };
   }
-  return {
-    reasoning: match[1].trim(),
-    content: raw.replace(/<thinking>[\s\S]*?<\/thinking>/i, '').trim(),
-  };
+  // Handle in-progress unclosed <thinking> or <think> while streaming so raw CoT never leaks into the bubble
+  const openMatch = raw.match(/<(think|thinking)>([\s\S]*)$/i);
+  if (openMatch) {
+    const before = raw.slice(0, openMatch.index ?? 0).trim();
+    const reasoning = openMatch[2].trim() || null;
+    return { content: before, reasoning };
+  }
+  return { content: raw, reasoning: null };
 }
 
 export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {

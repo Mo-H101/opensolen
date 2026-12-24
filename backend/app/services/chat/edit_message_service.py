@@ -71,19 +71,31 @@ async def prepare_edit_message(
     notebook_id = conv.get("notebook_id") if conv else None
     notebook = get_notebook(notebook_id) if notebook_id is not None else None
 
-    new_user_message_id = add_message(
-        conversation_id,
-        assistant,
-        "user",
-        new_content,
-        parent_id=message.get("parent_id"),
-    )
-    linked_images = copy_message_images(
-        message_id,
-        new_user_message_id,
-        conversation_id,
-        notebook_id=notebook_id,
-    )
+    parent_id = message.get("parent_id")
+    existing_history = get_messages(conversation_id)
+    last_msg = existing_history[-1] if existing_history else None
+    if (
+        last_msg is not None
+        and last_msg.get("role") == "user"
+        and last_msg.get("parent_id") == parent_id
+        and str(last_msg.get("content") or "").strip() == new_content.strip()
+    ):
+        new_user_message_id = int(last_msg["id"])
+        linked_images = list(last_msg.get("images") or [])
+    else:
+        new_user_message_id = add_message(
+            conversation_id,
+            assistant,
+            "user",
+            new_content,
+            parent_id=parent_id,
+        )
+        linked_images = copy_message_images(
+            message_id,
+            new_user_message_id,
+            conversation_id,
+            notebook_id=notebook_id,
+        )
 
     merged_source_ids = _merge_source_ids(knowledge_source_ids, notebook_id)
     knowledge_context = ""

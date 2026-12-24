@@ -354,6 +354,7 @@ function Test-StagedRouterSmoke {
         $psiRouter.EnvironmentVariables["HOST_BIND"] = "127.0.0.1"
         $psiRouter.EnvironmentVariables["ALLOWED_HOSTS"] = "127.0.0.1,localhost"
         $psiRouter.EnvironmentVariables["FREEAPI_DB_PATH"] = $smokeDbPath
+        $psiRouter.EnvironmentVariables["ENCRYPTION_KEY"] = ("a1b2c3d4e5f60718" * 4)
         $psiRouter.EnvironmentVariables["CATALOG_SYNC_DISABLED"] = "1"
         $psiRouter.EnvironmentVariables["FREELLMAPI_API_KEY"] = "opensolen-smoke-token"
         $psiRouter.EnvironmentVariables["ROUTER_TOKEN"] = "opensolen-smoke-token"
@@ -402,11 +403,19 @@ function Test-StagedRouterSmoke {
 
         $finalOut = $routerOutTask.GetAwaiter().GetResult()
         $finalErr = $routerErrTask.GetAwaiter().GetResult()
+        $combinedOut = "$finalOut`n$finalErr"
         if ($finalErr -match "MODULE_NOT_FOUND|ERR_INVALID_ARG_TYPE") {
             throw "Staged router.cjs emitted fatal module/argument error.`nSTDOUT: $finalOut`nSTDERR: $finalErr"
         }
+        $wildcardBindPattern = ('http' + '://\[::\]:|' + 'http' + '://0\.0\.0\.0:')
+        if ($combinedOut -match $wildcardBindPattern) {
+            throw "Staged router.cjs bound to wildcard interface instead of loopback 127.0.0.1.`nSTDOUT: $finalOut`nSTDERR: $finalErr"
+        }
+        if ($ready -and ($combinedOut -notmatch "127\.0\.0\.1")) {
+            throw "Staged router.cjs did not log loopback 127.0.0.1 binding.`nSTDOUT: $finalOut`nSTDERR: $finalErr"
+        }
         if ($ready) {
-            Write-StageLog "Router smoke gate (2/2) PASSED: staged router.cjs listened cleanly on 127.0.0.1:$smokePort." "Green"
+            Write-StageLog "Router smoke gate (2/2) PASSED: staged router.cjs listened strictly on 127.0.0.1:$smokePort." "Green"
         }
         else {
             Write-StageLog "Router smoke gate (2/2) PASSED: staged router.cjs stayed alive 10s without crashing or module errors." "Green"

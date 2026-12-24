@@ -238,13 +238,35 @@ fn get_desktop_bootstrap(
     window: tauri::WebviewWindow,
     supervisor: State<'_, Arc<ServiceSupervisor>>,
 ) -> Result<DesktopBootstrap, String> {
+    let label = window.label();
     let current_url = window.url().ok().map(|u| u.to_string());
-    validate_bootstrap_window_and_origin(
-        window.label(),
-        current_url.as_deref(),
-        supervisor.backend_port(),
-    )?;
-    Ok(supervisor.desktop_bootstrap())
+    let backend_port = supervisor.backend_port();
+    let logged_origin = current_url
+        .as_deref()
+        .and_then(|raw| Url::parse(raw).ok())
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|| "<missing>".to_string());
+
+    match validate_bootstrap_window_and_origin(label, current_url.as_deref(), backend_port) {
+        Ok(()) => {
+            append_desktop_log(
+                &supervisor.opensolen_root(),
+                &format!(
+                    "IPC get_desktop_bootstrap allowed (window={label}, origin={logged_origin}, backend_port={backend_port})"
+                ),
+            );
+            Ok(supervisor.desktop_bootstrap())
+        }
+        Err(err) => {
+            append_desktop_log(
+                &supervisor.opensolen_root(),
+                &format!(
+                    "WARN: IPC get_desktop_bootstrap denied (window={label}, origin={logged_origin}, backend_port={backend_port}): {err}"
+                ),
+            );
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]

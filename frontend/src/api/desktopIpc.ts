@@ -69,9 +69,15 @@ async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Pro
     });
     if (res.ok) {
       _exchangeDone = true;
+    } else {
+      console.warn(
+        `[OpenSolen Desktop] desktop-exchange returned HTTP ${res.status}; falling back to IPC header auth.`
+      );
     }
-  } catch {
+  } catch (err) {
     // Non-fatal: subsequent API requests still carry the module-private IPC header
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(`[OpenSolen Desktop] desktop-exchange request failed: ${detail}`);
   }
 }
 
@@ -104,6 +110,7 @@ export async function initDesktopBootstrap(): Promise<boolean> {
         typeof payload.ipcHeader !== 'string' ||
         !payload.ipcHeader.trim()
       ) {
+        console.warn('[OpenSolen Desktop] get_desktop_bootstrap returned an incomplete payload.');
         return null;
       }
       const normalized: DesktopBootstrapPayload = {
@@ -116,7 +123,9 @@ export async function initDesktopBootstrap(): Promise<boolean> {
       _bootstrapState = normalized;
       await performDesktopCookieExchange(normalized);
       return normalized;
-    } catch {
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.warn(`[OpenSolen Desktop] get_desktop_bootstrap IPC failed: ${detail}`);
       return null;
     } finally {
       _bootstrapPromise = null;

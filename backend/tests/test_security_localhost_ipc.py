@@ -363,3 +363,31 @@ def test_clean_desktop_install_auto_auth_handshake_without_passphrase(
         "authenticated": True,
         "localhost_bypass": True,
     }
+
+
+def test_freellmapi_client_discovers_router_unified_api_key_from_freeapi_db(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import sqlite3
+
+    db_path = tmp_path / "freeapi.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('unified_api_key', 'freellmapi-test-unified-key-123456')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setenv("FREEAPI_DB_PATH", str(db_path))
+    freellmapi_client._discovered_router_key = ""
+    freellmapi_client._discovered_router_key_db_path = ""
+    try:
+        headers = freellmapi_client._headers()
+        assert headers["Authorization"] == "Bearer freellmapi-test-unified-key-123456"
+    finally:
+        freellmapi_client._discovered_router_key = ""
+        freellmapi_client._discovered_router_key_db_path = ""

@@ -1,3 +1,17 @@
 fn main() {
-    tauri_build::build()
+    tauri_build::try_build(
+        tauri_build::Attributes::new().app_manifest(
+            tauri_build::AppManifest::new().commands(&[
+                "get_desktop_bootstrap",
+                "get_startup_status",
+                "retry_services",
+                "open_logs_folder",
+                "set_window_theme",
+                "set_desktop_active_work",
+                "export_pdf_from_html",
+                "get_update_capabilities",
+            ]),
+        ),
+    )
+    .expect("failed to build OpenSolen Tauri application");
 }

@@ -277,7 +277,7 @@ def test_playwright_stdio_params_wire_ssrf_proxy_and_quarantine_dir(tmp_path: Pa
     )
     expected_proxy_arg = f"--proxy-server=http://{'127.0.0.1'}:45123"
     assert expected_proxy_arg in params.args
-    assert "--proxy-bypass-list=<-loopback>" in params.args
+    assert params.env.get("PLAYWRIGHT_MCP_PROXY_BYPASS") == "<-loopback>"
     assert "--isolated" in params.args
     assert f"--output-dir={qdir.resolve()}" in params.args
     assert qdir.is_dir()

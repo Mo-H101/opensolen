@@ -46,11 +46,19 @@ export function slugifyHeading(text: string): string {
  * Deterministic Mermaid sanitizer that repairs common LLM syntax slips
  * before passing diagram code to `mermaid.render()`.
  */
+const MERMAID_NODE_SENSITIVE_RE = /[()\/:,+{}<>;#@=&"]/;
+const MERMAID_EDGE_SENSITIVE_RE = /[()\/:,+{};"']/;
+
 export function sanitizeMermaidCode(raw: string): string {
   if (!raw) return '';
   return raw
     .split('\n')
     .map((line) => {
+      const trimmedLine = line.trim();
+      if (!trimmedLine || trimmedLine.startsWith('%%')) {
+        return line;
+      }
+
       let out = line;
       // 1. Sequence diagram arrow typos like `A-->>[label]() B` or `A-->>[label] B` -> `A-->>B: label`
       out = out.replace(
@@ -70,11 +78,53 @@ export function sanitizeMermaidCode(raw: string): string {
       );
       // 3. Sequence arrow dangling `-->>[label]()` without target -> `-->>`
       out = out.replace(/(-->>|->>)\[[^\]\n]*\]\(\)/g, '$1');
-      // 4. Unquoted parentheses inside flowchart square-bracket node labels `id[Foo (Bar)]` -> `id["Foo (Bar)"]`
+
+      // 4. Quote unquoted edge labels `|label|` containing Mermaid-sensitive characters
       out = out.replace(
-        /(\b[A-Za-z0-9_]+)\[([^"\]\n]*[()][^"\]\n]*)\]/g,
-        (_m, nodeId: string, label: string) => `${nodeId}["${label.replace(/"/g, "'").trim()}"]`
+        /(-->|---|==>|-.->|->|<-->|o--o|x--x|--x|--o)\s*\|([^|\n]+)\|/g,
+        (_m, arrow: string, rawLabel: string) => {
+          const trimmed = rawLabel.trim();
+          if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+            return `${arrow}|${trimmed}|`;
+          }
+          if (MERMAID_EDGE_SENSITIVE_RE.test(trimmed)) {
+            return `${arrow}|"${trimmed.replace(/"/g, "'")}"|`;
+          }
+          return `${arrow}|${trimmed}|`;
+        }
       );
+
+      // 5. Quote rectangular node labels `ID[label]` containing Mermaid-sensitive characters
+      //    while excluding already-quoted `["..."]`, subroutines `[[...]]`, cylinders `[(...)]`,
+      //    and parallelograms/trapezoids `[/.../]`, `[\...\]`, `[/...\]`, `[\.../]`.
+      out = out.replace(
+        /(\b[A-Za-z0-9_]+)\[(?!\[)([^\]\n]+)\](?!\])/g,
+        (match, nodeId: string, rawLabel: string) => {
+          const trimmed = rawLabel.trim();
+          if (!trimmed) return match;
+          // Already quoted
+          if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+            return match;
+          }
+          // Cylinder syntax `ID[(label)]`
+          if (trimmed.length >= 2 && trimmed.startsWith('(') && trimmed.endsWith(')')) {
+            return match;
+          }
+          // Parallelogram / trapezoid syntax `ID[/label/]`, `ID[\label\]`, `ID[/label\]`, `ID[\label/]`
+          if (
+            trimmed.length >= 2 &&
+            (trimmed.startsWith('/') || trimmed.startsWith('\\')) &&
+            (trimmed.endsWith('/') || trimmed.endsWith('\\'))
+          ) {
+            return match;
+          }
+          if (MERMAID_NODE_SENSITIVE_RE.test(trimmed)) {
+            return `${nodeId}["${trimmed.replace(/"/g, "'")}"]`;
+          }
+          return match;
+        }
+      );
+
       return out;
     })
     .join('\n');

@@ -471,7 +471,7 @@ async def chat_stream_endpoint(
         and not body.deep_research
         and not body.agent_mode
         and effective_message_text.strip()
-        and needs_auto_web_search(effective_message_text)
+        and needs_auto_web_search(effective_message_text, recent_messages=prior_history)
     )
     should_run_web_search = bool(
         (body.web_search or auto_web_search)

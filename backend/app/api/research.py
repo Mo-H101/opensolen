@@ -79,12 +79,12 @@ class ExecuteResearchRequest(BaseModel):
 
 
 class ExportResearchReportRequest(BaseModel):
-    title: str = Field(default="Deep Research Report", max_length=200)
-    markdown: str = Field(..., min_length=1, max_length=1_000_000)
-    used_sources: list[dict[str, Any]] = Field(default_factory=list)
-    browsed_sources: list[dict[str, Any]] = Field(default_factory=list)
+    title: Optional[str] = Field(default="Deep Research Report", max_length=500)
+    markdown: Optional[str] = Field(default="", max_length=2_000_000)
+    used_sources: Optional[Any] = Field(default_factory=list)
+    browsed_sources: Optional[Any] = Field(default_factory=list)
     completed_at: Optional[str] = None
-    budget: Optional[dict[str, Any]] = None
+    budget: Optional[Any] = None
     format: Literal["md", "txt", "html"] = "md"
     pdf_mode: bool = True
 
@@ -95,9 +95,10 @@ def _build_report_export_response(
     *,
     pdf_mode: bool = True,
 ) -> Response:
-    title = str(report.get("title") or "Deep Research Report").strip() or "Deep Research Report"
+    safe_report = report if isinstance(report, dict) else {}
+    title = str(safe_report.get("title") or "Deep Research Report").strip() or "Deep Research Report"
     if fmt == "html":
-        html_doc = render_research_report_print_html(report, pdf_mode=pdf_mode)
+        html_doc = render_research_report_print_html(safe_report, pdf_mode=pdf_mode)
         html_filename = sanitize_export_filename(title, "html", fallback="opensolen-research-report")
         pdf_filename = sanitize_export_filename(title, "pdf", fallback="opensolen-research-report")
         return Response(
@@ -110,7 +111,7 @@ def _build_report_export_response(
             },
         )
     if fmt == "txt":
-        txt_doc = render_research_report_txt(report)
+        txt_doc = render_research_report_txt(safe_report)
         txt_filename = sanitize_export_filename(title, "txt", fallback="opensolen-research-report")
         return Response(
             content=txt_doc.encode("utf-8"),
@@ -120,7 +121,7 @@ def _build_report_export_response(
                 "X-OpenSolen-Export-Filename": txt_filename,
             },
         )
-    md_doc = render_research_report_markdown(report)
+    md_doc = render_research_report_markdown(safe_report)
     md_filename = sanitize_export_filename(title, "md", fallback="opensolen-research-report")
     return Response(
         content=md_doc.encode("utf-8"),

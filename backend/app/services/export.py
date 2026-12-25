@@ -15,6 +15,7 @@ from __future__ import annotations
 import html
 import re
 from typing import Any
+import unicodedata
 
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -27,6 +28,7 @@ _WINDOWS_RESERVED_NAMES = frozenset(
     }
 )
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_UNICODE_DASHES_RE = re.compile(r"[\u2010-\u2015\u2212]")
 _WHITESPACE_OR_DASH_RE = re.compile(r"[\s\-_]+")
 _RTL_CHAR_RE = re.compile(r"[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]")
 
@@ -38,13 +40,18 @@ def sanitize_export_filename(
     fallback: str = "opensolen-export",
 ) -> str:
     """
-    Produce a strictly safe, cross-platform download filename.
-    Never contains path separators, drive letters, traversal segments, control
-    chars, invalid Windows characters, or reserved device names.
+    Produce a strictly safe, ASCII-clean cross-platform download filename.
+    Never contains non-ASCII characters (so HTTP Content-Disposition and custom
+    response headers never fail latin-1 encoding), path separators, drive
+    letters, traversal segments, control chars, invalid Windows characters, or
+    reserved device names.
     """
     ext = re.sub(r"[^a-zA-Z0-9]", "", (extension or "md").lstrip(".")).lower() or "md"
 
     text = str(raw_title or "").strip()
+    # Normalize Unicode dashes and decompose accented chars to strictly ASCII-safe bytes
+    text = _UNICODE_DASHES_RE.sub("-", text)
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
     # Replace path separators and traversal patterns before stripping invalid chars
     text = text.replace("..", " ").replace("/", " ").replace("\\", " ")
     text = _INVALID_FILENAME_CHARS_RE.sub(" ", text)

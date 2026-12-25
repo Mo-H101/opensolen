@@ -42,6 +42,7 @@ interface ResearchReportPaneProps {
     notebook_id?: number | null;
     new_notebook_name?: string | null;
   }) => Promise<void>;
+  embeddedInSplit?: boolean;
 }
 
 
@@ -63,6 +64,7 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
   onClose,
   notebooks = [],
   onSaveResearchToNotebook,
+  embeddedInSplit = false,
 }) => {
   const [tocOpen, setTocOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -268,7 +270,11 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
     <aside
       data-testid="research-report-pane"
       aria-label="Research Report Viewer"
-      className="fixed inset-0 z-40 lg:static lg:z-auto w-full lg:w-[48%] xl:w-[50%] shrink-0 border-s border-[var(--border-subtle)] bg-[var(--bg-l0)] flex flex-col min-h-0"
+      className={
+        embeddedInSplit
+          ? 'w-full h-full border-s border-[var(--border-subtle)] bg-[var(--bg-l0)] flex flex-col min-h-0'
+          : 'fixed inset-0 z-40 lg:static lg:z-auto w-full lg:w-[48%] xl:w-[50%] shrink-0 border-s border-[var(--border-subtle)] bg-[var(--bg-l0)] flex flex-col min-h-0'
+      }
     >
       {/* Sticky Opaque Top Toolbar */}
       <header className="sticky top-0 z-20 shrink-0 px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-l1)] flex items-center justify-between gap-2">

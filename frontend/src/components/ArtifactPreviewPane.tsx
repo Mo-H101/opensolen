@@ -62,6 +62,7 @@ interface ArtifactPreviewPaneProps {
   artifact: ArtifactPayload;
   isDark: boolean;
   onClose: () => void;
+  embeddedInSplit?: boolean;
 }
 
 function sanitizeDownloadFilename(title: string | undefined, lang: ArtifactLanguage): string {
@@ -109,6 +110,7 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
   artifact,
   isDark,
   onClose,
+  embeddedInSplit = false,
 }) => {
   const [activeTab, setActiveTab] = useState<'preview' | 'code'>('preview');
   const [copied, setCopied] = useState(false);
@@ -503,30 +505,35 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
   return (
     <aside
       aria-label="Artifact preview pane"
-      style={{ flexBasis: `${widthPercent}%` }}
-      className="fixed inset-0 z-40 lg:static lg:inset-auto lg:z-auto flex flex-row h-full w-full lg:w-auto shrink-0 border-s border-[var(--border-subtle)] bg-[var(--bg-l1)] text-[var(--text-primary)] pt-safe pb-safe opensolen-slide-in-right"
+      style={embeddedInSplit ? undefined : { flexBasis: `${widthPercent}%` }}
+      className={
+        embeddedInSplit
+          ? 'flex flex-row h-full w-full border-s border-[var(--border-subtle)] bg-[var(--bg-l1)] text-[var(--text-primary)] pt-safe pb-safe opensolen-slide-in-right'
+          : 'fixed inset-0 z-40 lg:static lg:inset-auto lg:z-auto flex flex-row h-full w-full lg:w-auto shrink-0 border-s border-[var(--border-subtle)] bg-[var(--bg-l1)] text-[var(--text-primary)] pt-safe pb-safe opensolen-slide-in-right'
+      }
     >
-      {/* Keyboard-operable & draggable vertical resize handle (desktop) */}
-      {/* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- WAI-ARIA 1.2 interactive window splitter */}
-      <div
-        role="separator"
-        tabIndex={0}
-        aria-orientation="vertical"
-        aria-label="Resize artifact preview pane"
-        aria-valuemin={28}
-        aria-valuemax={72}
-        aria-valuenow={widthPercent}
-        title="Drag or use Left/Right arrows to resize (double-click to reset)"
-        onMouseDown={(e) => {
-          e.preventDefault();
-          draggingRef.current = true;
-        }}
-        onDoubleClick={() => setWidthPercent(46)}
-        onKeyDown={handleSeparatorKeyDown}
-        className="hidden lg:flex w-1.5 cursor-col-resize items-center justify-center hover:bg-[var(--accent-fill)] focus-visible:bg-[var(--focus-ring)] transition-colors shrink-0 select-none"
-      >
-        <span className="w-0.5 h-8 rounded-full bg-[var(--border-interactive)] opacity-60" />
-      </div>
+      {!embeddedInSplit && (
+        /* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- WAI-ARIA 1.2 interactive window splitter */
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label="Resize artifact preview pane"
+          aria-valuemin={28}
+          aria-valuemax={72}
+          aria-valuenow={widthPercent}
+          title="Drag or use Left/Right arrows to resize (double-click to reset)"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            draggingRef.current = true;
+          }}
+          onDoubleClick={() => setWidthPercent(46)}
+          onKeyDown={handleSeparatorKeyDown}
+          className="hidden lg:flex w-1.5 cursor-col-resize items-center justify-center hover:bg-[var(--accent-fill)] focus-visible:bg-[var(--focus-ring)] transition-colors shrink-0 select-none"
+        >
+          <span className="w-0.5 h-8 rounded-full bg-[var(--border-interactive)] opacity-60" />
+        </div>
+      )}
 
       <div className="flex-1 flex flex-col min-w-0 h-full">
       {/* Header */}

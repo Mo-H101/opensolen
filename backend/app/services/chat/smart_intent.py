@@ -117,10 +117,62 @@ _META_STOPWORDS: frozenset[str] = frozenset(
 )
 
 
-def needs_auto_web_search(prompt: str) -> bool:
+# Short contextual follow-ups that inherit live/weather search intent from the preceding turn
+_CONTEXTUAL_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:"
+    r"tell\s+me\s+more(?:\s+about\s+(?:it|that|this))?|"
+    r"(?:give\s+me\s+|show\s+me\s+|can\s+you\s+give\s+)?more\s+(?:details?|info|information|specifics)(?:\s+(?:about|on)\s+(?:it|that|this))?|"
+    r"elaborate(?:\s+on\s+(?:it|that|this))?|"
+    r"expand\s+on\s+(?:it|that|this)|"
+    r"details?\s+please|"
+    r"any\s+(?:more\s+)?(?:details?|updates?|forecast)|"
+    r"(?:what|how)\s+about\s+(?:tomorrow|tonight|this\s+week|this\s+weekend|the\s+next\s+\d+\s+days|the\s+rest\s+of\s+the\s+week)"
+    r")[\s!?.]*$",
+    re.IGNORECASE,
+)
+
+_LIVE_ASSISTANT_HINT_RE = re.compile(
+    r"(?:open-meteo\.com|live\s+weather|current\s+weather\s+in|\b\d+(?:\.\d+)?\s*°\s*[FC]\b)",
+    re.IGNORECASE,
+)
+
+
+def _recent_turn_was_live_web(recent_messages: list[dict[str, Any]] | None) -> bool:
+    if not recent_messages:
+        return False
+    checked_user = 0
+    checked_assistant = 0
+    for msg in reversed(recent_messages):
+        role = str(msg.get("role") or "").lower()
+        txt = _extract_text(msg.get("content")).strip()
+        if role == "user":
+            if not txt:
+                continue
+            checked_user += 1
+            if _EXPLICIT_WEB_SEARCH_RE.search(txt) or _LIVE_FRESHNESS_RE.search(txt):
+                return True
+            if checked_user >= 2:
+                break
+        elif role == "assistant":
+            checked_assistant += 1
+            meta = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else {}
+            if meta.get("web_sources") or meta.get("sources"):
+                return True
+            if txt and _LIVE_ASSISTANT_HINT_RE.search(txt):
+                return True
+            if checked_assistant >= 2 and checked_user >= 1:
+                break
+    return False
+
+
+def needs_auto_web_search(
+    prompt: str,
+    recent_messages: list[dict[str, Any]] | None = None,
+) -> bool:
     """
     Fast, deterministic heuristic deciding whether a default-mode prompt needs
-    automatic web search for live/current information.
+    automatic web search for live/current information (including short contextual
+    follow-ups immediately after a weather or live-web turn).
     """
     text = (prompt or "").strip()
     if not text or len(text) < 4:
@@ -139,6 +191,11 @@ def needs_auto_web_search(prompt: str) -> bool:
 
     if _PURE_CODING_OR_MATH_RE.search(text):
         return False
+
+    # Short contextual follow-ups (e.g. "tell me more about it", "more details")
+    # immediately after a weather or live-web turn inherit live search intent.
+    if _CONTEXTUAL_FOLLOWUP_RE.match(text) and _recent_turn_was_live_web(recent_messages):
+        return True
 
     return False
 
@@ -175,19 +232,20 @@ def build_contextual_search_query(
     """
     Build a clean, topic-focused web search query.
     When the user writes a meta-follow-up like "try a web search it doesn't really
-    need playwright" or "do a search on a few websites and return with the results",
-    automatically derive the actual subject from preceding conversation turns.
+    need playwright" or a short contextual follow-up like "tell me more about it" /
+    "more details", automatically derive the actual subject from preceding turns.
     """
     raw = " ".join((prompt or "").split()).strip()
     if not raw:
         return ""
 
-    is_meta_followup = bool(_META_SEARCH_FOLLOWUP_RE.search(raw))
+    is_contextual_followup = bool(_CONTEXTUAL_FOLLOWUP_RE.match(raw))
+    is_meta_followup = bool(_META_SEARCH_FOLLOWUP_RE.search(raw)) or is_contextual_followup
     own_keywords = _extract_substantive_keywords(raw)
 
-    # If the user already specified a concrete multi-word topic (not just meta search words),
+    # If the user already specified a concrete multi-word topic (not just meta/contextual follow-up words),
     # clean conversational prefixes/contractions and return it.
-    if not is_meta_followup or len(own_keywords) >= 2:
+    if not is_meta_followup or (not is_contextual_followup and len(own_keywords) >= 2):
         cleaned = re.sub(
             r"^\s*(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
             r"(?:try\s+(?:a\s+)?web\s+search(?:\s+for|\s+about)?|"
@@ -200,17 +258,22 @@ def build_contextual_search_query(
         ).strip(" ?!.,;:")
         return (cleaned or raw)[:200]
 
-    # Meta follow-up without an explicit topic -> prefer the most recent substantive user message first,
-    # then fall back to an assistant Markdown heading if no user topic was found.
+    # Meta or contextual follow-up without an explicit topic -> prefer the most recent
+    # substantive user message first, preserving weather/live phrasing intact so
+    # Open-Meteo location extraction still matches (e.g. "weather in NYC").
     if recent_messages:
         for msg in reversed(recent_messages):
             if str(msg.get("role") or "").lower() != "user":
                 continue
-            txt = _extract_text(msg.get("content")).strip()
+            txt = " ".join(_extract_text(msg.get("content")).split()).strip()
             if not txt:
+                continue
+            if _CONTEXTUAL_FOLLOWUP_RE.match(txt):
                 continue
             if _META_SEARCH_FOLLOWUP_RE.search(txt) and len(_extract_substantive_keywords(txt)) < 2:
                 continue
+            if _LIVE_FRESHNESS_RE.search(txt):
+                return txt.strip(" ?!.,;:")[:200]
             kws = _extract_substantive_keywords(txt)
             if kws:
                 topic = " ".join(kws[:6])

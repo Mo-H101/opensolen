@@ -93,6 +93,12 @@ import { NotebookModal } from './components/NotebookModal';
 import type { SettingsTabId } from './components/SettingsView';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { Sidebar } from './components/Sidebar';
+import {
+  SplitPaneResizer,
+  clampRightPaneWidth,
+  loadStoredRightPaneWidth,
+  saveStoredRightPaneWidth,
+} from './components/SplitPaneResizer';
 import { TasksDrawer } from './components/TasksDrawer';
 import { showAppToast } from './components/ui/Toast';
 import { OpenSolenLogo } from './components/OpenSolenLogo';
@@ -275,6 +281,17 @@ export default function App() {
   const [savingWorkspaceFolder, setSavingWorkspaceFolder] = useState(false);
   const [isCanvasDraggingFiles, setIsCanvasDraggingFiles] = useState(false);
   const canvasDragDepthRef = useRef(0);
+  const workspaceSplitRef = useRef<HTMLDivElement | null>(null);
+  const [rightPaneWidthPct, setRightPaneWidthPct] = useState<number>(() =>
+    loadStoredRightPaneWidth()
+  );
+  const [isResizingRightPane, setIsResizingRightPane] = useState(false);
+
+  const handleChangeRightPaneWidth = useCallback((nextPct: number) => {
+    const clamped = clampRightPaneWidth(nextPct);
+    setRightPaneWidthPct(clamped);
+    saveStoredRightPaneWidth(clamped);
+  }, []);
 
   // Drawers & Workspace state
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
@@ -432,6 +449,21 @@ export default function App() {
   );
 
   const [activeResearchReport, setActiveResearchReport] = useState<ResearchReport | null>(null);
+  const prevConvIdRef = useRef<string | null>(activeConvId);
+
+  // Scope right-side panes strictly to the active conversation so switching chats
+  // or starting a New Chat never leaves a prior chat's report or artifact open.
+  useEffect(() => {
+    const prevId = prevConvIdRef.current;
+    prevConvIdRef.current = activeConvId;
+    if (prevId === activeConvId) return;
+    const isTempPromotion =
+      (prevId === null || prevId.startsWith('temp-')) && Boolean(activeConvId);
+    if (!isTempPromotion) {
+      setActiveResearchReport(null);
+      setActiveArtifact(null);
+    }
+  }, [activeConvId]);
 
   const handleOpenResearchReport = useCallback((report: ResearchReport) => {
     setActiveArtifact(null);
@@ -1000,6 +1032,10 @@ export default function App() {
   const handleSelectConversation = useCallback(
     async (convId: string, targetMessageId?: number) => {
       stopSpeaking();
+      if (convId !== activeConvId) {
+        setActiveResearchReport(null);
+        setActiveArtifact(null);
+      }
       setShowDashboard(false);
       setActiveConvId(convId);
       setInput(getDraftForConversation(convId));
@@ -1062,7 +1098,7 @@ export default function App() {
         showToast('Failed to load conversation history');
       }
     },
-    [conversations, handleResumeStream, showToast, stopSpeaking]
+    [activeConvId, conversations, handleResumeStream, showToast, stopSpeaking]
   );
 
   const handleLoadEarlierMessages = useCallback(async () => {
@@ -1103,6 +1139,8 @@ export default function App() {
   const handleNewChat = useCallback(() => {
     if (isGenerating) void handleStopGenerating();
     stopSpeaking();
+    setActiveResearchReport(null);
+    setActiveArtifact(null);
     setShowDashboard(false);
     setActiveConvId(null);
     setInput(getDraftForConversation(null));
@@ -1115,6 +1153,8 @@ export default function App() {
   const handleOpenDashboard = useCallback(() => {
     if (isGenerating) void handleStopGenerating();
     stopSpeaking();
+    setActiveResearchReport(null);
+    setActiveArtifact(null);
     setShowDashboard(true);
     setActiveConvId(null);
     setActiveNotebookId(null);
@@ -1726,6 +1766,37 @@ export default function App() {
     [refreshNotebooks, showToast]
   );
 
+  const resetCanvasDragState = useCallback(() => {
+    canvasDragDepthRef.current = 0;
+    setIsCanvasDraggingFiles(false);
+  }, []);
+
+  useEffect(() => {
+    const handleWindowReset = () => resetCanvasDragState();
+    const handleWindowDragLeave = (e: DragEvent) => {
+      if (e.relatedTarget === null) {
+        resetCanvasDragState();
+      }
+    };
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isCanvasDraggingFiles) {
+        resetCanvasDragState();
+      }
+    };
+    window.addEventListener('dragend', handleWindowReset);
+    window.addEventListener('blur', handleWindowReset);
+    window.addEventListener('drop', handleWindowReset);
+    window.addEventListener('dragleave', handleWindowDragLeave);
+    window.addEventListener('keydown', handleWindowKeyDown);
+    return () => {
+      window.removeEventListener('dragend', handleWindowReset);
+      window.removeEventListener('blur', handleWindowReset);
+      window.removeEventListener('drop', handleWindowReset);
+      window.removeEventListener('dragleave', handleWindowDragLeave);
+      window.removeEventListener('keydown', handleWindowKeyDown);
+    };
+  }, [isCanvasDraggingFiles, resetCanvasDragState]);
+
   const handleCanvasDragEnter = useCallback((e: React.DragEvent<HTMLElement>) => {
     if (!e.dataTransfer?.types || !Array.from(e.dataTransfer.types).includes('Files')) return;
     e.preventDefault();
@@ -1737,35 +1808,52 @@ export default function App() {
     if (!e.dataTransfer?.types || !Array.from(e.dataTransfer.types).includes('Files')) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
+    if (canvasDragDepthRef.current === 0) {
+      canvasDragDepthRef.current = 1;
+    }
     setIsCanvasDraggingFiles(true);
   }, []);
 
-  const handleCanvasDragLeave = useCallback((e: React.DragEvent<HTMLElement>) => {
-    if (!e.dataTransfer?.types || !Array.from(e.dataTransfer.types).includes('Files')) return;
-    canvasDragDepthRef.current = Math.max(0, canvasDragDepthRef.current - 1);
-    if (canvasDragDepthRef.current === 0) {
-      setIsCanvasDraggingFiles(false);
-    }
-  }, []);
+  const handleCanvasDragLeave = useCallback(
+    (e: React.DragEvent<HTMLElement>) => {
+      if (!e.dataTransfer?.types || !Array.from(e.dataTransfer.types).includes('Files')) return;
+      if (
+        e.relatedTarget === null ||
+        !e.currentTarget.contains(e.relatedTarget as Node)
+      ) {
+        resetCanvasDragState();
+        return;
+      }
+      canvasDragDepthRef.current = Math.max(0, canvasDragDepthRef.current - 1);
+      if (canvasDragDepthRef.current === 0) {
+        setIsCanvasDraggingFiles(false);
+      }
+    },
+    [resetCanvasDragState]
+  );
 
   const handleCanvasDrop = useCallback(
     (e: React.DragEvent<HTMLElement>) => {
       e.preventDefault();
-      canvasDragDepthRef.current = 0;
-      setIsCanvasDraggingFiles(false);
-      const rawFiles = e.dataTransfer?.files;
-      if (!rawFiles || rawFiles.length === 0) return;
-      const allFiles = Array.from(rawFiles);
-      const imageFiles = allFiles.filter((f) => ALLOWED_IMAGE_TYPES.has(f.type));
-      const docFiles = allFiles.filter((f) => !ALLOWED_IMAGE_TYPES.has(f.type));
-      if (imageFiles.length > 0) {
-        void handleUploadImages(imageFiles);
-      }
-      if (docFiles.length > 0) {
-        void handleUploadKnowledgeFiles(docFiles, false);
+      e.stopPropagation();
+      try {
+        resetCanvasDragState();
+        const rawFiles = e.dataTransfer?.files;
+        if (!rawFiles || rawFiles.length === 0) return;
+        const allFiles = Array.from(rawFiles);
+        const imageFiles = allFiles.filter((f) => ALLOWED_IMAGE_TYPES.has(f.type));
+        const docFiles = allFiles.filter((f) => !ALLOWED_IMAGE_TYPES.has(f.type));
+        if (imageFiles.length > 0) {
+          void handleUploadImages(imageFiles);
+        }
+        if (docFiles.length > 0) {
+          void handleUploadKnowledgeFiles(docFiles, false);
+        }
+      } finally {
+        resetCanvasDragState();
       }
     },
-    [handleUploadImages, handleUploadKnowledgeFiles]
+    [handleUploadImages, handleUploadKnowledgeFiles, resetCanvasDragState]
   );
 
   const filteredConvs = useMemo(() => {
@@ -2028,8 +2116,11 @@ export default function App() {
         onAnnounce={setPoliteAnnouncement}
       />
 
-      {/* Main Chat Workspace + Optional Split-Pane Artifact Preview */}
-      <div className="flex-1 flex min-w-0 h-full overflow-hidden">
+      {/* Main Chat Workspace + Optional Resizable Split-Pane Right Panel */}
+      <div
+        ref={workspaceSplitRef}
+        className={`flex-1 flex min-w-0 h-full overflow-hidden ${isResizingRightPane ? 'select-none' : ''}`}
+      >
       <main
         data-testid="chat-main-canvas"
         onDragEnter={handleCanvasDragEnter}
@@ -2040,17 +2131,29 @@ export default function App() {
       >
         {isCanvasDraggingFiles && (
           <div
+            role="button"
+            tabIndex={0}
+            aria-label={`Drop files or images to attach to ${BRAND.display_name}, or click to dismiss`}
             data-testid="canvas-drop-overlay"
-            className={`pointer-events-none absolute inset-3 z-40 rounded-3xl border-2 border-dashed flex flex-col items-center justify-center gap-3 backdrop-blur-md transition-opacity ${
+            onClick={resetCanvasDragState}
+            onDragOver={handleCanvasDragOver}
+            onDrop={handleCanvasDrop}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                resetCanvasDragState();
+              }
+            }}
+            className={`absolute inset-3 z-40 rounded-3xl border-2 border-dashed flex flex-col items-center justify-center gap-3 backdrop-blur-md transition-opacity cursor-pointer ${
               isDark
                 ? 'border-[var(--accent-fill)] bg-[#0D0D11]/85 text-[var(--text-primary)]'
                 : 'border-[var(--accent-fill)] bg-white/88 text-[var(--text-primary)]'
             }`}
           >
-            <div className="w-12 h-12 rounded-2xl bg-[var(--accent-tint)] text-[var(--accent-text)] flex items-center justify-center shadow-sm">
+            <div className="pointer-events-none w-12 h-12 rounded-2xl bg-[var(--accent-tint)] text-[var(--accent-text)] flex items-center justify-center shadow-sm">
               <Upload className="w-6 h-6" />
             </div>
-            <p className="text-sm font-medium">
+            <p className="pointer-events-none text-sm font-medium">
               Drop files or images to attach to {BRAND.display_name}
             </p>
           </div>
@@ -2410,44 +2513,62 @@ export default function App() {
         )}
       </main>
 
-      {activeArtifact && (
-        <Suspense
-          fallback={
-            <aside
-              className={`w-full lg:w-[46%] xl:w-[48%] shrink-0 border-s flex items-center justify-center text-xs ${
-                isDark
-                  ? 'bg-[#0C0C10] border-white/[0.08] text-zinc-400'
-                  : 'bg-white border-slate-200 text-slate-500'
-              }`}
-            >
-              Loading preview...
-            </aside>
-          }
-        >
-          <ArtifactPreviewPane
-            artifact={activeArtifact}
-            isDark={isDark}
-            onClose={() => setActiveArtifact(null)}
+      {(activeArtifact || activeResearchReport) && (
+        <>
+          <SplitPaneResizer
+            widthPct={rightPaneWidthPct}
+            onChangeWidthPct={handleChangeRightPaneWidth}
+            onDraggingChange={setIsResizingRightPane}
+            containerRef={workspaceSplitRef}
           />
-        </Suspense>
-      )}
-
-      {activeResearchReport && !activeArtifact && (
-        <Suspense
-          fallback={
-            <aside className="w-full lg:w-[48%] xl:w-[50%] shrink-0 border-s border-[var(--border-subtle)] bg-[var(--bg-l0)] flex items-center justify-center text-xs text-[var(--text-muted)]">
-              Loading research report…
-            </aside>
-          }
-        >
-          <ResearchReportPane
-            report={activeResearchReport}
-            isDark={isDark}
-            onClose={() => setActiveResearchReport(null)}
-            notebooks={notebooks}
-            onSaveResearchToNotebook={handleSaveResearchToNotebook}
-          />
-        </Suspense>
+          <div
+            data-testid="right-pane-container"
+            style={{ '--right-pane-width': `${rightPaneWidthPct}%` } as React.CSSProperties}
+            className={`fixed inset-0 z-40 lg:static lg:z-auto w-full lg:w-[var(--right-pane-width)] shrink-0 h-full min-w-0 flex flex-col ${
+              isResizingRightPane ? 'pointer-events-none' : ''
+            }`}
+          >
+            {activeArtifact ? (
+              <Suspense
+                fallback={
+                  <aside
+                    className={`w-full h-full border-s flex items-center justify-center text-xs ${
+                      isDark
+                        ? 'bg-[#0C0C10] border-white/[0.08] text-zinc-400'
+                        : 'bg-white border-slate-200 text-slate-500'
+                    }`}
+                  >
+                    Loading preview...
+                  </aside>
+                }
+              >
+                <ArtifactPreviewPane
+                  artifact={activeArtifact}
+                  isDark={isDark}
+                  onClose={() => setActiveArtifact(null)}
+                  embeddedInSplit
+                />
+              </Suspense>
+            ) : activeResearchReport ? (
+              <Suspense
+                fallback={
+                  <aside className="w-full h-full border-s border-[var(--border-subtle)] bg-[var(--bg-l0)] flex items-center justify-center text-xs text-[var(--text-muted)]">
+                    Loading research report…
+                  </aside>
+                }
+              >
+                <ResearchReportPane
+                  report={activeResearchReport}
+                  isDark={isDark}
+                  onClose={() => setActiveResearchReport(null)}
+                  notebooks={notebooks}
+                  onSaveResearchToNotebook={handleSaveResearchToNotebook}
+                  embeddedInSplit
+                />
+              </Suspense>
+            ) : null}
+          </div>
+        </>
       )}
       </div>
 

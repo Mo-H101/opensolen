@@ -66,19 +66,19 @@ function resolveLogoColors(
   if (palette === 'solar-gold' || palette === 'atelier-clay') {
     if (surface === 'light') {
       return {
-        arcStart: '#B87424',
-        arcEnd: '#D4943A',
-        highlight: '#FFF1D0',
+        arcStart: '#9E462C',
+        arcEnd: '#D97757',
+        highlight: '#F5C3A6',
         highlightOpacity: 0.8,
-        paletteKey: 'solar-gold',
+        paletteKey: 'atelier-clay',
       };
     }
     return {
-      arcStart: '#D4943A',
-      arcEnd: '#F5C76B',
-      highlight: '#FFF1D0',
+      arcStart: '#C86446',
+      arcEnd: '#E88D6B',
+      highlight: '#FDE4C8',
       highlightOpacity: 0.88,
-      paletteKey: 'solar-gold',
+      paletteKey: 'atelier-clay',
     };
   }
 
@@ -103,9 +103,9 @@ function resolveLogoColors(
 
   // Default ('auto'): CSS-variable reactive to [data-palette][data-theme] in tokens.css
   return {
-    arcStart: 'var(--logo-arc-start, #D4943A)',
-    arcEnd: 'var(--logo-arc-end, #F5C76B)',
-    highlight: 'var(--logo-highlight, #FFF1D0)',
+    arcStart: 'var(--logo-arc-start, #C86446)',
+    arcEnd: 'var(--logo-arc-end, #E88D6B)',
+    highlight: 'var(--logo-highlight, #FDE4C8)',
     highlightOpacity: 0.86,
     paletteKey: 'auto',
   };

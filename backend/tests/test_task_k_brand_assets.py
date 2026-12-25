@@ -74,3 +74,19 @@ def test_all_seven_brand_icon_assets_have_exact_rgba_dimensions_and_tauri_conf_m
     for rel_icon in conf_icons:
         resolved = REPO_ROOT / "desktop" / "src-tauri" / rel_icon
         assert resolved.exists(), f"tauri.conf.json icon path missing on disk: {resolved}"
+
+    # Verify desktop/src-tauri/build.rs watches icon changes for Cargo incremental builds
+    build_rs = (REPO_ROOT / "desktop" / "src-tauri" / "build.rs").read_text(encoding="utf-8")
+    assert 'cargo:rerun-if-changed=icons' in build_rs
+    assert 'cargo:rerun-if-changed=icons/icon.ico' in build_rs
+    assert 'cargo:rerun-if-changed=icons/icon.png' in build_rs
+
+    # Verify SVG and splash CSS use Atelier Clay Terracotta Orange (and preserve Emerald Pine)
+    icon_svg = (REPO_ROOT / "frontend" / "public" / "icons" / "icon.svg").read_text(encoding="utf-8")
+    assert "#C86446" in icon_svg
+    assert "#E88D6B" in icon_svg
+    assert "#FDE4C8" in icon_svg
+    css = LOADING_CSS.read_text(encoding="utf-8")
+    assert "#C86446" in css
+    assert "#E88D6B" in css
+    assert "#10B981" in css

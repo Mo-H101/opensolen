@@ -899,7 +899,7 @@ _WEATHER_LOCATION_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _WEATHER_TRAILING_NOISE_RE = re.compile(
-    r"\b(?:today|tonight|tomorrow|right now|now|currently|current|this week|this weekend|please|like|weather|forecast|temperature)\b.*$",
+    r"\b(?:today|tonight|tomorrow|right now|now|currently|current|this week|this weekend|for the next|over the next|next\s+\d+|next\s+few|next|please|like|weather|forecast|temperature)\b.*$",
     re.IGNORECASE,
 )
 
@@ -1203,7 +1203,8 @@ async def fetch_live_weather_source(
                 "latitude": lat,
                 "longitude": lon,
                 "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
-                "daily": "temperature_2m_max,temperature_2m_min",
+                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                "forecast_days": 4,
                 "timezone": "auto",
             },
         )
@@ -1233,10 +1234,14 @@ async def fetch_live_weather_source(
             w = float(wind_kmh)
             parts.append(f"wind {w:.1f} km/h ({w * 0.621371:.1f} mph)")
 
+        forecast_entries: list[str] = []
         daily = wx.get("daily") if isinstance(wx, dict) else None
         if isinstance(daily, dict):
+            time_arr = daily.get("time") or []
+            code_arr = daily.get("weather_code") or []
             max_arr = daily.get("temperature_2m_max") or []
             min_arr = daily.get("temperature_2m_min") or []
+            precip_arr = daily.get("precipitation_probability_max") or []
             if max_arr and min_arr and max_arr[0] is not None and min_arr[0] is not None:
                 hi_c = float(max_arr[0])
                 lo_c = float(min_arr[0])
@@ -1245,7 +1250,31 @@ async def fetch_live_weather_source(
                     f"low {lo_c:.1f}°C ({_c_to_f(lo_c):.1f}°F)"
                 )
 
+            day_count = min(4, len(time_arr), len(max_arr), len(min_arr))
+            for idx in range(1, day_count):
+                if max_arr[idx] is None or min_arr[idx] is None:
+                    continue
+                day_date = str(time_arr[idx]).strip()
+                day_hi_c = float(max_arr[idx])
+                day_lo_c = float(min_arr[idx])
+                day_code = code_arr[idx] if idx < len(code_arr) else None
+                day_cond = (
+                    _WMO_WEATHER_CODES.get(int(day_code), f"Condition code {day_code}")
+                    if day_code is not None
+                    else "Unknown"
+                )
+                entry = (
+                    f"{day_date}: {day_cond}, "
+                    f"High {day_hi_c:.1f}°C ({_c_to_f(day_hi_c):.1f}°F) / "
+                    f"Low {day_lo_c:.1f}°C ({_c_to_f(day_lo_c):.1f}°F)"
+                )
+                if idx < len(precip_arr) and precip_arr[idx] is not None:
+                    entry += f", precip {int(round(float(precip_arr[idx])))}%"
+                forecast_entries.append(entry)
+
         summary = ", ".join(parts) + "."
+        if forecast_entries:
+            summary += f" Next 3 days: {'; '.join(forecast_entries)}."
         return {
             "title": f"Live Weather — {place_label}",
             "domain": "open-meteo.com",

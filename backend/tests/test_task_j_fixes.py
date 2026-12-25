@@ -24,6 +24,7 @@ from app.services.research import (
     _extract_weather_location,
     _filter_mismatched_weather_results,
     build_fast_web_search_context,
+    fetch_live_weather_source,
     is_raw_pseudo_tool_reply,
     run_fast_web_search,
 )
@@ -120,6 +121,75 @@ async def test_run_fast_web_search_contextualizes_before_weather_extraction():
     assert "nyc" in captured_queries[0].lower() or "weather" in captured_queries[0].lower()
     assert "try a web search" not in captured_queries[0].lower()
     assert len(sources) == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_live_weather_source_includes_three_day_forecast():
+    captured_params: list[dict] = []
+
+    class FakeResponse:
+        def __init__(self, payload: dict):
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    class FakeAsyncClient:
+        async def get(self, url: str, params: dict | None = None):
+            captured_params.append({"url": url, "params": params or {}})
+            if "geocoding-api.open-meteo.com" in url:
+                return FakeResponse(
+                    {
+                        "results": [
+                            {
+                                "name": "New York",
+                                "admin1": "New York",
+                                "country": "United States",
+                                "latitude": 40.7143,
+                                "longitude": -74.006,
+                            }
+                        ]
+                    }
+                )
+            return FakeResponse(
+                {
+                    "current": {
+                        "temperature_2m": 8.0,
+                        "apparent_temperature": 5.5,
+                        "relative_humidity_2m": 62,
+                        "weather_code": 2,
+                        "wind_speed_10m": 14.0,
+                    },
+                    "daily": {
+                        "time": ["2026-12-25", "2026-12-26", "2026-12-27", "2026-12-28"],
+                        "weather_code": [2, 0, 61, 3],
+                        "temperature_2m_max": [10.0, 12.5, 9.0, 7.5],
+                        "temperature_2m_min": [3.0, 4.0, 2.5, 1.0],
+                        "precipitation_probability_max": [10, 5, 80, 20],
+                    },
+                }
+            )
+
+    source = await fetch_live_weather_source(
+        "what's the weather in NYC for the next 3 days?",
+        http_client=FakeAsyncClient(),
+    )
+    assert source is not None
+    assert source["domain"] == "open-meteo.com"
+    geo_call = next(c for c in captured_params if "geocoding-api.open-meteo.com" in c["url"])
+    assert geo_call["params"].get("name") == "New York City"
+    forecast_call = next(c for c in captured_params if "/v1/forecast" in c["url"])
+    assert forecast_call["params"].get("forecast_days") == 4
+    assert "weather_code" in forecast_call["params"].get("daily", "")
+    assert "precipitation_probability_max" in forecast_call["params"].get("daily", "")
+
+    snippet = source["snippet"]
+    assert "Next 3 days:" in snippet
+    assert "2026-12-26: Clear sky, High 12.5°C" in snippet
+    assert "2026-12-27: Slight rain, High 9.0°C" in snippet
+    assert "2026-12-28: Overcast, High 7.5°C" in snippet
+    assert "precip 80%" in snippet
 
 
 def test_build_fast_web_search_context_forbids_raw_web_search_tags():

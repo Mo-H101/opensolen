@@ -162,7 +162,7 @@ describe('Task K — Interlocking "S" Solenoid Logo & Emerald Pine Rename', () =
     vi.restoreAllMocks();
   });
 
-  it('renders the interlocking "S" solenoid SVG paths and switches between Solar Gold and Emerald Pine', () => {
+  it('renders the interlocking "S" solenoid SVG paths and switches between Atelier Clay and Emerald Pine', () => {
     const { container, rerender } = render(
       <OpenSolenLogo size={48} variant="color" palette="auto" idPrefix="test-auto" />
     );
@@ -181,18 +181,18 @@ describe('Task K — Interlocking "S" Solenoid Logo & Emerald Pine Rename', () =
     const autoStops = Array.from(container.querySelectorAll('linearGradient stop')).map((s) =>
       s.getAttribute('stop-color')
     );
-    expect(autoStops).toContain('var(--logo-arc-start, #D4943A)');
-    expect(autoStops).toContain('var(--logo-arc-end, #F5C76B)');
+    expect(autoStops).toContain('var(--logo-arc-start, #C86446)');
+    expect(autoStops).toContain('var(--logo-arc-end, #E88D6B)');
 
-    // Explicit Solar Gold override
+    // Explicit Atelier Clay override
     rerender(
-      <OpenSolenLogo size={48} variant="color" palette="solar-gold" surface="dark" idPrefix="test-gold" />
+      <OpenSolenLogo size={48} variant="color" palette="atelier-clay" surface="dark" idPrefix="test-clay" />
     );
-    const goldStops = Array.from(container.querySelectorAll('linearGradient stop')).map((s) =>
+    const clayStops = Array.from(container.querySelectorAll('linearGradient stop')).map((s) =>
       s.getAttribute('stop-color')
     );
-    expect(goldStops).toContain('#D4943A');
-    expect(goldStops).toContain('#F5C76B');
+    expect(clayStops).toContain('#C86446');
+    expect(clayStops).toContain('#E88D6B');
 
     // Explicit Emerald Pine override
     rerender(
@@ -205,12 +205,12 @@ describe('Task K — Interlocking "S" Solenoid Logo & Emerald Pine Rename', () =
     expect(emeraldStops).toContain('#34D399');
   });
 
-  it('updates live SVG favicon data URI when switching between Solar Gold and Emerald Pine', () => {
+  it('updates live SVG favicon data URI when switching between Atelier Clay and Emerald Pine', () => {
     const { result } = renderHook(() => useThemeManager());
 
     const favicon = document.querySelector('link[rel="icon"]');
     expect(favicon?.getAttribute('href')).toContain('data:image/svg+xml,');
-    expect(decodeURIComponent(favicon?.getAttribute('href') || '')).toContain('#D4943A');
+    expect(decodeURIComponent(favicon?.getAttribute('href') || '')).toContain('#C86446');
 
     act(() => {
       result.current.setPalette('doomsday-parchment');

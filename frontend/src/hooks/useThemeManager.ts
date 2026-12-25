@@ -89,9 +89,9 @@ const FAVICON_PALETTES: Record<
   'atelier-clay': {
     bg: '#141413',
     border: '#2A2622',
-    arcStart: '#D4943A',
-    arcEnd: '#F5C76B',
-    highlight: '#FFF1D0',
+    arcStart: '#C86446',
+    arcEnd: '#E88D6B',
+    highlight: '#FDE4C8',
   },
   'doomsday-parchment': {
     bg: '#101614',

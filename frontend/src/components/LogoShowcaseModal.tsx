@@ -32,7 +32,7 @@ export const LogoShowcaseModal: React.FC<LogoShowcaseModalProps> = ({
       <DialogPortal>
         <DialogBackdrop className="bg-black/70 backdrop-blur-md" />
         <DialogPopup className="p-6 sm:p-8">
-          <div className="pointer-events-none absolute -top-24 start-1/2 -translate-x-1/2 w-96 h-48 rounded-full bg-gradient-to-r from-[#D4943A]/20 via-[#F5C76B]/20 to-[#10B981]/20 blur-3xl" />
+          <div className="pointer-events-none absolute -top-24 start-1/2 -translate-x-1/2 w-96 h-48 rounded-full bg-gradient-to-r from-[#C86446]/20 via-[#E88D6B]/20 to-[#10B981]/20 blur-3xl" />
 
           <div className="relative flex items-start justify-between mb-6">
             <div>
@@ -44,7 +44,7 @@ export const LogoShowcaseModal: React.FC<LogoShowcaseModalProps> = ({
                 The {BRAND.display_name} Solenoid Mark
               </DialogTitle>
               <p className="text-sm mt-1 text-[var(--text-secondary)]">
-                Interlocking &ldquo;S&rdquo; solenoid loop in Solar Gold and Emerald Pine, engineered for clarity at every scale.
+                Interlocking &ldquo;S&rdquo; solenoid loop in Atelier Clay and Emerald Pine, engineered for clarity at every scale.
               </p>
             </div>
             <DialogClose
@@ -57,17 +57,17 @@ export const LogoShowcaseModal: React.FC<LogoShowcaseModalProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
             <div className="rounded-xl bg-[#141413] border border-white/[0.1] p-6 flex flex-col items-center justify-center gap-3 relative overflow-hidden group">
-              <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_40%,rgba(212,148,58,0.22),transparent_70%)] opacity-80 group-hover:opacity-100 transition-opacity" />
+              <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_40%,rgba(200,100,70,0.22),transparent_70%)] opacity-80 group-hover:opacity-100 transition-opacity" />
               <OpenSolenLogo
                 size={64}
                 variant="color"
-                palette="solar-gold"
+                palette="atelier-clay"
                 surface="dark"
-                idPrefix="modal-gold-dark"
+                idPrefix="modal-clay-dark"
                 className="relative z-10 group-hover:scale-105"
               />
               <span className="relative z-10 text-xs font-medium text-zinc-300 tracking-wide">
-                Solar Gold
+                Atelier Clay
               </span>
             </div>
 
@@ -91,9 +91,9 @@ export const LogoShowcaseModal: React.FC<LogoShowcaseModalProps> = ({
                 <OpenSolenLogo
                   size={48}
                   variant="color"
-                  palette="solar-gold"
+                  palette="atelier-clay"
                   surface="light"
-                  idPrefix="modal-gold-light"
+                  idPrefix="modal-clay-light"
                   className="group-hover:scale-105"
                 />
                 <OpenSolenLogo
@@ -117,12 +117,12 @@ export const LogoShowcaseModal: React.FC<LogoShowcaseModalProps> = ({
             }`}
           >
             <div className="text-xs font-medium uppercase tracking-wider opacity-60 mb-3">
-              Solar Gold &amp; Emerald Pine Spectrum
+              Atelier Clay &amp; Emerald Pine Spectrum
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               {[
-                { name: 'Burnished Gold', hex: '#D4943A' },
-                { name: 'Radiant Amber', hex: '#F5C76B' },
+                { name: 'Kiln Terracotta', hex: '#C86446' },
+                { name: 'Warm Clay', hex: '#E88D6B' },
                 { name: 'Deep Emerald', hex: '#10B981' },
                 { name: 'Vibrant Jade', hex: '#34D399' },
               ].map((swatch) => (

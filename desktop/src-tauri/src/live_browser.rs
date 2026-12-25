@@ -293,8 +293,11 @@ pub fn open_or_update_embedded_browser(
             emit_browser_navigated(&app_for_title, &payload);
         });
 
-    window
-        .as_window()
+    let parent_window = app
+        .get_window(window.label())
+        .ok_or_else(|| "Main window unavailable for embedded live-browser.".to_string())?;
+
+    parent_window
         .add_child(builder, pos, size)
         .map_err(|e| format!("Failed to create embedded live-browser child webview: {e}"))?;
 

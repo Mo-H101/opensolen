@@ -519,6 +519,22 @@ export async function listenEmbeddedBrowserNavigated(
   }
 }
 
+export async function listenDesktopServicesRestarted(
+  handler: () => void
+): Promise<(() => void) | null> {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as { __TAURI__?: TauriInvokeRuntime };
+  const listenFn = win.__TAURI__?.event?.listen;
+  if (typeof listenFn !== 'function') return null;
+  try {
+    return await listenFn<unknown>('opensolen-services-restarted', () => {
+      handler();
+    });
+  } catch {
+    return null;
+  }
+}
+
 /** Test-only reset helper for Vitest isolation. */
 export function resetDesktopBootstrapForTests(): void {
   _bootstrapState = null;

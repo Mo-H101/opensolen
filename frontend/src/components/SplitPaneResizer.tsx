@@ -36,6 +36,7 @@ interface SplitPaneResizerProps {
   widthPct: number;
   onChangeWidthPct: (nextWidthPct: number) => void;
   onDraggingChange?: (dragging: boolean) => void;
+  onDragStateChange?: (dragging: boolean) => void;
   containerRef: React.RefObject<HTMLElement | null>;
   ariaLabel?: string;
 }
@@ -44,6 +45,7 @@ export const SplitPaneResizer: React.FC<SplitPaneResizerProps> = ({
   widthPct,
   onChangeWidthPct,
   onDraggingChange,
+  onDragStateChange,
   containerRef,
   ariaLabel = 'Resize side panel',
 }) => {
@@ -74,7 +76,8 @@ export const SplitPaneResizer: React.FC<SplitPaneResizerProps> = ({
     draggingRef.current = false;
     activePointerIdRef.current = null;
     onDraggingChange?.(false);
-  }, [onDraggingChange]);
+    onDragStateChange?.(false);
+  }, [onDraggingChange, onDragStateChange]);
 
   useEffect(() => {
     const handleWindowPointerMove = (e: PointerEvent) => {
@@ -109,6 +112,7 @@ export const SplitPaneResizer: React.FC<SplitPaneResizerProps> = ({
     draggingRef.current = true;
     activePointerIdRef.current = e.pointerId;
     onDraggingChange?.(true);
+    onDragStateChange?.(true);
     try {
       e.currentTarget.setPointerCapture?.(e.pointerId);
     } catch {

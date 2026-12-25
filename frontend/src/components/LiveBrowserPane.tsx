@@ -65,6 +65,8 @@ export interface LiveBrowserPaneProps {
   onClose: () => void;
   embeddedInSplit?: boolean;
   overlayObscured?: boolean;
+  isResizing?: boolean;
+  rightPaneWidthPct?: number;
 }
 
 const FORWARDED_KEYS = new Set([
@@ -92,6 +94,8 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
   onClose,
   embeddedInSplit = false,
   overlayObscured = false,
+  isResizing = false,
+  rightPaneWidthPct,
 }) => {
   const isNativeDesktop = isTauriDesktop();
 
@@ -114,6 +118,9 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
   const registeredCdpUrlRef = useRef<string | null>(null);
   const overlayObscuredRef = useRef<boolean>(overlayObscured);
   overlayObscuredRef.current = overlayObscured;
+  const isResizingRef = useRef<boolean>(isResizing);
+  isResizingRef.current = isResizing;
+  const wasResizingRef = useRef<boolean>(false);
 
   // Sync when initialState updates from parent (e.g., new browser_state event or side-browser click)
   useEffect(() => {
@@ -166,7 +173,10 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
     void (async () => {
       try {
         const info = await openEmbeddedBrowser(initialUrl, r0.left, r0.top, r0.width, r0.height);
-        if (cancelled) return;
+        if (cancelled) {
+          void closeEmbeddedBrowser().catch(() => {});
+          return;
+        }
         if (!info) {
           const msg = 'Embedded WebView2 browser could not be initialized.';
           console.error('[LiveBrowserPane]', msg);
@@ -174,7 +184,7 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
           setErrorBanner(msg);
           return;
         }
-        if (overlayObscuredRef.current) {
+        if (overlayObscuredRef.current || isResizingRef.current) {
           await setEmbeddedBrowserVisible(false).catch(() => {});
         }
         if (info.cdpUrl && registeredCdpUrlRef.current !== info.cdpUrl) {
@@ -191,13 +201,15 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
           }
         }
       } catch (err) {
+        if (cancelled) {
+          void closeEmbeddedBrowser().catch(() => {});
+          return;
+        }
         const msg =
           err instanceof Error ? err.message : 'Failed to open native embedded browser';
         console.error('[LiveBrowserPane] openEmbeddedBrowser failed:', err);
-        if (!cancelled) {
-          setNativeError(msg);
-          setErrorBanner(msg);
-        }
+        setNativeError(msg);
+        setErrorBanner(msg);
       }
     })();
 
@@ -244,11 +256,51 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
     // Intentionally mount/unmount per conversationId or explicit retry in native desktop mode
   }, [isNativeDesktop, conversationId, nativeRetryNonce]);
 
-  // Hide/show native child webview whenever an HTML overlay modal/drawer/menu is open
+  // Hide native child webview during split-pane resize drag and restore bounds + visibility on release
   useEffect(() => {
     if (!isNativeDesktop) return;
+    if (isResizing) {
+      wasResizingRef.current = true;
+      void setEmbeddedBrowserVisible(false).catch(() => {});
+      return;
+    }
+    if (wasResizingRef.current) {
+      wasResizingRef.current = false;
+      const el = nativeViewportRef.current;
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        void setEmbeddedBrowserBounds(
+          Math.max(0, Math.round(rect.left)),
+          Math.max(0, Math.round(rect.top)),
+          Math.max(320, Math.round(rect.width || 640)),
+          Math.max(240, Math.round(rect.height || 480))
+        ).catch(() => {});
+      }
+      if (!overlayObscuredRef.current) {
+        void setEmbeddedBrowserVisible(true).catch(() => {});
+      }
+    }
+  }, [isNativeDesktop, isResizing]);
+
+  // Sync bounds on keyboard resize (ArrowLeft/ArrowRight/Home) or double-click reset
+  useEffect(() => {
+    if (!isNativeDesktop || isResizing || rightPaneWidthPct === undefined) return;
+    const el = nativeViewportRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    void setEmbeddedBrowserBounds(
+      Math.max(0, Math.round(rect.left)),
+      Math.max(0, Math.round(rect.top)),
+      Math.max(320, Math.round(rect.width || 640)),
+      Math.max(240, Math.round(rect.height || 480))
+    ).catch(() => {});
+  }, [isNativeDesktop, isResizing, rightPaneWidthPct]);
+
+  // Hide/show native child webview whenever an HTML overlay modal/drawer/menu is open
+  useEffect(() => {
+    if (!isNativeDesktop || isResizing) return;
     void setEmbeddedBrowserVisible(!overlayObscured).catch(() => {});
-  }, [isNativeDesktop, overlayObscured]);
+  }, [isNativeDesktop, overlayObscured, isResizing]);
 
   // Fetch initial full state + subscribe to live SSE frame/control updates
   useEffect(() => {
@@ -597,6 +649,15 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
           aria-label="Embedded live browser viewport"
           className="relative flex-1 min-h-0 bg-[var(--bg-l0)]"
         >
+          {isResizing && !nativeError && (
+            <div
+              data-testid="live-browser-resizing-placeholder"
+              className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 p-6 text-center bg-[var(--bg-l0)] text-[var(--text-secondary)]"
+            >
+              <Globe className="w-6 h-6 text-[var(--accent-text)] opacity-80" aria-hidden="true" />
+              <p className="text-xs font-medium">Resizing browser…</p>
+            </div>
+          )}
           {nativeError && (
             <div
               data-testid="live-browser-error-diagnostic"

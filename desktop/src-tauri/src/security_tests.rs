@@ -634,3 +634,40 @@ fn restart_services_rotates_ipc_token_cleanly_for_desktop_bootstrap() {
 
     let _ = fs::remove_dir_all(&temp_root);
 }
+
+#[test]
+fn embedded_browser_session_gen_cancels_stale_opens_and_parks_offscreen() {
+    use crate::live_browser::{
+        offscreen_park_bounds, EmbeddedBrowserState, OFFSCREEN_PARK_SIZE, OFFSCREEN_PARK_X,
+        OFFSCREEN_PARK_Y,
+    };
+
+    let state = EmbeddedBrowserState::new();
+    let gen1 = state.bump_session_gen();
+    assert!(state.is_session_gen_current(gen1));
+
+    // Closing while an async open is in flight bumps session_gen so stale open is cancelled
+    state.record_closed();
+    assert!(
+        !state.is_session_gen_current(gen1),
+        "record_closed() must invalidate any in-flight open_embedded_browser generation"
+    );
+
+    // Hiding (visible = false) also invalidates stale opens; showing does not invalidate current gen
+    let gen2 = state.bump_session_gen();
+    assert!(state.is_session_gen_current(gen2));
+    state.record_visible(true);
+    assert!(state.is_session_gen_current(gen2));
+    state.record_visible(false);
+    assert!(
+        !state.is_session_gen_current(gen2),
+        "record_visible(false) must invalidate stale open generation"
+    );
+
+    // Off-screen park bounds must move child WebView2 completely off-screen at 1x1
+    let (park_pos, park_size) = offscreen_park_bounds();
+    assert_eq!(park_pos.x, OFFSCREEN_PARK_X);
+    assert_eq!(park_pos.y, OFFSCREEN_PARK_Y);
+    assert_eq!(park_size.width, OFFSCREEN_PARK_SIZE);
+    assert_eq!(park_size.height, OFFSCREEN_PARK_SIZE);
+}

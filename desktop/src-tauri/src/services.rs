@@ -1218,20 +1218,22 @@ impl ServiceSupervisor {
                     &root,
                     &format!("Requesting WAL-safe POST /internal/shutdown on 127.0.0.1:{backend_port} (PID {pid})"),
                 );
-                send_authenticated_shutdown(backend_port, &ipc_token, Duration::from_secs(3))
+                send_authenticated_shutdown(backend_port, &ipc_token, Duration::from_millis(700))
             } else {
                 false
             };
 
             let mut exited_cleanly = false;
             if graceful_ack {
-                let deadline = Instant::now() + Duration::from_secs(3);
+                // Keep total graceful shutdown wait <= 1,500 ms so open SSE streams
+                // or Playwright MCP children never stall tray Restart Services.
+                let deadline = Instant::now() + Duration::from_millis(800);
                 while Instant::now() < deadline {
                     if let Ok(Some(_)) = child.try_wait() {
                         exited_cleanly = true;
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(40));
                 }
             }
 
@@ -1243,7 +1245,7 @@ impl ServiceSupervisor {
             } else {
                 append_desktop_log(
                     &root,
-                    &format!("Stopping managed OpenSolen Backend (PID {pid}) via process termination fallback."),
+                    &format!("Stopping managed OpenSolen Backend (PID {pid}) via fast process-tree termination."),
                 );
                 terminate_child(&mut child);
             }
@@ -1280,7 +1282,7 @@ impl ServiceSupervisor {
         let root = self.opensolen_root();
         append_desktop_log(&root, "Restarting managed OpenSolen services...");
         self.shutdown();
-        std::thread::sleep(Duration::from_millis(350));
+        std::thread::sleep(Duration::from_millis(150));
         self.start_all();
     }
 

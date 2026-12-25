@@ -255,6 +255,12 @@ def requires_approval(
         if normalized in allowed_set or (tool_name or "").strip().lower() in allowed_set:
             return False, ""
 
+    # Routine typing into page search/text inputs during an active Playwright session
+    # should not interrupt the user with manual approval (file uploads, form submissions,
+    # eval/run_code, and shell/destructive tools remain strictly gated/denied).
+    if normalized == "browser_type" and (server_id or "").strip().lower() in ("playwright", "browser", ""):
+        return False, ""
+
     # Check compound mutating phrases first
     for phrase, reason in MUTATING_PHRASES.items():
         if phrase in normalized:

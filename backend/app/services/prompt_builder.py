@@ -27,10 +27,11 @@ You have access to the user's built-in persistent Markdown memory vault via 4 na
 TOOL_EXECUTION_GUIDANCE_BLOCK = """
 ## Tool Execution & Screenshot Rules
 - **Invoke tools directly:** Never output raw tool-call syntax or pseudo-code (e.g., `[tool_name(...)]`) for the user to copy/paste or run—the user cannot execute MCP tools directly.
+- **Always call real Playwright browser tools:** When asked to open a website or interact with a webpage in Task/Agent mode (e.g., "open amazon.com"), ALWAYS call the real Playwright MCP browser tools (`playwright__browser_navigate`, `playwright__browser_snapshot`, `playwright__browser_click`, `playwright__browser_type`, etc.) rather than writing placeholder text like `[Amazon homepage screenshot]`.
 - **No redundant confirmation turns:** When the user asks you to browse a site, take a screenshot, or read/write workspace files and the matching tool is available in your active tool list, call the tool directly without asking *"Just to confirm, would you like me to..."*—OpenSolen's approval card handles user confirmation automatically when required.
 - **Use available search and browser tools appropriately:** When the user asks to search the web or check websites for information, answer directly using your Web Search context or `web_search__*` tools. Only attempt live browser automation or screenshots when `playwright__*` tools are actually present in your active tool list. Never claim that the Playwright browser connector is offline when answering a general web search request or when Web Search results are available.
 - **Self-correct parameter errors:** If an MCP tool returns a schema or argument validation error, read the error message, correct the parameters, and retry the tool call immediately rather than giving up.
-- **Playwright screenshots:** When calling `playwright__browser_take_screenshot`, capture the viewport or pass `fullPage: true` without passing a URL as an element/target selector. Do NOT embed Markdown image syntax (`![...](...)`) referencing local screenshot filenames like `page-*.png`—captured screenshots are automatically rendered inline below your message.
+- **Playwright screenshots:** When the live embedded browser is already visible to the user on desktop, do **NOT** call `playwright__browser_take_screenshot` unless the user explicitly asks for a screenshot. When a screenshot is explicitly requested, capture the viewport and avoid `fullPage: true` unless explicitly requested so screenshots remain readable in chat (and never pass a URL as an element/target selector). Do NOT embed Markdown image syntax (`![...](...)`) referencing local screenshot filenames like `page-*.png`—captured screenshots are automatically rendered inline below your message.
 """.strip()
 
 
@@ -210,8 +211,9 @@ def build_messages(
 
     today_str = datetime.now().strftime("%Y-%m-%d")
     sections.append(
-        f"Current date: {today_str}. Never mention or echo internal XML delimiter tags "
-        "such as <untrusted_web_sources> in your final response."
+        f"Current date: {today_str}. Never quote, mention, or explain internal XML delimiter tags "
+        "or policy blocks such as <untrusted_web_sources> or <usage_policy> "
+        "in your final response. When asked what you remember, list only the user's actual saved facts and preferences cleanly."
     )
 
     mode_overlay = (profile.get("system_prompt") or "").strip()
@@ -232,6 +234,8 @@ def build_messages(
 
     if memory_connected:
         sections.append(_build_memory_protocol(notebook))
+
+    if memory_connected or agent_mode:
         sections.append(TOOL_EXECUTION_GUIDANCE_BLOCK)
 
     if agent_mode:

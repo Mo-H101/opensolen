@@ -1043,7 +1043,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     </PopoverTrigger>
                     <PopoverPortal>
                       <PopoverPositioner side="top" align="start">
-                        <PopoverPopup className="w-80 p-3 space-y-2">
+                        <PopoverPopup data-native-overlay="true" className="w-80 p-3 space-y-2">
                           <div className="text-xs font-semibold flex items-center justify-between">
                             <span>Applied Memories ({msg.appliedMemories.length})</span>
                           </div>

@@ -81,6 +81,7 @@ import {
   initDesktopBootstrap,
   isTauriDesktop,
   isTauriDesktopRuntime,
+  listenDesktopServicesRestarted,
   pickDesktopWorkspaceFolder,
   reinitDesktopBootstrap,
   setEmbeddedBrowserVisible,
@@ -235,8 +236,10 @@ export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [reconnectingDesktop, setReconnectingDesktop] = useState(false);
+  const [desktopReconnectFailed, setDesktopReconnectFailed] = useState(false);
   const [authRevision, setAuthRevision] = useState(0);
   const desktopReauthInFlightRef = useRef<Promise<boolean> | null>(null);
+  const retryDesktopReauthRef = useRef<(() => Promise<boolean>) | null>(null);
 
   // Core navigation & layout state
   const [conversations, setConversations] = useState<UIConversation[]>([]);
@@ -649,11 +652,12 @@ export default function App() {
   }, []);
 
   // Check authentication status on mount & listen for 401 session expiry.
-  // In Tauri desktop mode, automatically re-run the silent desktop IPC handshake
-  // with backoff (up to 10s) on unauthenticated responses (e.g. after Tray Restart Services)
-  // instead of flashing the remote AuthLockScreen.
+  // In Tauri desktop mode, NEVER render AuthLockScreen: automatically re-run the silent
+  // desktop IPC handshake with backoff (up to 30s) on unauthenticated responses or
+  // opensolen-services-restarted events, falling back to a Retry Connection card.
   useEffect(() => {
     let cancelled = false;
+    let unlistenServicesRestarted: (() => void) | null = null;
 
     const attemptDesktopAutoReauth = async (): Promise<boolean> => {
       if (!isTauriDesktop()) return false;
@@ -661,8 +665,11 @@ export default function App() {
         return desktopReauthInFlightRef.current;
       }
       const run = (async () => {
-        if (!cancelled) setReconnectingDesktop(true);
-        const deadline = Date.now() + 10_000;
+        if (!cancelled) {
+          setDesktopReconnectFailed(false);
+          setReconnectingDesktop(true);
+        }
+        const deadline = Date.now() + 30_000;
         let delayMs = 250;
         while (!cancelled && Date.now() < deadline) {
           try {
@@ -673,6 +680,7 @@ export default function App() {
                 setAuthStatus(status);
                 setAuthChecked(true);
                 setReconnectingDesktop(false);
+                setDesktopReconnectFailed(false);
                 setAuthRevision((r) => r + 1);
               }
               return true;
@@ -685,7 +693,11 @@ export default function App() {
           await new Promise((resolve) => window.setTimeout(resolve, Math.min(delayMs, remaining)));
           delayMs = Math.min(delayMs + 250, 1000);
         }
-        if (!cancelled) setReconnectingDesktop(false);
+        if (!cancelled) {
+          setReconnectingDesktop(false);
+          setDesktopReconnectFailed(true);
+          setAuthChecked(true);
+        }
         return false;
       })();
       desktopReauthInFlightRef.current = run;
@@ -695,6 +707,21 @@ export default function App() {
         desktopReauthInFlightRef.current = null;
       }
     };
+    retryDesktopReauthRef.current = attemptDesktopAutoReauth;
+
+    if (isTauriDesktop()) {
+      void listenDesktopServicesRestarted(() => {
+        if (!cancelled) {
+          void attemptDesktopAutoReauth();
+        }
+      }).then((unlisten) => {
+        if (cancelled) {
+          unlisten?.();
+        } else {
+          unlistenServicesRestarted = unlisten;
+        }
+      });
+    }
 
     const checkAuth = async () => {
       try {
@@ -705,6 +732,7 @@ export default function App() {
         if (isTauriDesktop() && status.auth_enabled && !status.authenticated) {
           const recovered = await attemptDesktopAutoReauth();
           if (recovered || cancelled) return;
+          return;
         }
         if (!cancelled) {
           setAuthStatus(status);
@@ -714,6 +742,7 @@ export default function App() {
         if (isTauriDesktop()) {
           const recovered = await attemptDesktopAutoReauth();
           if (recovered || cancelled) return;
+          return;
         }
         if (!cancelled) {
           setAuthStatus({
@@ -729,16 +758,7 @@ export default function App() {
 
     const unsubscribe = onAuthUnauthorized(() => {
       if (isTauriDesktop()) {
-        void attemptDesktopAutoReauth().then((recovered) => {
-          if (!recovered && !cancelled) {
-            setMobileDrawerOpen(false);
-            setAuthStatus({
-              auth_enabled: true,
-              authenticated: false,
-              localhost_bypass: false,
-            });
-          }
-        });
+        void attemptDesktopAutoReauth();
         return;
       }
       setMobileDrawerOpen(false);
@@ -750,12 +770,19 @@ export default function App() {
     });
     return () => {
       cancelled = true;
+      retryDesktopReauthRef.current = null;
+      unlistenServicesRestarted?.();
       unsubscribe();
     };
   }, []);
 
+  const isDesktopRuntime = isTauriDesktop();
   const isLocked = Boolean(
-    authChecked && !reconnectingDesktop && authStatus?.auth_enabled && !authStatus.authenticated
+    !isDesktopRuntime &&
+      authChecked &&
+      !reconnectingDesktop &&
+      authStatus?.auth_enabled &&
+      !authStatus.authenticated
   );
 
   const handleAuthUnlocked = useCallback(() => {
@@ -1160,15 +1187,25 @@ export default function App() {
   const embeddedBrowserObscured =
     hasOpenOverlay || Boolean(pendingDeleteConv) || hasDomPopoverOverlay;
 
+  // Always hide/close the native child WebView2 on page reload (Ctrl+R) or unload.
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    const handleBeforeUnload = () => {
+      void closeEmbeddedBrowser().catch(() => {});
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, []);
+
   // Native child WebView2 renders above HTML overlays: hide whenever any modal, drawer,
-  // or dropdown menu (Export/Model/etc.) opens, and restore cleanly when closed.
+  // or dropdown/popover menu (Export/Model/Applied Memories/etc.) opens, and restore cleanly when closed.
   useEffect(() => {
     if (!activeLiveBrowser || !isTauriDesktop()) {
       setHasDomPopoverOverlay(false);
       return;
     }
     const POPOVER_SELECTOR =
-      '[role="dialog"][data-open], [role="alertdialog"][data-open], [role="menu"][data-open], [role="listbox"][data-open], [data-radix-popper-content-wrapper]';
+      '[role="dialog"][data-open], [role="alertdialog"][data-open], [role="menu"][data-open], [role="listbox"][data-open], [data-radix-popper-content-wrapper], [data-native-overlay="true"]';
     const checkDomOverlays = () => {
       setHasDomPopoverOverlay(Boolean(document.querySelector(POPOVER_SELECTOR)));
     };
@@ -1178,7 +1215,7 @@ export default function App() {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['data-open', 'aria-expanded'],
+      attributeFilter: ['data-open', 'aria-expanded', 'data-native-overlay'],
     });
     return () => observer.disconnect();
   }, [activeLiveBrowser]);
@@ -1189,8 +1226,12 @@ export default function App() {
       void setEmbeddedBrowserVisible(false).catch(() => {});
       return;
     }
+    if (isResizingRightPane) {
+      void setEmbeddedBrowserVisible(false).catch(() => {});
+      return;
+    }
     void setEmbeddedBrowserVisible(!embeddedBrowserObscured).catch(() => {});
-  }, [activeLiveBrowser, embeddedBrowserObscured]);
+  }, [activeLiveBrowser, embeddedBrowserObscured, isResizingRightPane]);
 
   const focusComposerIfSafe = useCallback(() => {
     if (
@@ -2398,6 +2439,33 @@ export default function App() {
     );
   }
 
+  if (isDesktopRuntime && desktopReconnectFailed) {
+    return (
+      <div
+        data-testid="desktop-reconnect-failed-screen"
+        className={`h-dvh w-full flex flex-col items-center justify-center gap-4 p-6 text-center font-sans ${
+          isDark ? 'bg-[#09090B] text-zinc-100' : 'bg-[#FAF9F7] text-slate-900'
+        }`}
+      >
+        <OpenSolenLogo size={40} variant="color" idPrefix="desktop-reconnect-failed" />
+        <div className="space-y-1 max-w-sm">
+          <h1 className="text-base font-semibold">Could not reconnect to OpenSolen backend</h1>
+          <p className="text-xs text-[var(--text-secondary)]">
+            OpenSolen services are taking longer than expected to respond. Make sure background services are running, then try again.
+          </p>
+        </div>
+        <button
+          type="button"
+          data-testid="desktop-retry-connection-btn"
+          onClick={() => void retryDesktopReauthRef.current?.()}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+        >
+          Retry Connection
+        </button>
+      </div>
+    );
+  }
+
   if (isLocked) {
     return <AuthLockScreen isDark={isDark} onUnlocked={handleAuthUnlocked} />;
   }
@@ -2929,7 +2997,7 @@ export default function App() {
           <SplitPaneResizer
             widthPct={rightPaneWidthPct}
             onChangeWidthPct={handleChangeRightPaneWidth}
-            onDraggingChange={setIsResizingRightPane}
+            onDragStateChange={setIsResizingRightPane}
             containerRef={workspaceSplitRef}
           />
           <div
@@ -2993,6 +3061,8 @@ export default function App() {
                   onClose={() => setActiveLiveBrowser(null)}
                   embeddedInSplit
                   overlayObscured={embeddedBrowserObscured}
+                  isResizing={isResizingRightPane}
+                  rightPaneWidthPct={rightPaneWidthPct}
                 />
               </Suspense>
             ) : null}

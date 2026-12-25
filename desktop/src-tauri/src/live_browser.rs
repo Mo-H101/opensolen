@@ -13,6 +13,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,9 @@ pub const LIVE_BROWSER_LABEL: &str = "live-browser";
 pub const EVENT_BROWSER_NAVIGATED: &str = "opensolen-browser-navigated";
 pub const MIN_BROWSER_WIDTH: f64 = 320.0;
 pub const MIN_BROWSER_HEIGHT: f64 = 240.0;
+pub const OFFSCREEN_PARK_X: f64 = -20000.0;
+pub const OFFSCREEN_PARK_Y: f64 = -20000.0;
+pub const OFFSCREEN_PARK_SIZE: f64 = 1.0;
 
 /// Connection metadata for the active embedded child WebView2 browser.
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
@@ -54,6 +58,7 @@ struct EmbeddedBrowserInner {
 #[derive(Default)]
 pub struct EmbeddedBrowserState {
     inner: Mutex<EmbeddedBrowserInner>,
+    session_gen: AtomicU64,
 }
 
 impl EmbeddedBrowserState {
@@ -118,13 +123,29 @@ impl EmbeddedBrowserState {
         }
     }
 
+    pub fn current_session_gen(&self) -> u64 {
+        self.session_gen.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_session_gen(&self) -> u64 {
+        self.session_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn is_session_gen_current(&self, expected: u64) -> bool {
+        self.current_session_gen() == expected
+    }
+
     pub fn record_visible(&self, visible: bool) {
+        if !visible {
+            self.session_gen.fetch_add(1, Ordering::SeqCst);
+        }
         if let Ok(mut guard) = self.inner.lock() {
             guard.is_visible = visible;
         }
     }
 
     pub fn record_closed(&self) {
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.inner.lock() {
             guard.is_visible = false;
             guard.is_open = false;
@@ -224,6 +245,48 @@ fn make_logical_rect(pos: LogicalPosition<f64>, size: LogicalSize<f64>) -> Rect 
     }
 }
 
+/// Returns off-screen park bounds `(-20000, -20000, 1x1)` used to ensure a hidden
+/// child WebView2 HWND can never visually paint or intercept pointer events.
+pub fn offscreen_park_bounds() -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    (
+        LogicalPosition::new(OFFSCREEN_PARK_X, OFFSCREEN_PARK_Y),
+        LogicalSize::new(OFFSCREEN_PARK_SIZE, OFFSCREEN_PARK_SIZE),
+    )
+}
+
+fn offscreen_park_rect() -> Rect {
+    let (pos, size) = offscreen_park_bounds();
+    make_logical_rect(pos, size)
+}
+
+/// Forces both Tauri webview visibility and native Windows `ICoreWebView2Controller::SetIsVisible`.
+pub fn apply_native_visibility(webview: &tauri::Webview, visible: bool) {
+    if visible {
+        let _ = webview.show();
+    } else {
+        let _ = webview.hide();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = webview.with_webview(move |wv| unsafe {
+            let _ = wv.controller().SetIsVisible(visible);
+        });
+    }
+}
+
+/// Immediately hides and parks a child WebView2 off-screen.
+pub fn park_webview_offscreen(webview: &tauri::Webview) {
+    apply_native_visibility(webview, false);
+    let _ = webview.set_bounds(offscreen_park_rect());
+}
+
+/// Hides and parks the embedded `live-browser` child WebView2 if it exists.
+pub fn park_embedded_browser_if_present(app: &AppHandle) {
+    if let Some(wv) = app.get_webview(LIVE_BROWSER_LABEL) {
+        park_webview_offscreen(&wv);
+    }
+}
+
 /// Probes `http://127.0.0.1:<port>/json/version` once to check if WebView2's CDP server is listening.
 pub fn is_cdp_endpoint_ready(port: u16) -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
@@ -301,7 +364,7 @@ pub fn open_or_update_embedded_browser(
     y: f64,
     width: f64,
     height: f64,
-) -> Result<EmbeddedBrowserInfo, String> {
+) -> Result<(EmbeddedBrowserInfo, u64), String> {
     let target_url = if raw_url.trim().is_empty() {
         validate_embedded_browser_url("about:blank")?
     } else {
@@ -310,10 +373,11 @@ pub fn open_or_update_embedded_browser(
     let (pos, size) = sanitize_bounds(x, y, width, height);
     let rect = make_logical_rect(pos, size);
     let cdp_port = state.get_or_alloc_cdp_port()?;
+    let open_gen = state.bump_session_gen();
 
     if let Some(existing) = app.get_webview(LIVE_BROWSER_LABEL) {
         let _ = existing.set_bounds(rect);
-        let _ = existing.show();
+        apply_native_visibility(&existing, true);
         if !raw_url.trim().is_empty() {
             let should_nav = existing
                 .url()
@@ -325,11 +389,14 @@ pub fn open_or_update_embedded_browser(
             }
         }
         state.record_opened(cdp_port, target_url.to_string());
-        return Ok(EmbeddedBrowserInfo {
-            cdp_port,
-            cdp_url: format!("http://127.0.0.1:{cdp_port}"),
-            url: target_url.to_string(),
-        });
+        return Ok((
+            EmbeddedBrowserInfo {
+                cdp_port,
+                cdp_url: format!("http://127.0.0.1:{cdp_port}"),
+                url: target_url.to_string(),
+            },
+            open_gen,
+        ));
     }
 
     let profile_dir = resolve_browser_profile_dir(app, fallback_root)?;
@@ -379,14 +446,17 @@ pub fn open_or_update_embedded_browser(
 
     // Explicitly apply bounds and show after creation so WebView2 never starts hidden or 0x0.
     let _ = child_wv.set_bounds(rect);
-    let _ = child_wv.show();
+    apply_native_visibility(&child_wv, true);
 
     state.record_opened(cdp_port, target_url.to_string());
-    Ok(EmbeddedBrowserInfo {
-        cdp_port,
-        cdp_url: format!("http://127.0.0.1:{cdp_port}"),
-        url: target_url.to_string(),
-    })
+    Ok((
+        EmbeddedBrowserInfo {
+            cdp_port,
+            cdp_url: format!("http://127.0.0.1:{cdp_port}"),
+            url: target_url.to_string(),
+        },
+        open_gen,
+    ))
 }
 
 pub fn update_embedded_browser_bounds(
@@ -412,11 +482,9 @@ pub fn update_embedded_browser_visible(
     state.record_visible(visible);
     if let Some(wv) = app.get_webview(LIVE_BROWSER_LABEL) {
         if visible {
-            wv.show()
-                .map_err(|e| format!("Failed to show embedded browser: {e}"))?;
+            apply_native_visibility(&wv, true);
         } else {
-            wv.hide()
-                .map_err(|e| format!("Failed to hide embedded browser: {e}"))?;
+            park_webview_offscreen(&wv);
         }
     }
     Ok(())
@@ -466,8 +534,6 @@ pub fn hide_and_close_embedded_browser(
     state: &Arc<EmbeddedBrowserState>,
 ) -> Result<(), String> {
     state.record_closed();
-    if let Some(wv) = app.get_webview(LIVE_BROWSER_LABEL) {
-        let _ = wv.hide();
-    }
+    park_embedded_browser_if_present(app);
     Ok(())
 }

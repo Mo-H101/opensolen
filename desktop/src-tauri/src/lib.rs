@@ -38,7 +38,16 @@ use crate::updater::{current_update_capabilities, validate_updater_caller, Updat
 
 const TRAY_ID: &str = "opensolen-tray";
 const EVENT_STARTUP_STATUS: &str = "opensolen-startup-status";
+const EVENT_SERVICES_RESTARTED: &str = "opensolen-services-restarted";
 const MENU_TOGGLE: &str = "toggle";
+
+fn hide_embedded_browser_if_open(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Arc<live_browser::EmbeddedBrowserState>>() {
+        let _ = live_browser::hide_and_close_embedded_browser(app, state.inner());
+    } else {
+        live_browser::park_embedded_browser_if_present(app);
+    }
+}
 const MENU_OPEN_BROWSER: &str = "open_browser";
 const MENU_RESTART: &str = "restart_services";
 const MENU_AUTOSTART: &str = "autostart";
@@ -448,6 +457,7 @@ fn retry_services(app: AppHandle, supervisor: State<'_, Arc<ServiceSupervisor>>)
     if !sup.try_begin_restart() {
         return;
     }
+    hide_embedded_browser_if_open(&app);
     std::thread::spawn(move || {
         sup.restart_all();
         spawn_health_watcher(app, Arc::clone(&sup));
@@ -470,6 +480,7 @@ async fn restart_services(
     if !sup.try_begin_restart() {
         return Err("Services are already restarting. Please wait a moment.".to_string());
     }
+    hide_embedded_browser_if_open(&app);
 
     let sup_for_restart = Arc::clone(&sup);
     let restart_fut = tauri::async_runtime::spawn_blocking(move || {
@@ -485,12 +496,12 @@ async fn restart_services(
 
         // Wait up to 25s for the newly launched backend to pass HMAC health verification.
         let mut ready = false;
-        for _ in 0..50 {
+        for _ in 0..100 {
             if sup_for_restart.is_backend_ready_now() {
                 ready = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(250));
         }
         (ready, sup_for_restart.backend_url())
     });
@@ -512,10 +523,15 @@ async fn restart_services(
     };
 
     if backend_ready {
+        let _ = app.emit_to(
+            "main",
+            EVENT_SERVICES_RESTARTED,
+            serde_json::json!({ "backendUrl": backend_url }),
+        );
         let app_for_nav = app.clone();
         let url_for_nav = backend_url.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(200));
             navigate_main_to_backend(&app_for_nav, &url_for_nav);
         });
         Ok(RestartServicesResult {
@@ -717,7 +733,7 @@ async fn open_embedded_browser(
     height: f64,
 ) -> Result<live_browser::EmbeddedBrowserInfo, String> {
     live_browser::validate_embedded_browser_caller(window.label(), "open_embedded_browser")?;
-    let info = live_browser::open_or_update_embedded_browser(
+    let (info, open_gen) = live_browser::open_or_update_embedded_browser(
         &window,
         &app,
         &supervisor.opensolen_root(),
@@ -743,6 +759,10 @@ async fn open_embedded_browser(
                 "WARN: Embedded browser CDP endpoint http://127.0.0.1:{cdp_port}/json/version did not respond within 4s."
             ),
         );
+    }
+    // If close/hide happened while we waited for CDP readiness, immediately hide & park.
+    if !browser_state.is_session_gen_current(open_gen) {
+        live_browser::park_embedded_browser_if_present(&app);
     }
     Ok(info)
 }
@@ -996,6 +1016,7 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
                 if !sup.try_begin_restart() {
                     return;
                 }
+                hide_embedded_browser_if_open(app_handle);
                 let handle = app_handle.clone();
                 std::thread::spawn(move || {
                     struct TrayRestartGuard(Arc<ServiceSupervisor>);
@@ -1011,24 +1032,29 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
                         "Restart Services requested from system tray.",
                     );
                     sup.restart_all();
-                    // Wait up to 30s for backend HMAC health proof to succeed, then reload main window cleanly.
+                    // Wait up to 30s for backend HMAC health proof to succeed, then notify & reload main window cleanly.
                     let mut ready = false;
-                    for _ in 0..60 {
+                    for _ in 0..120 {
                         if sup.is_backend_ready_now() {
                             ready = true;
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(500));
+                        std::thread::sleep(Duration::from_millis(250));
                     }
                     if ready {
                         let backend_url = sup.backend_url();
                         append_desktop_log(
                             &sup.opensolen_root(),
                             &format!(
-                                "Tray Restart Services ready; reloading main window at {backend_url}"
+                                "Tray Restart Services ready; notifying and reloading main window at {backend_url}"
                             ),
                         );
-                        std::thread::sleep(Duration::from_millis(250));
+                        let _ = handle.emit_to(
+                            "main",
+                            EVENT_SERVICES_RESTARTED,
+                            serde_json::json!({ "backendUrl": backend_url }),
+                        );
+                        std::thread::sleep(Duration::from_millis(200));
                         navigate_main_to_backend(&handle, &backend_url);
                     } else {
                         append_desktop_log(
@@ -1056,6 +1082,7 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
             }
             MENU_OPEN_LOGS => open_folder_in_explorer(&supervisor.logs_dir()),
             MENU_QUIT => {
+                hide_embedded_browser_if_open(app_handle);
                 let sup = Arc::clone(&supervisor);
                 let handle = app_handle.clone();
                 std::thread::spawn(move || {
@@ -1134,6 +1161,13 @@ pub fn run() {
             close_embedded_browser,
             get_embedded_browser_cdp_info
         ])
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                hide_embedded_browser_if_open(webview.app_handle());
+            }
+        })
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;

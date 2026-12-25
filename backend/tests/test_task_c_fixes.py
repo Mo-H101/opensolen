@@ -363,6 +363,9 @@ async def test_run_fast_web_search_falls_back_to_direct_python_when_mcp_quaranti
 
     monkeypatch.setattr("app.services.research.mcp_manager.call_tool", fake_mcp_call)
     monkeypatch.setattr("app.services.research.direct_python_web_search", fake_direct_search)
+    async def fake_no_weather(_q: str, **_kwargs):
+        return None
+    monkeypatch.setattr("app.services.research.fetch_live_weather_source", fake_no_weather)
 
     sources, warnings = await run_fast_web_search("weather in Amsterdam")
     assert len(sources) == 1

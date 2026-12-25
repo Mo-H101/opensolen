@@ -58,6 +58,21 @@ export function normalizeBrowserUrlInput(raw: string): string {
   return `https://duckduckgo.com/?q=${encodeURIComponent(trimmed)}`;
 }
 
+function formatIpcError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) return err.message.trim();
+  if (typeof err === 'string' && err.trim()) return err.trim();
+  if (
+    err &&
+    typeof err === 'object' &&
+    'message' in err &&
+    typeof (err as { message?: unknown }).message === 'string'
+  ) {
+    const m = ((err as { message: string }).message || '').trim();
+    if (m) return m;
+  }
+  return fallback;
+}
+
 export interface LiveBrowserPaneProps {
   conversationId: string;
   initialState?: BrowserLiveState | null;
@@ -160,7 +175,7 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
     };
 
     const syncBounds = () => {
-      if (cancelled) return;
+      if (cancelled || isResizingRef.current || overlayObscuredRef.current) return;
       const r = getViewportRect();
       void setEmbeddedBrowserBounds(r.left, r.top, r.width, r.height).catch(() => {});
     };
@@ -205,8 +220,8 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
           void closeEmbeddedBrowser().catch(() => {});
           return;
         }
-        const msg =
-          err instanceof Error ? err.message : 'Failed to open native embedded browser';
+        const errMessage = formatIpcError(err, 'Unknown IPC error');
+        const msg = `Failed to open native embedded browser: ${errMessage}`;
         console.error('[LiveBrowserPane] openEmbeddedBrowser failed:', err);
         setNativeError(msg);
         setErrorBanner(msg);
@@ -256,7 +271,7 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
     // Intentionally mount/unmount per conversationId or explicit retry in native desktop mode
   }, [isNativeDesktop, conversationId, nativeRetryNonce]);
 
-  // Hide native child webview during split-pane resize drag and restore bounds + visibility on release
+  // Hide native child webview during split-pane resize drag and restore bounds + visibility after layout commits on release
   useEffect(() => {
     if (!isNativeDesktop) return;
     if (isResizing) {
@@ -264,22 +279,31 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
       void setEmbeddedBrowserVisible(false).catch(() => {});
       return;
     }
-    if (wasResizingRef.current) {
-      wasResizingRef.current = false;
-      const el = nativeViewportRef.current;
-      if (el) {
-        const rect = el.getBoundingClientRect();
-        void setEmbeddedBrowserBounds(
-          Math.max(0, Math.round(rect.left)),
-          Math.max(0, Math.round(rect.top)),
-          Math.max(320, Math.round(rect.width || 640)),
-          Math.max(240, Math.round(rect.height || 480))
-        ).catch(() => {});
-      }
-      if (!overlayObscuredRef.current) {
-        void setEmbeddedBrowserVisible(true).catch(() => {});
-      }
-    }
+    if (!wasResizingRef.current) return;
+    wasResizingRef.current = false;
+    let cancelled = false;
+    const rafId = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      void (async () => {
+        const el = nativeViewportRef.current;
+        if (el) {
+          const rect = el.getBoundingClientRect();
+          await setEmbeddedBrowserBounds(
+            Math.max(0, Math.round(rect.left)),
+            Math.max(0, Math.round(rect.top)),
+            Math.max(320, Math.round(rect.width || 640)),
+            Math.max(240, Math.round(rect.height || 480))
+          ).catch(() => {});
+        }
+        if (!cancelled && !overlayObscuredRef.current && !isResizingRef.current) {
+          await setEmbeddedBrowserVisible(true).catch(() => {});
+        }
+      })();
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+    };
   }, [isNativeDesktop, isResizing]);
 
   // Sync bounds on keyboard resize (ArrowLeft/ArrowRight/Home) or double-click reset
@@ -402,7 +426,8 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
           setErrorBanner(res.message);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Browser action failed';
+        const errMessage = formatIpcError(err, '');
+        const msg = errMessage ? `Browser action failed: ${errMessage}` : 'Browser action failed';
         setErrorBanner(msg);
         showAppToast(msg);
       } finally {

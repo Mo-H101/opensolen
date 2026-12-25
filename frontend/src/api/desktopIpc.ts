@@ -43,6 +43,7 @@ let _bootstrapState: DesktopBootstrapPayload | null = null;
 let _bootstrapPromise: Promise<DesktopBootstrapPayload | null> | null = null;
 let _exchangeDone = false;
 let _lastActiveWorkKey: string | null = null;
+let _lastBootstrapError: string | null = null;
 
 function getTauriInvoke(): (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>) | null {
   if (typeof window === 'undefined') {
@@ -76,6 +77,11 @@ export function isTauriDesktop(): boolean {
   return isTauriDesktopRuntime();
 }
 
+function extractPortLabel(apiBaseUrl: string): string {
+  const match = apiBaseUrl.match(/:(\d+)(?:\/|$)/);
+  return match ? ` on :${match[1]}` : '';
+}
+
 async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Promise<boolean> {
   if (_exchangeDone) return true;
   const base = state.apiBaseUrl.replace(/\/+$/, '');
@@ -90,8 +96,10 @@ async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Pro
     });
     if (res.ok) {
       _exchangeDone = true;
+      _lastBootstrapError = null;
       return true;
     }
+    _lastBootstrapError = `desktop-exchange HTTP ${res.status}`;
     console.warn(
       `[OpenSolen Desktop] desktop-exchange returned HTTP ${res.status}; falling back to IPC header auth.`
     );
@@ -99,6 +107,7 @@ async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Pro
   } catch (err) {
     // Non-fatal: subsequent API requests still carry the module-private IPC header
     const detail = err instanceof Error ? err.message : String(err);
+    _lastBootstrapError = `Backend unreachable${extractPortLabel(base)} (${detail})`;
     console.warn(`[OpenSolen Desktop] desktop-exchange request failed: ${detail}`);
     return false;
   }
@@ -136,6 +145,7 @@ export async function initDesktopBootstrap(): Promise<boolean> {
         typeof payload.ipcHeader !== 'string' ||
         !payload.ipcHeader.trim()
       ) {
+        _lastBootstrapError = 'get_desktop_bootstrap returned an incomplete payload';
         console.warn('[OpenSolen Desktop] get_desktop_bootstrap returned an incomplete payload.');
         return null;
       }
@@ -151,6 +161,7 @@ export async function initDesktopBootstrap(): Promise<boolean> {
       return normalized;
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
+      _lastBootstrapError = `get_desktop_bootstrap failed: ${detail}`;
       console.warn(`[OpenSolen Desktop] get_desktop_bootstrap IPC failed: ${detail}`);
       return null;
     } finally {
@@ -170,8 +181,48 @@ export async function reinitDesktopBootstrap(): Promise<boolean> {
   _bootstrapState = null;
   _bootstrapPromise = null;
   _exchangeDone = false;
+  _lastBootstrapError = null;
   const ok = await initDesktopBootstrap();
   return ok && _exchangeDone;
+}
+
+export function getLastDesktopBootstrapError(): string | null {
+  return _lastBootstrapError;
+}
+
+export interface StartupServiceStateSnapshot {
+  state: string;
+  detail: string;
+  port: number;
+  managed: boolean;
+}
+
+export interface StartupStatusSnapshot {
+  freellmapi: StartupServiceStateSnapshot;
+  backend: StartupServiceStateSnapshot;
+  backend_ready: boolean;
+  warning?: string | null;
+  error?: string | null;
+  opensolen_root?: string;
+  logs_dir?: string;
+}
+
+/** Query live backend/router process status from the Tauri ServiceSupervisor. */
+export async function getDesktopStartupStatus(): Promise<StartupStatusSnapshot | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke<StartupStatusSnapshot>('get_startup_status');
+  } catch {
+    return null;
+  }
+}
+
+/** Trigger the Tauri ServiceSupervisor to respawn failed or stopped services. */
+export async function retryDesktopServices(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('retry_services');
 }
 
 export function getDesktopApiBaseUrl(): string | null {
@@ -541,4 +592,5 @@ export function resetDesktopBootstrapForTests(): void {
   _bootstrapPromise = null;
   _exchangeDone = false;
   _lastActiveWorkKey = null;
+  _lastBootstrapError = null;
 }

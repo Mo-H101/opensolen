@@ -44,8 +44,12 @@ const MENU_TOGGLE: &str = "toggle";
 fn hide_embedded_browser_if_open(app: &AppHandle) {
     if let Some(state) = app.try_state::<Arc<live_browser::EmbeddedBrowserState>>() {
         let _ = live_browser::hide_and_close_embedded_browser(app, state.inner());
-    } else {
-        live_browser::park_embedded_browser_if_present(app);
+    }
+}
+
+fn hide_embedded_browser_on_reload(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Arc<live_browser::EmbeddedBrowserState>>() {
+        live_browser::hide_embedded_browser_for_reload(app, state.inner());
     }
 }
 const MENU_OPEN_BROWSER: &str = "open_browser";
@@ -452,17 +456,34 @@ async fn get_startup_status(
 }
 
 #[tauri::command]
-fn retry_services(app: AppHandle, supervisor: State<'_, Arc<ServiceSupervisor>>) {
+async fn retry_services(
+    app: AppHandle,
+    supervisor: State<'_, Arc<ServiceSupervisor>>,
+) -> Result<(), String> {
     let sup = Arc::clone(supervisor.inner());
     if !sup.try_begin_restart() {
-        return;
+        return Ok(());
     }
     hide_embedded_browser_if_open(&app);
-    std::thread::spawn(move || {
-        sup.restart_all();
-        spawn_health_watcher(app, Arc::clone(&sup));
+    let app_for_watcher = app.clone();
+    let sup_for_restart = Arc::clone(&sup);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        struct RetryGuard(Arc<ServiceSupervisor>);
+        impl Drop for RetryGuard {
+            fn drop(&mut self) {
+                self.0.finish_restart();
+            }
+        }
+        let _guard = RetryGuard(Arc::clone(&sup_for_restart));
+        sup_for_restart.restart_all();
+        spawn_health_watcher(app_for_watcher, Arc::clone(&sup_for_restart));
+    })
+    .await;
+    if let Err(err) = res {
         sup.finish_restart();
-    });
+        return Err(format!("Failed to retry services: {err}"));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -494,31 +515,51 @@ async fn restart_services(
 
         sup_for_restart.restart_all();
 
-        // Wait up to 25s for the newly launched backend to pass HMAC health verification.
+        // Wait up to 25s for the newly launched backend to pass HMAC health verification,
+        // aborting early if the backend process exits or fails to spawn.
         let mut ready = false;
+        let mut failure_reason: Option<String> = None;
         for _ in 0..100 {
             if sup_for_restart.is_backend_ready_now() {
                 ready = true;
                 break;
             }
+            let snap = sup_for_restart.snapshot();
+            if snap.backend.state == "failed" || snap.backend.state == "skipped" {
+                failure_reason = snap
+                    .error
+                    .or_else(|| Some(format!("Backend {}: {}", snap.backend.state, snap.backend.detail)));
+                break;
+            }
             std::thread::sleep(Duration::from_millis(250));
         }
-        (ready, sup_for_restart.backend_url())
+        if !ready {
+            let err_msg = failure_reason.clone().unwrap_or_else(|| {
+                format!(
+                    "Backend did not pass /api/health verification on 127.0.0.1:{} within 25s.",
+                    sup_for_restart.backend_port()
+                )
+            });
+            sup_for_restart.record_startup_error(err_msg.clone());
+            failure_reason = Some(err_msg);
+        }
+        (ready, sup_for_restart.backend_url(), failure_reason)
     });
 
     let timed_res = tokio::time::timeout(Duration::from_secs(35), restart_fut).await;
-    let (backend_ready, backend_url) = match timed_res {
-        Ok(Ok(pair)) => pair,
+    let (backend_ready, backend_url, failure_reason) = match timed_res {
+        Ok(Ok(triple)) => triple,
         Ok(Err(err)) => {
             sup.finish_restart();
-            return Err(format!("Failed to restart services: {err}"));
+            let msg = format!("Failed to restart services: {err}");
+            sup.record_startup_error(msg.clone());
+            return Err(msg);
         }
         Err(_) => {
             sup.finish_restart();
-            return Err(
-                "Restart timed out after 35 seconds. Open Logs Folder to inspect backend/router status."
-                    .to_string(),
-            );
+            let msg = "Restart timed out after 35 seconds. Open Logs Folder to inspect backend/router status.".to_string();
+            sup.record_startup_error(msg.clone());
+            return Err(msg);
         }
     };
 
@@ -545,7 +586,9 @@ async fn restart_services(
             restarted: true,
             backend_ready: false,
             backend_url,
-            message: "Services were restarted, but the backend is still starting up. Check logs if it does not reconnect shortly.".to_string(),
+            message: failure_reason.unwrap_or_else(|| {
+                "Services were restarted, but the backend is still starting up. Check logs if it does not reconnect shortly.".to_string()
+            }),
         })
     }
 }
@@ -760,9 +803,9 @@ async fn open_embedded_browser(
             ),
         );
     }
-    // If close/hide happened while we waited for CDP readiness, immediately hide & park.
+    // If close/hide happened while we waited for CDP readiness, immediately hide with zero bounds.
     if !browser_state.is_session_gen_current(open_gen) {
-        live_browser::park_embedded_browser_if_present(&app);
+        live_browser::hide_embedded_browser_if_present(&app, browser_state.inner());
     }
     Ok(info)
 }
@@ -771,13 +814,14 @@ async fn open_embedded_browser(
 fn set_embedded_browser_bounds(
     window: tauri::WebviewWindow,
     app: AppHandle,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
     x: f64,
     y: f64,
     width: f64,
     height: f64,
 ) -> Result<(), String> {
     live_browser::validate_embedded_browser_caller(window.label(), "set_embedded_browser_bounds")?;
-    live_browser::update_embedded_browser_bounds(&app, x, y, width, height)
+    live_browser::update_embedded_browser_bounds(&window, &app, browser_state.inner(), x, y, width, height)
 }
 
 #[tauri::command]
@@ -788,7 +832,7 @@ fn set_embedded_browser_visible(
     visible: bool,
 ) -> Result<(), String> {
     live_browser::validate_embedded_browser_caller(window.label(), "set_embedded_browser_visible")?;
-    live_browser::update_embedded_browser_visible(&app, browser_state.inner(), visible)
+    live_browser::update_embedded_browser_visible(&window, &app, browser_state.inner(), visible)
 }
 
 #[tauri::command]
@@ -806,10 +850,11 @@ fn embedded_browser_navigate(
 fn embedded_browser_nav_action(
     window: tauri::WebviewWindow,
     app: AppHandle,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
     action: String,
 ) -> Result<(), String> {
     live_browser::validate_embedded_browser_caller(window.label(), "embedded_browser_nav_action")?;
-    live_browser::run_embedded_browser_nav_action(&app, &action)
+    live_browser::run_embedded_browser_nav_action(&app, browser_state.inner(), &action)
 }
 
 #[tauri::command]
@@ -1032,11 +1077,19 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
                         "Restart Services requested from system tray.",
                     );
                     sup.restart_all();
-                    // Wait up to 30s for backend HMAC health proof to succeed, then notify & reload main window cleanly.
+                    // Wait up to 30s for backend HMAC health proof to succeed, aborting early on process crash.
                     let mut ready = false;
+                    let mut failure_reason: Option<String> = None;
                     for _ in 0..120 {
                         if sup.is_backend_ready_now() {
                             ready = true;
+                            break;
+                        }
+                        let snap = sup.snapshot();
+                        if snap.backend.state == "failed" || snap.backend.state == "skipped" {
+                            failure_reason = snap.error.or_else(|| {
+                                Some(format!("Backend {}: {}", snap.backend.state, snap.backend.detail))
+                            });
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(250));
@@ -1057,9 +1110,16 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
                         std::thread::sleep(Duration::from_millis(200));
                         navigate_main_to_backend(&handle, &backend_url);
                     } else {
+                        let err_msg = failure_reason.unwrap_or_else(|| {
+                            format!(
+                                "Tray Restart Services timed out waiting for backend /api/health on 127.0.0.1:{}.",
+                                sup.backend_port()
+                            )
+                        });
+                        sup.record_startup_error(err_msg.clone());
                         append_desktop_log(
                             &sup.opensolen_root(),
-                            "WARN: Tray Restart Services timed out waiting for backend HMAC health proof.",
+                            &format!("WARN: {err_msg}"),
                         );
                     }
                 });
@@ -1165,7 +1225,7 @@ pub fn run() {
             if webview.label() == "main"
                 && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
             {
-                hide_embedded_browser_if_open(webview.app_handle());
+                hide_embedded_browser_on_reload(webview.app_handle());
             }
         })
         .on_window_event(|window, event| {

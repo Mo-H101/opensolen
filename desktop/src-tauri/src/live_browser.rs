@@ -1,4 +1,4 @@
-//! Native Child WebView2 Live Browser Manager for OpenSolen Desktop (Task S).
+//! Native Child WebView2 Live Browser Manager for OpenSolen Desktop (Task S / Task X).
 //!
 //! Embeds a real, interactive Chromium/Edge WebView2 browser inside OpenSolen's
 //! resizable right-side split pane via Tauri v2 `Window::add_child` +
@@ -9,6 +9,16 @@
 //!   (`--remote-debugging-port=<port> --remote-debugging-address=127.0.0.1`)
 //!   so Playwright MCP can attach via `--cdp-endpoint` while the user interacts
 //!   directly with the same live browser.
+//!
+//! Lifecycle invariants (Task X):
+//! - Hiding or closing NEVER parks at negative coordinates (`-20000`) and NEVER
+//!   destroys the child WebView2 on normal close or `Ctrl+R`.
+//! - Instead, `hide_child_webview` zeroes the child `ICoreWebView2Controller`
+//!   bounds to `(0, 0, 0, 0)`, calls `SetIsVisible(false)`, and calls `webview.hide()`
+//!   (never touching `ParentWindow()`).
+//! - `close_embedded_browser` hides the child and navigates it to `about:blank`
+//!   while keeping it alive and reusable so reopening after close or `Ctrl+R`
+//!   never hits `WebviewAlreadyExists` or profile locks.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -24,9 +34,6 @@ pub const LIVE_BROWSER_LABEL: &str = "live-browser";
 pub const EVENT_BROWSER_NAVIGATED: &str = "opensolen-browser-navigated";
 pub const MIN_BROWSER_WIDTH: f64 = 320.0;
 pub const MIN_BROWSER_HEIGHT: f64 = 240.0;
-pub const OFFSCREEN_PARK_X: f64 = -20000.0;
-pub const OFFSCREEN_PARK_Y: f64 = -20000.0;
-pub const OFFSCREEN_PARK_SIZE: f64 = 1.0;
 
 /// Connection metadata for the active embedded child WebView2 browser.
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
@@ -45,13 +52,31 @@ pub struct BrowserNavigatedPayload {
     pub title: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct EmbeddedBrowserInner {
+    active_label: String,
+    label_gen: u64,
     cdp_port: Option<u16>,
     current_url: String,
     current_title: String,
     is_open: bool,
     is_visible: bool,
+    last_bounds: Option<(f64, f64, f64, f64)>,
+}
+
+impl Default for EmbeddedBrowserInner {
+    fn default() -> Self {
+        Self {
+            active_label: LIVE_BROWSER_LABEL.to_string(),
+            label_gen: 0,
+            cdp_port: None,
+            current_url: String::new(),
+            current_title: String::new(),
+            is_open: false,
+            is_visible: false,
+            last_bounds: None,
+        }
+    }
 }
 
 /// Managed Tauri state tracking the isolated child WebView2 browser & CDP port.
@@ -66,6 +91,35 @@ impl EmbeddedBrowserState {
         Self::default()
     }
 
+    pub fn active_label(&self) -> String {
+        self.inner
+            .lock()
+            .map(|g| g.active_label.clone())
+            .unwrap_or_else(|_| LIVE_BROWSER_LABEL.to_string())
+    }
+
+    pub fn cdp_port(&self) -> Option<u16> {
+        self.inner.lock().ok().and_then(|g| g.cdp_port)
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.inner.lock().map(|g| g.is_open).unwrap_or(false)
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.inner.lock().map(|g| g.is_visible).unwrap_or(false)
+    }
+
+    pub fn last_bounds(&self) -> Option<(f64, f64, f64, f64)> {
+        self.inner.lock().ok().and_then(|g| g.last_bounds)
+    }
+
+    pub fn record_bounds(&self, x: f64, y: f64, width: f64, height: f64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.last_bounds = Some((x, y, width, height));
+        }
+    }
+
     pub fn get_or_alloc_cdp_port(&self) -> Result<u16, String> {
         let mut guard = self
             .inner
@@ -77,6 +131,21 @@ impl EmbeddedBrowserState {
         let port = allocate_loopback_cdp_port()?;
         guard.cdp_port = Some(port);
         Ok(port)
+    }
+
+    /// Allocates a fresh unique label (`live-browser-{gen}`) and fresh CDP port when an
+    /// existing child WebView2 died and must be recreated cleanly.
+    pub fn rotate_label_and_cdp_port(&self) -> Result<(String, u16), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Embedded browser state lock poisoned.".to_string())?;
+        guard.label_gen += 1;
+        let next_label = format!("{LIVE_BROWSER_LABEL}-{}", guard.label_gen);
+        let next_port = allocate_loopback_cdp_port()?;
+        guard.active_label = next_label.clone();
+        guard.cdp_port = Some(next_port);
+        Ok((next_label, next_port))
     }
 
     pub fn get_info(&self) -> Option<EmbeddedBrowserInfo> {
@@ -144,11 +213,25 @@ impl EmbeddedBrowserState {
         }
     }
 
+    /// Marks the browser hidden during a `main` page reload (`Ctrl+R`) while keeping
+    /// the child WebView2 label and CDP port intact for seamless reuse on reopen.
+    pub fn record_hidden_for_reload(&self) {
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.is_visible = false;
+            guard.is_open = false;
+        }
+    }
+
+    /// Marks the browser closed while keeping the child WebView2 label and CDP port
+    /// alive and reusable (navigated to `about:blank` and zero-bounded).
     pub fn record_closed(&self) {
         self.session_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.inner.lock() {
             guard.is_visible = false;
             guard.is_open = false;
+            guard.current_url = "about:blank".to_string();
+            guard.current_title.clear();
         }
     }
 }
@@ -238,6 +321,25 @@ pub fn sanitize_bounds(
     (LogicalPosition::new(sx, sy), LogicalSize::new(sw, sh))
 }
 
+/// Converts logical CSS pixel bounds `(pos, size)` into physical pixel `(left, top, right, bottom)`
+/// coordinates for Win32 `ICoreWebView2Controller::SetBounds` at any DPI scaling (100%, 125%, 150%, etc.).
+pub fn logical_to_physical_rect(
+    pos: LogicalPosition<f64>,
+    size: LogicalSize<f64>,
+    scale_factor: f64,
+) -> (i32, i32, i32, i32) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let left = (pos.x * scale).round() as i32;
+    let top = (pos.y * scale).round() as i32;
+    let right = ((pos.x + size.width) * scale).round() as i32;
+    let bottom = ((pos.y + size.height) * scale).round() as i32;
+    (left, top, right, bottom)
+}
+
 fn make_logical_rect(pos: LogicalPosition<f64>, size: LogicalSize<f64>) -> Rect {
     Rect {
         position: pos.into(),
@@ -245,46 +347,85 @@ fn make_logical_rect(pos: LogicalPosition<f64>, size: LogicalSize<f64>) -> Rect 
     }
 }
 
-/// Returns off-screen park bounds `(-20000, -20000, 1x1)` used to ensure a hidden
-/// child WebView2 HWND can never visually paint or intercept pointer events.
-pub fn offscreen_park_bounds() -> (LogicalPosition<f64>, LogicalSize<f64>) {
-    (
-        LogicalPosition::new(OFFSCREEN_PARK_X, OFFSCREEN_PARK_Y),
-        LogicalSize::new(OFFSCREEN_PARK_SIZE, OFFSCREEN_PARK_SIZE),
-    )
-}
-
-fn offscreen_park_rect() -> Rect {
-    let (pos, size) = offscreen_park_bounds();
-    make_logical_rect(pos, size)
-}
-
-/// Forces both Tauri webview visibility and native Windows `ICoreWebView2Controller::SetIsVisible`.
-pub fn apply_native_visibility(webview: &tauri::Webview, visible: bool) {
-    if visible {
-        let _ = webview.show();
-    } else {
-        let _ = webview.hide();
-    }
+/// Guaranteed Windows child WebView2 hide on the UI thread:
+/// - Sets `ICoreWebView2Controller::SetIsVisible(false)`
+/// - Zeroes `ICoreWebView2Controller::SetBounds(RECT { 0, 0, 0, 0 })`
+/// - Calls `webview.hide()`
+///
+/// NEVER calls `ShowWindow(SW_HIDE)` on `controller.ParentWindow()` (that is the main window).
+pub fn hide_child_webview(webview: &tauri::Webview) {
     #[cfg(target_os = "windows")]
     {
+        use windows::Win32::Foundation::RECT;
         let _ = webview.with_webview(move |wv| unsafe {
-            let _ = wv.controller().SetIsVisible(visible);
+            let controller = wv.controller();
+            let _ = controller.SetIsVisible(false);
+            let _ = controller.SetBounds(RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            });
         });
     }
+    let _ = webview.hide();
 }
 
-/// Immediately hides and parks a child WebView2 off-screen.
-pub fn park_webview_offscreen(webview: &tauri::Webview) {
-    apply_native_visibility(webview, false);
-    let _ = webview.set_bounds(offscreen_park_rect());
-}
+/// Applies DPI-consistent logical + physical `ICoreWebView2Controller::SetBounds`
+/// and optionally shows the child WebView2 (`SetIsVisible(true)` + `webview.show()`).
+fn apply_child_bounds_and_visibility(
+    parent_window: Option<&tauri::WebviewWindow>,
+    webview: &tauri::Webview,
+    pos: LogicalPosition<f64>,
+    size: LogicalSize<f64>,
+    show: bool,
+) -> Result<(), String> {
+    webview
+        .set_bounds(make_logical_rect(pos, size))
+        .map_err(|e| format!("Failed to update embedded browser bounds: {e}"))?;
 
-/// Hides and parks the embedded `live-browser` child WebView2 if it exists.
-pub fn park_embedded_browser_if_present(app: &AppHandle) {
-    if let Some(wv) = app.get_webview(LIVE_BROWSER_LABEL) {
-        park_webview_offscreen(&wv);
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::RECT;
+        let scale = parent_window
+            .and_then(|w| w.scale_factor().ok())
+            .unwrap_or(1.0);
+        let (left, top, right, bottom) = logical_to_physical_rect(pos, size, scale);
+        let _ = webview.with_webview(move |wv| unsafe {
+            let controller = wv.controller();
+            let _ = controller.SetBounds(RECT {
+                left,
+                top,
+                right,
+                bottom,
+            });
+            if show {
+                let _ = controller.SetIsVisible(true);
+            }
+        });
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = parent_window;
+
+    if show {
+        let _ = webview.show();
+    }
+    Ok(())
+}
+
+/// Hides the active embedded child WebView2 if it exists (without destroying it).
+pub fn hide_embedded_browser_if_present(app: &AppHandle, state: &Arc<EmbeddedBrowserState>) {
+    let label = state.active_label();
+    if let Some(wv) = app.get_webview(&label) {
+        hide_child_webview(&wv);
+    }
+}
+
+/// Hides the embedded child WebView2 on `"main"` page reload (`Ctrl+R`) without
+/// destroying it or permanently invalidating subsequent `open_embedded_browser` calls.
+pub fn hide_embedded_browser_for_reload(app: &AppHandle, state: &Arc<EmbeddedBrowserState>) {
+    state.record_hidden_for_reload();
+    hide_embedded_browser_if_present(app, state);
 }
 
 /// Probes `http://127.0.0.1:<port>/json/version` once to check if WebView2's CDP server is listening.
@@ -329,7 +470,10 @@ pub fn wait_for_cdp_endpoint_ready(port: u16, timeout: Duration) -> bool {
     }
 }
 
-fn resolve_browser_profile_dir(app: &AppHandle, fallback_root: &std::path::Path) -> Result<PathBuf, String> {
+fn resolve_browser_profile_dir(
+    app: &AppHandle,
+    fallback_root: &std::path::Path,
+) -> Result<PathBuf, String> {
     let base = app
         .path()
         .app_data_dir()
@@ -353,7 +497,7 @@ fn emit_browser_navigated(app: &AppHandle, payload: &BrowserNavigatedPayload) {
     let _ = app.emit_to("main", EVENT_BROWSER_NAVIGATED, payload);
 }
 
-/// Opens (or updates & shows) the isolated `"live-browser"` child WebView2 inside `"main"`.
+/// Opens (or reuses, updates bounds & shows) the isolated child WebView2 inside `"main"`.
 pub fn open_or_update_embedded_browser(
     window: &tauri::WebviewWindow,
     app: &AppHandle,
@@ -371,32 +515,45 @@ pub fn open_or_update_embedded_browser(
         validate_embedded_browser_url(raw_url)?
     };
     let (pos, size) = sanitize_bounds(x, y, width, height);
-    let rect = make_logical_rect(pos, size);
-    let cdp_port = state.get_or_alloc_cdp_port()?;
+    state.record_bounds(pos.x, pos.y, size.width, size.height);
+    let mut cdp_port = state.get_or_alloc_cdp_port()?;
+    let mut active_label = state.active_label();
     let open_gen = state.bump_session_gen();
 
-    if let Some(existing) = app.get_webview(LIVE_BROWSER_LABEL) {
-        let _ = existing.set_bounds(rect);
-        apply_native_visibility(&existing, true);
-        if !raw_url.trim().is_empty() {
-            let should_nav = existing
-                .url()
-                .ok()
-                .map(|cur| cur.as_str() != target_url.as_str())
-                .unwrap_or(true);
-            if should_nav {
-                let _ = existing.navigate(target_url.clone());
+    if let Some(existing) = app.get_webview(&active_label) {
+        // Reuse existing child webview without calling add_child again!
+        let bounds_ok =
+            apply_child_bounds_and_visibility(Some(window), &existing, pos, size, true).is_ok();
+        let url_ok = existing.url().is_ok();
+        let cdp_alive = is_cdp_endpoint_ready(cdp_port);
+
+        if bounds_ok && url_ok && (cdp_alive || existing.navigate(target_url.clone()).is_ok()) {
+            if !raw_url.trim().is_empty() {
+                let should_nav = existing
+                    .url()
+                    .ok()
+                    .map(|cur| cur.as_str() != target_url.as_str())
+                    .unwrap_or(true);
+                if should_nav {
+                    let _ = existing.navigate(target_url.clone());
+                }
             }
+            state.record_opened(cdp_port, target_url.to_string());
+            return Ok((
+                EmbeddedBrowserInfo {
+                    cdp_port,
+                    cdp_url: format!("http://127.0.0.1:{cdp_port}"),
+                    url: target_url.to_string(),
+                },
+                open_gen,
+            ));
         }
-        state.record_opened(cdp_port, target_url.to_string());
-        return Ok((
-            EmbeddedBrowserInfo {
-                cdp_port,
-                cdp_url: format!("http://127.0.0.1:{cdp_port}"),
-                url: target_url.to_string(),
-            },
-            open_gen,
-        ));
+
+        // Child webview somehow died: destroy cleanly and recreate with a fresh unique label & CDP port.
+        let _ = existing.close();
+        let (next_label, next_port) = state.rotate_label_and_cdp_port()?;
+        active_label = next_label;
+        cdp_port = next_port;
     }
 
     let profile_dir = resolve_browser_profile_dir(app, fallback_root)?;
@@ -411,29 +568,31 @@ pub fn open_or_update_embedded_browser(
     let app_for_title = app.clone();
     let state_for_title = Arc::clone(state);
 
-    let builder = WebviewBuilder::new(LIVE_BROWSER_LABEL, WebviewUrl::External(target_url.clone()))
+    let builder = WebviewBuilder::new(active_label, WebviewUrl::External(target_url.clone()))
         .data_directory(profile_dir)
         .additional_browser_args(&cdp_args)
         .on_navigation(move |nav_url| {
             let allowed = matches!(nav_url.scheme(), "http" | "https")
                 || nav_url.as_str().eq_ignore_ascii_case("about:blank");
-            if allowed {
+            if allowed && state_for_nav.is_open() {
                 let payload = state_for_nav.record_navigated(nav_url.to_string(), None);
                 emit_browser_navigated(&app_for_nav, &payload);
             }
             allowed
         })
         .on_page_load(move |_wv, load_payload| {
-            if matches!(load_payload.event(), PageLoadEvent::Finished) {
+            if matches!(load_payload.event(), PageLoadEvent::Finished) && state_for_load.is_open() {
                 let payload =
                     state_for_load.record_navigated(load_payload.url().to_string(), None);
                 emit_browser_navigated(&app_for_load, &payload);
             }
         })
         .on_document_title_changed(move |wv, title| {
-            let cur_url = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
-            let payload = state_for_title.record_navigated(cur_url, Some(title));
-            emit_browser_navigated(&app_for_title, &payload);
+            if state_for_title.is_open() {
+                let cur_url = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
+                let payload = state_for_title.record_navigated(cur_url, Some(title));
+                emit_browser_navigated(&app_for_title, &payload);
+            }
         });
 
     let parent_window = app
@@ -444,9 +603,8 @@ pub fn open_or_update_embedded_browser(
         .add_child(builder, pos, size)
         .map_err(|e| format!("Failed to create embedded live-browser child webview: {e}"))?;
 
-    // Explicitly apply bounds and show after creation so WebView2 never starts hidden or 0x0.
-    let _ = child_wv.set_bounds(rect);
-    apply_native_visibility(&child_wv, true);
+    // Explicitly apply DPI-consistent bounds and show after creation so WebView2 never starts hidden or 0x0.
+    let _ = apply_child_bounds_and_visibility(Some(window), &child_wv, pos, size, true);
 
     state.record_opened(cdp_port, target_url.to_string());
     Ok((
@@ -460,31 +618,51 @@ pub fn open_or_update_embedded_browser(
 }
 
 pub fn update_embedded_browser_bounds(
+    window: &tauri::WebviewWindow,
     app: &AppHandle,
+    state: &Arc<EmbeddedBrowserState>,
     x: f64,
     y: f64,
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    if let Some(wv) = app.get_webview(LIVE_BROWSER_LABEL) {
-        let (pos, size) = sanitize_bounds(x, y, width, height);
-        wv.set_bounds(make_logical_rect(pos, size))
-            .map_err(|e| format!("Failed to update embedded browser bounds: {e}"))?;
+    let (pos, size) = sanitize_bounds(x, y, width, height);
+    state.record_bounds(pos.x, pos.y, size.width, size.height);
+    // Do not un-zero a hidden child WebView2 while dragging a resizer or showing a modal overlay.
+    if !state.is_visible() {
+        return Ok(());
+    }
+    let label = state.active_label();
+    if let Some(wv) = app.get_webview(&label) {
+        apply_child_bounds_and_visibility(Some(window), &wv, pos, size, false)?;
     }
     Ok(())
 }
 
 pub fn update_embedded_browser_visible(
+    window: &tauri::WebviewWindow,
     app: &AppHandle,
     state: &Arc<EmbeddedBrowserState>,
     visible: bool,
 ) -> Result<(), String> {
     state.record_visible(visible);
-    if let Some(wv) = app.get_webview(LIVE_BROWSER_LABEL) {
+    let label = state.active_label();
+    if let Some(wv) = app.get_webview(&label) {
         if visible {
-            apply_native_visibility(&wv, true);
+            if let Some((bx, by, bw, bh)) = state.last_bounds() {
+                let (pos, size) = sanitize_bounds(bx, by, bw, bh);
+                let _ = apply_child_bounds_and_visibility(Some(window), &wv, pos, size, true);
+            } else {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = wv.with_webview(move |child| unsafe {
+                        let _ = child.controller().SetIsVisible(true);
+                    });
+                }
+                let _ = wv.show();
+            }
         } else {
-            park_webview_offscreen(&wv);
+            hide_child_webview(&wv);
         }
     }
     Ok(())
@@ -497,7 +675,8 @@ pub fn navigate_embedded_browser(
 ) -> Result<EmbeddedBrowserInfo, String> {
     let parsed = validate_embedded_browser_url(raw_url)?;
     let cdp_port = state.get_or_alloc_cdp_port()?;
-    if let Some(wv) = app.get_webview(LIVE_BROWSER_LABEL) {
+    let label = state.active_label();
+    if let Some(wv) = app.get_webview(&label) {
         wv.navigate(parsed.clone())
             .map_err(|e| format!("Failed to navigate embedded browser: {e}"))?;
     }
@@ -510,9 +689,14 @@ pub fn navigate_embedded_browser(
     })
 }
 
-pub fn run_embedded_browser_nav_action(app: &AppHandle, action: &str) -> Result<(), String> {
+pub fn run_embedded_browser_nav_action(
+    app: &AppHandle,
+    state: &Arc<EmbeddedBrowserState>,
+    action: &str,
+) -> Result<(), String> {
     let validated = validate_nav_action(action)?;
-    if let Some(wv) = app.get_webview(LIVE_BROWSER_LABEL) {
+    let label = state.active_label();
+    if let Some(wv) = app.get_webview(&label) {
         match validated {
             "back" => wv
                 .eval("window.history.back()")
@@ -529,11 +713,19 @@ pub fn run_embedded_browser_nav_action(app: &AppHandle, action: &str) -> Result<
     Ok(())
 }
 
+/// Hides the child WebView2 (zero-bounds + `SetIsVisible(false)` + `hide()`) and navigates it
+/// to `about:blank` while keeping the child WebView2 alive and reusable.
 pub fn hide_and_close_embedded_browser(
     app: &AppHandle,
     state: &Arc<EmbeddedBrowserState>,
 ) -> Result<(), String> {
     state.record_closed();
-    park_embedded_browser_if_present(app);
+    let label = state.active_label();
+    if let Some(wv) = app.get_webview(&label) {
+        hide_child_webview(&wv);
+        if let Ok(blank) = Url::parse("about:blank") {
+            let _ = wv.navigate(blank);
+        }
+    }
     Ok(())
 }

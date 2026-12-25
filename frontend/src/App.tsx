@@ -78,12 +78,15 @@ import { Upload } from 'lucide-react';
 import {
   closeEmbeddedBrowser,
   exportHtmlToDesktopPdf,
+  getDesktopStartupStatus,
+  getLastDesktopBootstrapError,
   initDesktopBootstrap,
   isTauriDesktop,
   isTauriDesktopRuntime,
   listenDesktopServicesRestarted,
   pickDesktopWorkspaceFolder,
   reinitDesktopBootstrap,
+  retryDesktopServices,
   setEmbeddedBrowserVisible,
   syncDesktopActiveWork,
 } from './api/desktopIpc';
@@ -237,9 +240,12 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [reconnectingDesktop, setReconnectingDesktop] = useState(false);
   const [desktopReconnectFailed, setDesktopReconnectFailed] = useState(false);
+  const [desktopReconnectError, setDesktopReconnectError] = useState<string | null>(null);
   const [authRevision, setAuthRevision] = useState(0);
   const desktopReauthInFlightRef = useRef<Promise<boolean> | null>(null);
-  const retryDesktopReauthRef = useRef<(() => Promise<boolean>) | null>(null);
+  const retryDesktopReauthRef = useRef<
+    ((options?: { triggerRecovery?: boolean }) => Promise<boolean>) | null
+  >(null);
 
   // Core navigation & layout state
   const [conversations, setConversations] = useState<UIConversation[]>([]);
@@ -349,6 +355,17 @@ export default function App() {
     loadStoredRightPaneWidth()
   );
   const [isResizingRightPane, setIsResizingRightPane] = useState(false);
+  const [isDesktopSplitViewport, setIsDesktopSplitViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+
+  useEffect(() => {
+    const handleViewportResize = () => {
+      setIsDesktopSplitViewport(window.innerWidth >= 1024);
+    };
+    window.addEventListener('resize', handleViewportResize);
+    return () => window.removeEventListener('resize', handleViewportResize);
+  }, []);
 
   const handleChangeRightPaneWidth = useCallback((nextPct: number) => {
     const clamped = clampRightPaneWidth(nextPct);
@@ -659,7 +676,9 @@ export default function App() {
     let cancelled = false;
     let unlistenServicesRestarted: (() => void) | null = null;
 
-    const attemptDesktopAutoReauth = async (): Promise<boolean> => {
+    const attemptDesktopAutoReauth = async (
+      options?: { triggerRecovery?: boolean }
+    ): Promise<boolean> => {
       if (!isTauriDesktop()) return false;
       if (desktopReauthInFlightRef.current) {
         return desktopReauthInFlightRef.current;
@@ -667,13 +686,43 @@ export default function App() {
       const run = (async () => {
         if (!cancelled) {
           setDesktopReconnectFailed(false);
+          setDesktopReconnectError(null);
           setReconnectingDesktop(true);
         }
+        let lastDiagnostic: string | null = null;
+
+        if (options?.triggerRecovery) {
+          try {
+            const startupSnap = await getDesktopStartupStatus();
+            const backendState = startupSnap?.backend?.state;
+            const needsRespawn =
+              !startupSnap ||
+              !startupSnap.backend_ready ||
+              backendState === 'failed' ||
+              backendState === 'skipped' ||
+              backendState === 'stopped' ||
+              backendState === 'not_started';
+            if (needsRespawn) {
+              if (startupSnap?.error) {
+                lastDiagnostic = `StartupStatus: ${backendState || 'failed'} (${startupSnap.error})`;
+              }
+              await retryDesktopServices();
+            }
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            lastDiagnostic = `retry_services failed: ${detail}`;
+          }
+        }
+
         const deadline = Date.now() + 30_000;
         let delayMs = 250;
         while (!cancelled && Date.now() < deadline) {
           try {
-            await reinitDesktopBootstrap();
+            const bootOk = await reinitDesktopBootstrap();
+            const bootErr = getLastDesktopBootstrapError();
+            if (bootErr) {
+              lastDiagnostic = bootErr;
+            }
             const status = await fetchAuthStatus();
             if (status.authenticated || !status.auth_enabled) {
               if (!cancelled) {
@@ -681,21 +730,41 @@ export default function App() {
                 setAuthChecked(true);
                 setReconnectingDesktop(false);
                 setDesktopReconnectFailed(false);
+                setDesktopReconnectError(null);
                 setAuthRevision((r) => r + 1);
               }
               return true;
             }
-          } catch {
-            // Backend may still be booting right after Restart Services
+            if (!bootOk && !lastDiagnostic) {
+              lastDiagnostic = 'auth/status returned authenticated: false';
+            }
+          } catch (err) {
+            const bootErr = getLastDesktopBootstrapError();
+            const detail = err instanceof Error ? err.message : String(err);
+            lastDiagnostic = bootErr || detail || 'Backend unreachable';
           }
           const remaining = deadline - Date.now();
           if (remaining <= 0) break;
           await new Promise((resolve) => window.setTimeout(resolve, Math.min(delayMs, remaining)));
           delayMs = Math.min(delayMs + 250, 1000);
         }
+
+        try {
+          const finalSnap = await getDesktopStartupStatus();
+          if (finalSnap && (!finalSnap.backend_ready || finalSnap.error || finalSnap.backend?.state === 'failed')) {
+            const stateLabel = finalSnap.backend?.state || 'failed';
+            const detail = finalSnap.error || finalSnap.backend?.detail || `port :${finalSnap.backend?.port ?? 8080} not ready`;
+            lastDiagnostic = `StartupStatus: ${stateLabel} (${detail})`;
+          }
+        } catch {
+          // Keep existing diagnostic
+        }
+
+        desktopReauthInFlightRef.current = null;
         if (!cancelled) {
           setReconnectingDesktop(false);
           setDesktopReconnectFailed(true);
+          setDesktopReconnectError(lastDiagnostic || 'Backend unreachable');
           setAuthChecked(true);
         }
         return false;
@@ -704,7 +773,9 @@ export default function App() {
       try {
         return await run;
       } finally {
-        desktopReauthInFlightRef.current = null;
+        if (desktopReauthInFlightRef.current === run) {
+          desktopReauthInFlightRef.current = null;
+        }
       }
     };
     retryDesktopReauthRef.current = attemptDesktopAutoReauth;
@@ -831,7 +902,7 @@ export default function App() {
 
   // Load initial data once authenticated
   useEffect(() => {
-    if (!authChecked || isLocked) return;
+    if (!authChecked || isLocked || reconnectingDesktop || desktopReconnectFailed) return;
     let cancelled = false;
     const loadInitial = async () => {
       await refreshModels(false);
@@ -993,7 +1064,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [authChecked, isLocked, authRevision, showToast]);
+  }, [authChecked, isLocked, reconnectingDesktop, desktopReconnectFailed, authRevision, showToast]);
 
   // Poll packs only while 1+ pack has an active background download
   const hasActivePackDownload = useMemo(
@@ -1224,14 +1295,8 @@ export default function App() {
     if (!isTauriDesktop()) return;
     if (!activeLiveBrowser) {
       void setEmbeddedBrowserVisible(false).catch(() => {});
-      return;
     }
-    if (isResizingRightPane) {
-      void setEmbeddedBrowserVisible(false).catch(() => {});
-      return;
-    }
-    void setEmbeddedBrowserVisible(!embeddedBrowserObscured).catch(() => {});
-  }, [activeLiveBrowser, embeddedBrowserObscured, isResizingRightPane]);
+  }, [activeLiveBrowser]);
 
   const focusComposerIfSafe = useCallback(() => {
     if (
@@ -2448,16 +2513,24 @@ export default function App() {
         }`}
       >
         <OpenSolenLogo size={40} variant="color" idPrefix="desktop-reconnect-failed" />
-        <div className="space-y-1 max-w-sm">
+        <div className="space-y-1.5 max-w-md">
           <h1 className="text-base font-semibold">Could not reconnect to OpenSolen backend</h1>
           <p className="text-xs text-[var(--text-secondary)]">
             OpenSolen services are taking longer than expected to respond. Make sure background services are running, then try again.
           </p>
+          {desktopReconnectError && (
+            <p
+              data-testid="desktop-reconnect-diagnostic"
+              className="font-mono text-[11px] text-[var(--text-muted)] break-words pt-1"
+            >
+              {desktopReconnectError}
+            </p>
+          )}
         </div>
         <button
           type="button"
           data-testid="desktop-retry-connection-btn"
-          onClick={() => void retryDesktopReauthRef.current?.()}
+          onClick={() => void retryDesktopReauthRef.current?.({ triggerRecovery: true })}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
         >
           Retry Connection
@@ -3002,8 +3075,17 @@ export default function App() {
           />
           <div
             data-testid="right-pane-container"
-            style={{ '--right-pane-width': `${rightPaneWidthPct}%` } as React.CSSProperties}
-            className={`fixed inset-0 z-40 lg:static lg:z-auto w-full lg:w-[var(--right-pane-width)] shrink-0 h-full min-w-0 flex flex-col ${
+            style={
+              isDesktopSplitViewport
+                ? ({
+                    width: `${rightPaneWidthPct}%`,
+                    '--right-pane-width': `${rightPaneWidthPct}%`,
+                  } as React.CSSProperties)
+                : undefined
+            }
+            className={`fixed inset-0 z-40 lg:static lg:z-auto ${
+              isDesktopSplitViewport ? '' : 'w-full'
+            } shrink-0 h-full min-w-0 flex flex-col ${
               isResizingRightPane ? 'pointer-events-none' : ''
             }`}
           >

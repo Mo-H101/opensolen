@@ -611,7 +611,7 @@ fn embedded_browser_clamps_non_zero_minimum_bounds() {
 }
 
 #[test]
-fn restart_services_rotates_ipc_token_cleanly_for_desktop_bootstrap() {
+fn restart_services_rotates_ipc_token_cleanly_for_desktop_bootstrap_and_backend_env() {
     let temp_root = std::env::temp_dir().join(format!(
         "opensolen-restart-token-test-{}",
         std::process::id()
@@ -632,42 +632,117 @@ fn restart_services_rotates_ipc_token_cleanly_for_desktop_bootstrap() {
     assert_eq!(after.ipc_token, rotated_ipc);
     assert_ne!(after.ipc_token, before.ipc_token);
 
+    // prepare_startup_specs() must rotate to a fresh non-empty ipc_token matching both
+    // desktop_bootstrap() and OPENSOLEN_IPC_TOKEN in the spawned backend's env.
+    let specs = supervisor.prepare_startup_specs();
+    let bootstrap_after_prep = supervisor.desktop_bootstrap();
+    assert_eq!(bootstrap_after_prep.ipc_token.len(), 43);
+    assert_ne!(bootstrap_after_prep.ipc_token, rotated_ipc);
+
+    let backend_spec = specs
+        .iter()
+        .find(|s| s.kind == crate::services::ServiceKind::Backend)
+        .expect("backend spec must exist");
+    let injected_ipc = backend_spec
+        .env
+        .iter()
+        .find(|(k, _)| k == "OPENSOLEN_IPC_TOKEN")
+        .map(|(_, v)| v.as_str())
+        .expect("OPENSOLEN_IPC_TOKEN must be injected into backend env");
+    assert_eq!(injected_ipc, bootstrap_after_prep.ipc_token);
+
+    // wait_for_port_free must return false while bound and true immediately after release.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral test port");
+    let port = listener.local_addr().unwrap().port();
+    assert!(
+        !crate::services::wait_for_port_free(
+            port,
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_millis(30),
+        ),
+        "wait_for_port_free must return false while port is still listening"
+    );
+    drop(listener);
+    assert!(
+        crate::services::wait_for_port_free(
+            port,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(25),
+        ),
+        "wait_for_port_free must return true once port is released"
+    );
+
     let _ = fs::remove_dir_all(&temp_root);
 }
 
 #[test]
-fn embedded_browser_session_gen_cancels_stale_opens_and_parks_offscreen() {
+fn embedded_browser_state_machine_reuses_child_across_close_and_reload_and_scales_dpi() {
     use crate::live_browser::{
-        offscreen_park_bounds, EmbeddedBrowserState, OFFSCREEN_PARK_SIZE, OFFSCREEN_PARK_X,
-        OFFSCREEN_PARK_Y,
+        logical_to_physical_rect, EmbeddedBrowserState, LIVE_BROWSER_LABEL,
     };
+    use tauri::{LogicalPosition, LogicalSize};
 
     let state = EmbeddedBrowserState::new();
-    let gen1 = state.bump_session_gen();
-    assert!(state.is_session_gen_current(gen1));
+    assert_eq!(state.active_label(), LIVE_BROWSER_LABEL);
 
-    // Closing while an async open is in flight bumps session_gen so stale open is cancelled
+    // 1. Initial open allocates CDP port, sets bounds, and marks open + visible
+    let port1 = state.get_or_alloc_cdp_port().expect("alloc cdp port");
+    let gen1 = state.bump_session_gen();
+    state.record_bounds(420.0, 96.0, 780.0, 640.0);
+    state.record_opened(port1, "https://example.com".to_string());
+    assert!(state.is_session_gen_current(gen1));
+    assert!(state.is_open());
+    assert!(state.is_visible());
+    assert_eq!(state.last_bounds(), Some((420.0, 96.0, 780.0, 640.0)));
+
+    // 2. Close hides and navigates to about:blank while keeping label & CDP port reusable
     state.record_closed();
     assert!(
         !state.is_session_gen_current(gen1),
         "record_closed() must invalidate any in-flight open_embedded_browser generation"
     );
+    assert!(!state.is_open());
+    assert!(!state.is_visible());
+    assert_eq!(state.active_label(), LIVE_BROWSER_LABEL);
+    assert_eq!(state.cdp_port(), Some(port1));
 
-    // Hiding (visible = false) also invalidates stale opens; showing does not invalidate current gen
+    // 3. Reopen after close reuses the same label & CDP port cleanly with a fresh session_gen
     let gen2 = state.bump_session_gen();
+    state.record_opened(port1, "https://duckduckgo.com".to_string());
     assert!(state.is_session_gen_current(gen2));
-    state.record_visible(true);
-    assert!(state.is_session_gen_current(gen2));
-    state.record_visible(false);
-    assert!(
-        !state.is_session_gen_current(gen2),
-        "record_visible(false) must invalidate stale open generation"
-    );
+    assert!(state.is_open());
+    assert!(state.is_visible());
 
-    // Off-screen park bounds must move child WebView2 completely off-screen at 1x1
-    let (park_pos, park_size) = offscreen_park_bounds();
-    assert_eq!(park_pos.x, OFFSCREEN_PARK_X);
-    assert_eq!(park_pos.y, OFFSCREEN_PARK_Y);
-    assert_eq!(park_size.width, OFFSCREEN_PARK_SIZE);
-    assert_eq!(park_size.height, OFFSCREEN_PARK_SIZE);
+    // 4. Ctrl+R reload hides without destroying child or breaking subsequent reopen
+    state.record_hidden_for_reload();
+    assert!(!state.is_session_gen_current(gen2));
+    assert!(!state.is_open());
+    assert!(!state.is_visible());
+    assert_eq!(state.active_label(), LIVE_BROWSER_LABEL);
+    assert_eq!(state.cdp_port(), Some(port1));
+
+    let gen3 = state.bump_session_gen();
+    state.record_opened(port1, "https://duckduckgo.com".to_string());
+    assert!(state.is_session_gen_current(gen3));
+    assert!(state.is_open());
+    assert!(state.is_visible());
+    assert_eq!(state.get_info().map(|i| i.cdp_port), Some(port1));
+
+    // 5. Hiding (visible = false) invalidates stale opens; showing does not
+    state.record_visible(true);
+    assert!(state.is_session_gen_current(gen3));
+    state.record_visible(false);
+    assert!(!state.is_session_gen_current(gen3));
+
+    // 6. Fallback label + CDP rotation produces unique label live-browser-1 when needed
+    let (next_label, next_port) = state.rotate_label_and_cdp_port().expect("rotate label");
+    assert_eq!(next_label, "live-browser-1");
+    assert!(next_port >= 1024);
+
+    // 7. DPI scaling conversion for Win32 ICoreWebView2Controller::SetBounds (100%, 125%, 150%)
+    let pos = LogicalPosition::new(400.0, 100.0);
+    let size = LogicalSize::new(600.0, 500.0);
+    assert_eq!(logical_to_physical_rect(pos, size, 1.0), (400, 100, 1000, 600));
+    assert_eq!(logical_to_physical_rect(pos, size, 1.25), (500, 125, 1250, 750));
+    assert_eq!(logical_to_physical_rect(pos, size, 1.5), (600, 150, 1500, 900));
 }

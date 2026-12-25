@@ -122,6 +122,7 @@ fn capabilities_bind_strictly_to_main_with_least_privilege() {
             "allow-get-update-capabilities",
             "allow-open-external-url",
             "allow-open-exported-file",
+            "allow-pick-workspace-folder",
         ] {
             assert!(
                 perms.contains(&required_perm),
@@ -203,6 +204,7 @@ fn build_rs_registers_app_manifest_commands_for_tauri_acl() {
         "get_update_capabilities",
         "open_external_url",
         "open_exported_file",
+        "pick_workspace_folder",
     ] {
         let quoted = format!("\"{cmd}\"");
         assert!(
@@ -504,4 +506,29 @@ fn restart_services_enforces_main_window_and_trusted_origin() {
     assert!(crate::validate_restart_services_caller("main", Some(&bundled), 8080).is_ok());
     assert!(crate::validate_restart_services_caller("pdf-export", Some(&loopback), 8080).is_err());
     assert!(crate::validate_restart_services_caller("main", Some(&untrusted), 8080).is_err());
+}
+
+#[test]
+fn main_window_disables_tauri_drag_drop_interception_for_html5_uploads() {
+    let conf_path = manifest_dir().join("tauri.conf.json");
+    let raw = fs::read_to_string(&conf_path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", conf_path.display()));
+    let json: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("Invalid JSON in tauri.conf.json: {e}"));
+    let windows = json
+        .get("app")
+        .and_then(|a| a.get("windows"))
+        .and_then(|w| w.as_array())
+        .expect("app.windows array must exist");
+    let main_win = windows
+        .iter()
+        .find(|w| w.get("label").and_then(|l| l.as_str()) == Some("main"))
+        .expect("main window must exist");
+    assert_eq!(
+        main_win.get("dragDropEnabled"),
+        Some(&Value::Bool(false)),
+        "main window must set dragDropEnabled: false so HTML5 drag-and-drop works in WebView2"
+    );
+    assert!(crate::validate_main_window_caller("main", "pick_workspace_folder").is_ok());
+    assert!(crate::validate_main_window_caller("popup", "pick_workspace_folder").is_err());
 }

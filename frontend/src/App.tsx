@@ -43,6 +43,7 @@ import {
   getConversationExportUrl,
   getNotebookExportUrl,
   getOnboardingStatus,
+  getSettings,
   linkKnowledgeSourceToNotebook,
   listPacks,
   listPersonas,
@@ -65,10 +66,12 @@ import {
   uploadKnowledgeFile,
   uploadNotebookKnowledgeFile,
 } from './api/opensolen';
+import { Upload } from 'lucide-react';
 import {
   exportHtmlToDesktopPdf,
   initDesktopBootstrap,
   isTauriDesktopRuntime,
+  pickDesktopWorkspaceFolder,
   syncDesktopActiveWork,
 } from './api/desktopIpc';
 import type { ArtifactPayload } from './components/ArtifactPreviewPane';
@@ -76,7 +79,7 @@ import { AuthLockScreen } from './components/AuthLockScreen';
 import { ChatHeader } from './components/ChatHeader';
 import { ChatTranscript } from './components/ChatTranscript';
 import { CommandPalette } from './components/CommandPalette';
-import { Composer } from './components/Composer';
+import { Composer, ComposerSurfaceMode } from './components/Composer';
 import { ConnectorsDrawer } from './components/ConnectorsDrawer';
 import { DashboardView } from './components/DashboardView';
 import {
@@ -123,6 +126,42 @@ const SettingsView = lazy(() => import('./components/SettingsView'));
 const MAX_IMAGES_PER_MESSAGE = 4;
 const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const RECENT_WORKSPACE_FOLDERS_STORAGE_KEY = 'opensolen.recent_workspace_folders';
+
+function mergeRecentWorkspaceFolders(existing: string[], activePath?: string, maxItems = 6): string[] {
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  const candidates = [activePath || '', ...existing];
+  for (const raw of candidates) {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(trimmed);
+    if (merged.length >= maxItems) break;
+  }
+  return merged;
+}
+
+function loadStoredRecentFolders(): string[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_WORKSPACE_FOLDERS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && Boolean(x.trim())) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredRecentFolders(folders: string[]): void {
+  try {
+    window.localStorage.setItem(RECENT_WORKSPACE_FOLDERS_STORAGE_KEY, JSON.stringify(folders.slice(0, 6)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export default function App() {
   const {
@@ -213,13 +252,14 @@ export default function App() {
 
   // Model, Mode, Agent & Escalate state (with sticky composer preferences)
   const stickyPrefs = useMemo(() => loadStickyComposerPrefs(), []);
-  const [models, setModels] = useState<ModelItem[]>([{ id: 'auto', owned_by: 'freellmapi' }]);
+  const [models, setModels] = useState<ModelItem[]>([{ id: 'auto', owned_by: 'Model Router' }]);
   const [selectedModelId, setSelectedModelId] = useState<string>(
     stickyPrefs.selectedModelId || 'auto'
   );
   const [routerOnline, setRouterOnline] = useState<boolean>(true);
   const [assistants, setAssistants] = useState<AssistantProfile[]>(DEFAULT_ASSISTANTS);
   const [selectedAssistant, setSelectedAssistant] = useState<string>('auto');
+  const [composerMode, setComposerMode] = useState<ComposerSurfaceMode>('chat');
   const [agentMode, setAgentMode] = useState(false);
   const [webSearch, setWebSearch] = useState<boolean>(Boolean(stickyPrefs.webSearch));
   const [deepResearch, setDeepResearch] = useState<boolean>(false);
@@ -228,6 +268,13 @@ export default function App() {
   const [input, setInput] = useState<string>(() => getDraftForConversation(null));
   const [showDashboard, setShowDashboard] = useState(false);
   const [loadingMoreMessages, setLoadingMoreMessages] = useState(false);
+  const [workspaceDir, setWorkspaceDir] = useState<string>('');
+  const [recentWorkspaceFolders, setRecentWorkspaceFolders] = useState<string[]>(() =>
+    loadStoredRecentFolders()
+  );
+  const [savingWorkspaceFolder, setSavingWorkspaceFolder] = useState(false);
+  const [isCanvasDraggingFiles, setIsCanvasDraggingFiles] = useState(false);
+  const canvasDragDepthRef = useRef(0);
 
   // Drawers & Workspace state
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
@@ -531,7 +578,7 @@ export default function App() {
           setModels(
             modelResp.models.length > 0
               ? modelResp.models
-              : [{ id: 'auto', owned_by: 'freellmapi' }]
+              : [{ id: 'auto', owned_by: 'Model Router' }]
           );
           setSelectedModelId((prev) => {
             if (prev && prev !== 'auto') return prev;
@@ -673,6 +720,21 @@ export default function App() {
       fetchTerminalStatus()
         .then((st) => {
           if (!cancelled && st) setTerminalStatus(st);
+        })
+        .catch(() => {});
+      getSettings()
+        .then((cfg) => {
+          if (cancelled || !cfg?.general) return;
+          const liveDir = (cfg.general.workspace_dir || '').trim();
+          const backendRecent = Array.isArray(cfg.general.recent_workspace_folders)
+            ? cfg.general.recent_workspace_folders
+            : [];
+          if (liveDir) setWorkspaceDir(liveDir);
+          setRecentWorkspaceFolders((prev) => {
+            const merged = mergeRecentWorkspaceFolders([...backendRecent, ...prev], liveDir);
+            saveStoredRecentFolders(merged);
+            return merged;
+          });
         })
         .catch(() => {});
     };
@@ -835,6 +897,16 @@ export default function App() {
 
   const handleToggleDeepResearch = useCallback(() => {
     setDeepResearch((prev) => !prev);
+  }, []);
+
+  const handleChangeComposerMode = useCallback((nextMode: ComposerSurfaceMode) => {
+    setComposerMode(nextMode);
+    if (nextMode === 'task') {
+      setAgentMode(true);
+      setDeepResearch(false);
+    } else {
+      setAgentMode(false);
+    }
   }, []);
 
   // Persist unsent composer drafts per conversation ID
@@ -1230,6 +1302,46 @@ export default function App() {
     }
   }, []);
 
+  const handleSelectWorkspaceFolder = useCallback(
+    async (nextPath: string) => {
+      const trimmed = nextPath.trim();
+      if (!trimmed) return;
+      setSavingWorkspaceFolder(true);
+      try {
+        const res = await patchSettings({ general: { workspace_dir: trimmed } });
+        const resolvedDir = (res.settings?.general?.workspace_dir || trimmed).trim();
+        const backendRecent = Array.isArray(res.settings?.general?.recent_workspace_folders)
+          ? res.settings.general.recent_workspace_folders
+          : [];
+        setWorkspaceDir(resolvedDir);
+        setRecentWorkspaceFolders((prev) => {
+          const merged = mergeRecentWorkspaceFolders([...backendRecent, ...prev], resolvedDir);
+          saveStoredRecentFolders(merged);
+          return merged;
+        });
+        await refreshToolServers();
+        const folderName = resolvedDir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || resolvedDir;
+        showToast(`Workspace folder set to ${folderName}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to update workspace folder');
+      } finally {
+        setSavingWorkspaceFolder(false);
+      }
+    },
+    [refreshToolServers, showToast]
+  );
+
+  const handlePickNativeWorkspaceFolder = useCallback(async (): Promise<boolean> => {
+    if (!isTauriDesktopRuntime()) {
+      return false;
+    }
+    const selected = await pickDesktopWorkspaceFolder();
+    if (selected) {
+      await handleSelectWorkspaceFolder(selected);
+    }
+    return true;
+  }, [handleSelectWorkspaceFolder]);
+
   const handleToggleToolServer = useCallback(
     async (serverId: string, enabled: boolean) => {
       try {
@@ -1614,6 +1726,48 @@ export default function App() {
     [refreshNotebooks, showToast]
   );
 
+  const handleCanvasDragEnter = useCallback((e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types || !Array.from(e.dataTransfer.types).includes('Files')) return;
+    e.preventDefault();
+    canvasDragDepthRef.current += 1;
+    setIsCanvasDraggingFiles(true);
+  }, []);
+
+  const handleCanvasDragOver = useCallback((e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types || !Array.from(e.dataTransfer.types).includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    setIsCanvasDraggingFiles(true);
+  }, []);
+
+  const handleCanvasDragLeave = useCallback((e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types || !Array.from(e.dataTransfer.types).includes('Files')) return;
+    canvasDragDepthRef.current = Math.max(0, canvasDragDepthRef.current - 1);
+    if (canvasDragDepthRef.current === 0) {
+      setIsCanvasDraggingFiles(false);
+    }
+  }, []);
+
+  const handleCanvasDrop = useCallback(
+    (e: React.DragEvent<HTMLElement>) => {
+      e.preventDefault();
+      canvasDragDepthRef.current = 0;
+      setIsCanvasDraggingFiles(false);
+      const rawFiles = e.dataTransfer?.files;
+      if (!rawFiles || rawFiles.length === 0) return;
+      const allFiles = Array.from(rawFiles);
+      const imageFiles = allFiles.filter((f) => ALLOWED_IMAGE_TYPES.has(f.type));
+      const docFiles = allFiles.filter((f) => !ALLOWED_IMAGE_TYPES.has(f.type));
+      if (imageFiles.length > 0) {
+        void handleUploadImages(imageFiles);
+      }
+      if (docFiles.length > 0) {
+        void handleUploadKnowledgeFiles(docFiles, false);
+      }
+    },
+    [handleUploadImages, handleUploadKnowledgeFiles]
+  );
+
   const filteredConvs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return conversations.filter((c) => {
@@ -1876,7 +2030,31 @@ export default function App() {
 
       {/* Main Chat Workspace + Optional Split-Pane Artifact Preview */}
       <div className="flex-1 flex min-w-0 h-full overflow-hidden">
-      <main className="relative flex-1 flex flex-col min-w-0 h-full">
+      <main
+        data-testid="chat-main-canvas"
+        onDragEnter={handleCanvasDragEnter}
+        onDragOver={handleCanvasDragOver}
+        onDragLeave={handleCanvasDragLeave}
+        onDrop={handleCanvasDrop}
+        className="relative flex-1 flex flex-col min-w-0 h-full"
+      >
+        {isCanvasDraggingFiles && (
+          <div
+            data-testid="canvas-drop-overlay"
+            className={`pointer-events-none absolute inset-3 z-40 rounded-3xl border-2 border-dashed flex flex-col items-center justify-center gap-3 backdrop-blur-md transition-opacity ${
+              isDark
+                ? 'border-[var(--accent-fill)] bg-[#0D0D11]/85 text-[var(--text-primary)]'
+                : 'border-[var(--accent-fill)] bg-white/88 text-[var(--text-primary)]'
+            }`}
+          >
+            <div className="w-12 h-12 rounded-2xl bg-[var(--accent-tint)] text-[var(--accent-text)] flex items-center justify-center shadow-sm">
+              <Upload className="w-6 h-6" />
+            </div>
+            <p className="text-sm font-medium">
+              Drop files or images to attach to {BRAND.display_name}
+            </p>
+          </div>
+        )}
         {isDark && (
           <div className="pointer-events-none absolute top-0 start-1/2 -translate-x-1/2 rtl:translate-x-1/2 w-[680px] h-[340px] bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.12),rgba(56,189,248,0.04)_45%,transparent_75%)]" />
         )}
@@ -1996,6 +2174,8 @@ export default function App() {
                   <h1 className="text-[26px] sm:text-[30px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
                     {currentNotebook
                       ? currentNotebook.name
+                      : composerMode === 'task'
+                      ? 'What can I tackle for you?'
                       : 'What can I help you with?'}
                   </h1>
                   {currentNotebook?.description && (
@@ -2007,6 +2187,13 @@ export default function App() {
 
                 <Composer
                   centered
+                  composerMode={composerMode}
+                  onChangeComposerMode={handleChangeComposerMode}
+                  workspaceDir={workspaceDir}
+                  recentWorkspaceFolders={recentWorkspaceFolders}
+                  onSelectWorkspaceFolder={handleSelectWorkspaceFolder}
+                  onPickNativeWorkspaceFolder={handlePickNativeWorkspaceFolder}
+                  savingWorkspaceFolder={savingWorkspaceFolder}
                   isDark={isDark}
                   input={input}
                   onInputChange={handleInputChange}
@@ -2054,16 +2241,57 @@ export default function App() {
                   onStop={() => void handleStopGenerating()}
                 />
 
+                {/* Gemini-style Chat | Task Pill Toggle */}
+                <div
+                  role="group"
+                  aria-label="Choose Chat or Task mode"
+                  data-testid="chat-task-toggle"
+                  className="inline-flex items-center p-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-l1)] shadow-sm"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={composerMode === 'chat'}
+                    onClick={() => handleChangeComposerMode('chat')}
+                    className={`px-4 py-1.5 rounded-full text-xs font-medium transition-all ${
+                      composerMode === 'chat'
+                        ? 'bg-[var(--bg-l3)] text-[var(--text-primary)] shadow-sm'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    Chat
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={composerMode === 'task'}
+                    onClick={() => handleChangeComposerMode('task')}
+                    className={`px-4 py-1.5 rounded-full text-xs font-medium transition-all ${
+                      composerMode === 'task'
+                        ? 'bg-[var(--accent-tint)] text-[var(--accent-text)] shadow-sm'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    Task
+                  </button>
+                </div>
+
                 <div
                   data-testid="empty-suggestion-chips"
                   className="flex flex-wrap items-center justify-center gap-2 pt-1"
                 >
-                  {[
-                    'Write & run a Python script',
-                    "Search the web for today's news",
-                    'Summarize a PDF document',
-                    'Plan a project architecture',
-                  ].map((promptText) => (
+                  {(composerMode === 'task'
+                    ? [
+                        'Audit files in this folder',
+                        'Organize and summarize project docs',
+                        'Find TODOs and create a checklist',
+                        'Generate a README for this workspace',
+                      ]
+                    : [
+                        'Write & run a Python script',
+                        "Search the web for today's news",
+                        'Summarize a PDF document',
+                        'Plan a project architecture',
+                      ]
+                  ).map((promptText) => (
                     <button
                       key={promptText}
                       type="button"
@@ -2123,6 +2351,13 @@ export default function App() {
 
             <div className="relative shrink-0 bg-gradient-to-t from-[var(--bg-l0)] via-[var(--bg-l0)] to-transparent pt-2">
               <Composer
+                composerMode={composerMode}
+                onChangeComposerMode={handleChangeComposerMode}
+                workspaceDir={workspaceDir}
+                recentWorkspaceFolders={recentWorkspaceFolders}
+                onSelectWorkspaceFolder={handleSelectWorkspaceFolder}
+                onPickNativeWorkspaceFolder={handlePickNativeWorkspaceFolder}
+                savingWorkspaceFolder={savingWorkspaceFolder}
                 isDark={isDark}
                 input={input}
                 onInputChange={handleInputChange}
@@ -2395,6 +2630,15 @@ export default function App() {
             onTerminalStatusChange={(st) => {
               setTerminalStatus(st);
               if (!st.recovery_required) setDismissedTerminalRecovery(false);
+            }}
+            onWorkspaceDirChanged={(nextDir, nextRecent) => {
+              if (nextDir) setWorkspaceDir(nextDir);
+              setRecentWorkspaceFolders((prev) => {
+                const merged = mergeRecentWorkspaceFolders([...(nextRecent || []), ...prev], nextDir);
+                saveStoredRecentFolders(merged);
+                return merged;
+              });
+              void refreshToolServers();
             }}
             onToast={showToast}
           />

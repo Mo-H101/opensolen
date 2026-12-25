@@ -371,6 +371,26 @@ export async function openDesktopExportedFile(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * Open the native Windows Select Folder dialog via Tauri's `pick_workspace_folder`
+ * command. Returns the selected folder path, or `null` if cancelled or running in browser mode.
+ */
+export async function pickDesktopWorkspaceFolder(): Promise<string | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    return null;
+  }
+  try {
+    const selected = await invoke<string | null>('pick_workspace_folder');
+    if (typeof selected === 'string' && selected.trim()) {
+      return selected.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** Test-only reset helper for Vitest isolation. */
 export function resetDesktopBootstrapForTests(): void {
   _bootstrapState = null;

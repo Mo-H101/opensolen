@@ -17,6 +17,7 @@ fn main() {
                 "get_update_capabilities",
                 "open_external_url",
                 "open_exported_file",
+                "pick_workspace_folder",
             ]),
         ),
     )

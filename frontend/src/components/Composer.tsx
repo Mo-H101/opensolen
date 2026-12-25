@@ -5,9 +5,10 @@ import {
   Brain,
   Check,
   ChevronDown,
-  Clock,
   FileText,
   Flame,
+  FolderOpen,
+  Globe,
   Image as ImageIcon,
   Loader2,
   Mic,
@@ -56,6 +57,15 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/gif',
 ]);
 
+function getFolderBasename(folderPath?: string): string {
+  const cleaned = (folderPath || '').trim().replace(/[\\/]+$/, '');
+  if (!cleaned) return 'Folder';
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || cleaned;
+}
+
+export type ComposerSurfaceMode = 'chat' | 'task';
+
 interface ComposerProps {
   isDark: boolean;
   input: string;
@@ -95,6 +105,13 @@ interface ComposerProps {
   selectedModelId?: string;
   onSelectModel?: (id: string) => void;
   centered?: boolean;
+  composerMode?: ComposerSurfaceMode;
+  onChangeComposerMode?: (mode: ComposerSurfaceMode) => void;
+  workspaceDir?: string;
+  recentWorkspaceFolders?: string[];
+  onSelectWorkspaceFolder?: (folderPath: string) => void | Promise<void>;
+  onPickNativeWorkspaceFolder?: () => Promise<boolean>;
+  savingWorkspaceFolder?: boolean;
   onSend: () => void;
   onStop: () => void;
   // M4.2: Live Starter Personas, Composer Footer Pill & Simplify Chat Controls
@@ -143,6 +160,13 @@ export const Composer: React.FC<ComposerProps> = ({
   onRemoveImage,
   selectedModelId,
   centered = false,
+  composerMode = 'chat',
+  onChangeComposerMode,
+  workspaceDir = '',
+  recentWorkspaceFolders = [],
+  onSelectWorkspaceFolder,
+  onPickNativeWorkspaceFolder,
+  savingWorkspaceFolder = false,
   onSend,
   onStop,
   personas = [],
@@ -156,6 +180,10 @@ export const Composer: React.FC<ComposerProps> = ({
   const [docsMenuOpen, setDocsMenuOpen] = useState(false);
   const [docsMenuQuery, setDocsMenuQuery] = useState('');
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [folderMenuOpen, setFolderMenuOpen] = useState(false);
+  const [folderQuery, setFolderQuery] = useState('');
+  const [showManualFolderInput, setShowManualFolderInput] = useState(false);
+  const [manualFolderDraft, setManualFolderDraft] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef(input);
@@ -229,6 +257,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const handleComposerDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    e.stopPropagation();
     setIsDraggingFiles(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       const allFiles = Array.from(e.dataTransfer.files);
@@ -268,6 +297,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const showBadges =
     attachedSourceIds.length > 0 ||
     searchAllDocs ||
+    webSearch ||
     deepThink ||
     agentMode ||
     deepResearch ||
@@ -284,6 +314,31 @@ export const Composer: React.FC<ComposerProps> = ({
         d.display_name.toLowerCase().includes(docsQ)
       )
     : knowledgeSources;
+
+  const normalizedFolders = React.useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const candidates = [workspaceDir, ...recentWorkspaceFolders];
+    for (const raw of candidates) {
+      const trimmed = (raw || '').trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push(trimmed);
+    }
+    return list;
+  }, [workspaceDir, recentWorkspaceFolders]);
+
+  const folderQ = folderQuery.trim().toLowerCase();
+  const filteredFolders = folderQ
+    ? normalizedFolders.filter(
+        (f) =>
+          f.toLowerCase().includes(folderQ) ||
+          getFolderBasename(f).toLowerCase().includes(folderQ)
+      )
+    : normalizedFolders;
+  const activeFolderLabel = getFolderBasename(workspaceDir);
 
   const activeModelLabel =
     !selectedModelId || selectedModelId === 'auto' ? 'Auto' : selectedModelId;
@@ -400,6 +455,31 @@ export const Composer: React.FC<ComposerProps> = ({
                   >
                     <X className="w-3 h-3" />
                   </button>
+                </div>
+              )}
+
+              {webSearch && (
+                <div
+                  data-testid="composer-web-search-chip"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
+                    isDark
+                      ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'
+                      : 'bg-sky-50 border-sky-200 text-sky-700'
+                  }`}
+                  title="Force Web Search: always runs live web search for this turn"
+                >
+                  <Globe className="w-3 h-3" />
+                  <span>Web Search</span>
+                  {onToggleWebSearch && (
+                    <button
+                      type="button"
+                      onClick={onToggleWebSearch}
+                      className="ms-0.5 opacity-60 hover:opacity-100"
+                      aria-label="Disable Web Search"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -687,7 +767,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 handleSendClick();
               }
             }}
-            placeholder="Ask OpenSolen"
+            placeholder={composerMode === 'task' ? 'Describe a task' : 'Ask OpenSolen'}
             className="composer-textarea w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-base sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] max-h-[180px]"
           />
 
@@ -696,7 +776,7 @@ export const Composer: React.FC<ComposerProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".pdf,.txt,.md"
+                accept=".pdf,.txt,.md,.docx,.csv,.json,.py,.ts,.tsx,.js,.jsx,.yaml,.yml,.toml"
                 multiple
                 aria-label="Upload document files"
                 tabIndex={-1}
@@ -927,6 +1007,61 @@ export const Composer: React.FC<ComposerProps> = ({
                             {agentMode && <Check className="w-3 h-3" />}
                           </span>
                         </button>
+
+                        {onToggleWebSearch && (
+                          <button
+                            type="button"
+                            data-testid="composer-force-web-search-option"
+                            onClick={onToggleWebSearch}
+                            aria-pressed={webSearch}
+                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-start transition-colors ${
+                              webSearch
+                                ? isDark
+                                  ? 'bg-sky-500/15 text-sky-200'
+                                  : 'bg-sky-50 text-sky-800'
+                                : isDark
+                                ? 'hover:bg-white/[0.06] text-zinc-200'
+                                : 'hover:bg-slate-100 text-slate-800'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0">
+                              <span
+                                className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                                  webSearch
+                                    ? isDark
+                                      ? 'bg-sky-500/20 text-sky-300'
+                                      : 'bg-sky-100 text-sky-700'
+                                    : isDark
+                                    ? 'bg-white/[0.05] text-zinc-400'
+                                    : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                <Globe className="w-3.5 h-3.5" />
+                              </span>
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium">Force Web Search</span>
+                                <span
+                                  className={`block text-[10px] ${
+                                    isDark ? 'text-zinc-500' : 'text-slate-500'
+                                  }`}
+                                >
+                                  Always search the web (auto-search is on by default)
+                                </span>
+                              </span>
+                            </span>
+                            <span
+                              className={`w-4 h-4 rounded-md flex items-center justify-center border shrink-0 ${
+                                webSearch
+                                  ? 'bg-sky-500 border-sky-400 text-white'
+                                  : isDark
+                                  ? 'border-white/20'
+                                  : 'border-slate-300'
+                              }`}
+                            >
+                              {webSearch && <Check className="w-3 h-3" />}
+                            </span>
+                          </button>
+                        )}
 
                         {onToggleDeepResearch && (
                           <button
@@ -1279,22 +1414,181 @@ export const Composer: React.FC<ComposerProps> = ({
                 </MenuPortal>
               </MenuRoot>
 
-              {/* Standard Fast Web Search Pill Toggle (strictly separate from Deep Research) */}
-              {onToggleWebSearch && (
-                <button
-                  type="button"
-                  onClick={onToggleWebSearch}
-                  aria-pressed={webSearch}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${
-                    webSearch
-                      ? 'bg-[var(--accent-tint)] border-[var(--accent-fill)] text-[var(--accent-text)]'
-                      : 'bg-transparent border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
-                  }`}
-                  title="Toggle fast live Web Search (single-pass search for concise answers)"
+              {/* Task Mode Workspace Folder Picker Pill */}
+              {composerMode === 'task' && (
+                <PopoverRoot
+                  modal={false}
+                  open={folderMenuOpen}
+                  onOpenChange={(next) => {
+                    setFolderMenuOpen(next);
+                    if (!next) {
+                      setFolderQuery('');
+                      setShowManualFolderInput(false);
+                    }
+                  }}
                 >
-                  <Search className="w-3.5 h-3.5" />
-                  <span>Web Search</span>
-                </button>
+                  <PopoverTrigger
+                    data-testid="composer-folder-picker"
+                    disabled={savingWorkspaceFolder}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors bg-[var(--accent-tint)] border-[var(--accent-fill)] text-[var(--accent-text)] hover:brightness-105 max-w-[190px]"
+                    title={workspaceDir ? `Active workspace folder: ${workspaceDir}` : 'Select workspace folder'}
+                    aria-label={`Folder: ${activeFolderLabel}`}
+                  >
+                    {savingWorkspaceFolder ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">{activeFolderLabel}</span>
+                    <ChevronDown className="w-3 h-3 opacity-75 shrink-0" />
+                  </PopoverTrigger>
+
+                  <PopoverPortal>
+                    <PopoverPositioner side="top" align="start">
+                      <PopoverPopup className="w-80 p-2 space-y-2">
+                        <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l3)] text-xs text-[var(--text-primary)]">
+                          <Search className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                          <input
+                            type="text"
+                            value={folderQuery}
+                            onChange={(e) => setFolderQuery(e.target.value)}
+                            placeholder="Search folders"
+                            aria-label="Search folders"
+                            className="w-full bg-transparent outline-none text-xs placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+
+                        <div className="max-h-52 overflow-y-auto opensolen-scrollbar space-y-0.5">
+                          {filteredFolders.length === 0 ? (
+                            <div className="px-2.5 py-3 text-center text-[11px] text-[var(--text-muted)]">
+                              No matching folders.
+                            </div>
+                          ) : (
+                            filteredFolders.map((folderPath) => {
+                              const isActive =
+                                workspaceDir.trim().toLowerCase() === folderPath.trim().toLowerCase();
+                              const name = getFolderBasename(folderPath);
+                              return (
+                                <button
+                                  key={folderPath}
+                                  type="button"
+                                  onClick={() => {
+                                    setFolderMenuOpen(false);
+                                    void onSelectWorkspaceFolder?.(folderPath);
+                                  }}
+                                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-start transition-colors ${
+                                    isActive
+                                      ? 'bg-[var(--accent-tint)] text-[var(--accent-text)]'
+                                      : 'hover:bg-[var(--bg-l3)] text-[var(--text-primary)]'
+                                  }`}
+                                >
+                                  <span className="flex items-center gap-2 min-w-0">
+                                    <FolderOpen className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                                    <span className="min-w-0">
+                                      <span className="block text-xs font-medium truncate">{name}</span>
+                                      <span className="block text-[10px] text-[var(--text-secondary)] truncate" title={folderPath}>
+                                        {folderPath}
+                                      </span>
+                                    </span>
+                                  </span>
+                                  {isActive && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        <div className="pt-1.5 border-t border-[var(--border-subtle)]">
+                          {showManualFolderInput ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                const next = manualFolderDraft.trim();
+                                if (!next) return;
+                                setFolderMenuOpen(false);
+                                setShowManualFolderInput(false);
+                                setManualFolderDraft('');
+                                void onSelectWorkspaceFolder?.(next);
+                              }}
+                              className="flex items-center gap-1.5"
+                            >
+                              <input
+                                type="text"
+                                value={manualFolderDraft}
+                                onChange={(e) => setManualFolderDraft(e.target.value)}
+                                placeholder="D:\Projects\MyFolder"
+                                aria-label="Workspace folder path"
+                                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l3)] text-xs text-[var(--text-primary)] outline-none focus:border-[var(--focus-ring)]"
+                              />
+                              <button
+                                type="submit"
+                                disabled={!manualFolderDraft.trim()}
+                                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--accent-fill)] text-[var(--accent-fill-text)] disabled:opacity-40"
+                              >
+                                Set
+                              </button>
+                            </form>
+                          ) : (
+                            <button
+                              type="button"
+                              data-testid="add-new-folder-btn"
+                              onClick={async () => {
+                                if (onPickNativeWorkspaceFolder) {
+                                  const handledNatively = await onPickNativeWorkspaceFolder();
+                                  if (handledNatively) {
+                                    setFolderMenuOpen(false);
+                                    return;
+                                  }
+                                }
+                                setManualFolderDraft(workspaceDir || '');
+                                setShowManualFolderInput(true);
+                              }}
+                              className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-medium text-[var(--accent-text)] hover:bg-[var(--bg-l3)] transition-colors"
+                            >
+                              <Plus className="w-3.5 h-3.5 shrink-0" />
+                              <span>Add new folder</span>
+                            </button>
+                          )}
+                        </div>
+                      </PopoverPopup>
+                    </PopoverPositioner>
+                  </PopoverPortal>
+                </PopoverRoot>
+              )}
+
+              {/* Subtle in-chat Chat | Task switcher when inside an active thread */}
+              {!centered && onChangeComposerMode && (
+                <div
+                  role="group"
+                  aria-label="Switch between Chat and Task mode"
+                  data-testid="in-chat-task-toggle"
+                  className="inline-flex items-center p-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-l1)] text-[11px]"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={composerMode === 'chat'}
+                    onClick={() => onChangeComposerMode('chat')}
+                    className={`px-2 py-0.5 rounded-full font-medium transition-colors ${
+                      composerMode === 'chat'
+                        ? 'bg-[var(--bg-l3)] text-[var(--text-primary)] shadow-sm'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    Chat
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={composerMode === 'task'}
+                    onClick={() => onChangeComposerMode('task')}
+                    className={`px-2 py-0.5 rounded-full font-medium transition-colors ${
+                      composerMode === 'task'
+                        ? 'bg-[var(--accent-tint)] text-[var(--accent-text)] shadow-sm'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    Task
+                  </button>
+                </div>
               )}
             </div>
 

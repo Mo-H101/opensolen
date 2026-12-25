@@ -601,6 +601,102 @@ fn open_exported_file(
     open_with_os_default(&canonical.to_string_lossy())
 }
 
+#[cfg(windows)]
+fn open_native_folder_dialog(owner_hwnd: isize) -> Result<Option<String>, String> {
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+        SIGDN_FILESYSPATH,
+    };
+    use windows_core::PCWSTR;
+
+    unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let should_uninit = com_hr.is_ok();
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _com_guard = ComGuard(should_uninit);
+
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)
+            .map_err(|e| format!("Failed to create Windows folder picker: {e}"))?;
+
+        let current_opts = dialog
+            .GetOptions()
+            .map_err(|e| format!("Failed to read folder picker options: {e}"))?;
+        dialog
+            .SetOptions(current_opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .map_err(|e| format!("Failed to configure folder picker: {e}"))?;
+
+        let title: Vec<u16> = "Select Workspace Folder"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = dialog.SetTitle(PCWSTR::from_raw(title.as_ptr()));
+
+        let owner = if owner_hwnd != 0 {
+            Some(HWND(owner_hwnd as *mut core::ffi::c_void))
+        } else {
+            None
+        };
+
+        match dialog.Show(owner) {
+            Ok(()) => {}
+            Err(err) => {
+                if err.code() == ERROR_CANCELLED.to_hresult() {
+                    return Ok(None);
+                }
+                return Err(format!("Folder picker failed: {err}"));
+            }
+        }
+
+        let item = dialog
+            .GetResult()
+            .map_err(|e| format!("Failed to read selected folder: {e}"))?;
+        let raw_path = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(|e| format!("Failed to read folder path: {e}"))?;
+        let selected = raw_path
+            .to_string()
+            .map_err(|e| format!("Invalid folder path encoding: {e}"))?;
+        CoTaskMemFree(Some(raw_path.0 as *const core::ffi::c_void));
+
+        let trimmed = selected.trim().to_string();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn open_native_folder_dialog(_owner_hwnd: isize) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[tauri::command]
+async fn pick_workspace_folder(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+    validate_main_window_caller(window.label(), "pick_workspace_folder")?;
+    #[cfg(windows)]
+    let owner_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    #[cfg(not(windows))]
+    let owner_hwnd = 0isize;
+
+    tauri::async_runtime::spawn_blocking(move || open_native_folder_dialog(owner_hwnd))
+        .await
+        .map_err(|e| format!("Folder picker task failed: {e}"))?
+}
+
 #[tauri::command]
 fn get_update_capabilities(window: tauri::WebviewWindow) -> Result<UpdateCapabilities, String> {
     validate_updater_caller(window.label())?;
@@ -895,7 +991,8 @@ pub fn run() {
             export_pdf_from_html,
             get_update_capabilities,
             open_external_url,
-            open_exported_file
+            open_exported_file,
+            pick_workspace_folder
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

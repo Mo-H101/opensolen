@@ -16,6 +16,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import platform
 import re
@@ -153,15 +154,44 @@ RESTART_REQUIRED_SECRETS: dict[str, str] = {
 }
 
 
+def _merge_recent_workspace_folders(
+    existing: Any,
+    active_dir: str,
+    *,
+    max_items: int = 6,
+) -> list[str]:
+    """Return up to `max_items` deduplicated workspace folder paths with `active_dir` first."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    candidates: list[str] = []
+    if isinstance(active_dir, str) and active_dir.strip():
+        candidates.append(active_dir.strip())
+    if isinstance(existing, list):
+        for item in existing:
+            if isinstance(item, str) and item.strip():
+                candidates.append(item.strip())
+    for path_str in candidates:
+        key = path_str.lower() if os.name == "nt" else path_str
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(path_str)
+        if len(merged) >= max_items:
+            break
+    return merged
+
+
 def default_settings_payload() -> dict[str, Any]:
     """Return canonical 8-tab default non-secret user preferences."""
+    ws_str = str(settings.workspace_path)
     return {
         "schema_version": 1,
         "general": {
             "theme": "system",
             "density": "comfortable",
             "language": "auto",
-            "workspace_dir": str(settings.workspace_path),
+            "workspace_dir": ws_str,
+            "recent_workspace_folders": [ws_str],
             "onboarding_completed": False,
             "skipped_demo": False,
             "onboarding_path": "",
@@ -491,10 +521,22 @@ class SettingsStore:
         with self._lock:
             current = self.load_raw()
             old_workspace_dir = str((current.get("general") or {}).get("workspace_dir") or "").strip()
+            existing_recent = (current.get("general") or {}).get("recent_workspace_folders")
             updated = _deep_merge(current, non_secret_patch)
             new_workspace_dir = str((updated.get("general") or {}).get("workspace_dir") or "").strip()
             if workspace_dir_requested and new_workspace_dir and new_workspace_dir != old_workspace_dir:
                 workspace_changed = True
+            if isinstance(updated.get("general"), dict):
+                raw_recent = updated["general"].get("recent_workspace_folders")
+                combined_recent = list(raw_recent) if isinstance(raw_recent, list) else []
+                if isinstance(existing_recent, list):
+                    combined_recent.extend(existing_recent)
+                if old_workspace_dir:
+                    combined_recent.append(old_workspace_dir)
+                updated["general"]["recent_workspace_folders"] = _merge_recent_workspace_folders(
+                    combined_recent,
+                    new_workspace_dir or old_workspace_dir or str(settings.workspace_path),
+                )
             if isinstance(updated.get("models"), dict) and "custom_base_url" in updated["models"]:
                 updated["models"]["custom_base_url"] = validate_custom_base_url(
                     updated["models"].get("custom_base_url")

@@ -27,6 +27,7 @@
     "allow-export-pdf-from-html",
     "allow-get-update-capabilities",
     "allow-open-external-url",
-    "allow-open-exported-file"
+    "allow-open-exported-file",
+    "allow-pick-workspace-folder"
   ]
 }

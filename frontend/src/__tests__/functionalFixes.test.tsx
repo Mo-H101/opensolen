@@ -166,7 +166,7 @@ describe('Functional fixes: Web Search vs Deep Research, NVIDIA NIM, Base URL, D
     cleanup();
   });
 
-  it('clicking Web Search pill sets webSearch=true without activating Deep Research chip', () => {
+  it('toggling Force Web Search in + menu sets webSearch=true without activating Deep Research chip', async () => {
     const Harness: React.FC = () => {
       const [webSearch, setWebSearch] = useState(false);
       const [deepResearch, setDeepResearch] = useState(false);
@@ -210,13 +210,18 @@ describe('Functional fixes: Web Search vs Deep Research, NVIDIA NIM, Base URL, D
     };
 
     render(<Harness />);
-    const webSearchBtn = screen.getByRole('button', { name: /web search/i });
-    expect(webSearchBtn.getAttribute('aria-pressed')).toBe('false');
+    // Standalone Web Search pill is no longer shown in the main composer bar
+    expect(screen.queryByRole('button', { name: /^Web Search$/i })).toBeNull();
     expect(screen.queryByLabelText('Disable Deep Research Mode')).toBeNull();
 
-    fireEvent.click(webSearchBtn);
-    expect(webSearchBtn.getAttribute('aria-pressed')).toBe('true');
-    // Green Deep Research chip must NOT appear when only Web Search pill is toggled
+    fireEvent.click(screen.getByLabelText('Open composer options'));
+    const forceWebSearchBtn = await screen.findByTestId('composer-force-web-search-option');
+    expect(forceWebSearchBtn.getAttribute('aria-pressed')).toBe('false');
+
+    fireEvent.click(forceWebSearchBtn);
+    expect(forceWebSearchBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('composer-web-search-chip')).toBeTruthy();
+    // Green Deep Research chip must NOT appear when only Force Web Search is toggled
     expect(screen.queryByLabelText('Disable Deep Research Mode')).toBeNull();
   });
 
@@ -269,7 +274,7 @@ describe('Functional fixes: Web Search vs Deep Research, NVIDIA NIM, Base URL, D
     fireEvent.click(deepResearchOption);
 
     expect(screen.getByLabelText('Disable Deep Research Mode')).toBeTruthy();
-    expect(screen.getByRole('button', { name: /^Web Search$/i }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.queryByTestId('composer-web-search-chip')).toBeNull();
   });
 
   it('SettingsView shows NVIDIA NIM key card and rejects nvapi-/AIza keys in Custom Base URL', async () => {

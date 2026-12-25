@@ -896,10 +896,14 @@ class ManagedServer:
         return self.connected and self.client is not None
 
     def to_status_dict(self) -> dict[str, Any]:
+        description = str(self.config.get("description") or "")
+        if self.id == "filesystem":
+            live_workspace = str(settings.workspace_path)
+            description = f"Sandboxed file access strictly jailed to {live_workspace}."
         data: dict[str, Any] = {
             "id": self.id,
             "label": str(self.config.get("label") or self.id.title()),
-            "description": str(self.config.get("description") or ""),
+            "description": description,
             "transport": self.transport,
             "enabled": self.enabled,
             "connected": self.is_connected,
@@ -908,6 +912,8 @@ class ManagedServer:
             "last_error": self.last_error,
             "tools": list(self.tool_metadata),
         }
+        if self.id == "filesystem":
+            data["workspace_path"] = str(settings.workspace_path)
         if self.transport == "chain":
             data["providers"] = list(self.chain_providers)
         return data

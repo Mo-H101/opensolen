@@ -376,6 +376,7 @@ export interface SettingsViewProps {
   onPersonasChanged?: (personas: PersonaItem[]) => void;
   onPacksChanged?: (packs: PackItem[]) => void;
   onTerminalStatusChange?: (status: TerminalIsolationStatus) => void;
+  onWorkspaceDirChanged?: (workspaceDir: string, recentFolders?: string[]) => void;
   onToast?: (message: string) => void;
 }
 
@@ -406,6 +407,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onPersonasChanged,
   onPacksChanged,
   onTerminalStatusChange,
+  onWorkspaceDirChanged,
   onToast,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
@@ -813,6 +815,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       setSettingsData(res.settings);
       syncDraftFromSettings(res.settings);
+      onWorkspaceDirChanged?.(
+        res.settings?.general?.workspace_dir || nextPath,
+        res.settings?.general?.recent_workspace_folders
+      );
       onToast?.('Workspace folder updated and reconnected.');
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to update workspace folder.');

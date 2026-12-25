@@ -1981,6 +1981,7 @@ export interface SettingsPayload {
     simplify_chat_controls?: boolean;
     developer_mode?: boolean;
     workspace_dir: string;
+    recent_workspace_folders?: string[];
     onboarding_completed: boolean;
     skipped_demo: boolean;
     onboarding_path: string;

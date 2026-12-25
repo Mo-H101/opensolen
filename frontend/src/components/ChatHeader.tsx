@@ -81,6 +81,14 @@ interface ChatHeaderProps {
 
 const TTS_SPEED_PRESETS = [0.85, 1.0, 1.15, 1.25, 1.5];
 
+function formatProviderLabel(ownedBy?: string): string {
+  const raw = (ownedBy || '').trim();
+  if (!raw || raw.toLowerCase() === 'freellmapi') {
+    return 'Model Router';
+  }
+  return raw;
+}
+
 interface ModelGroup {
   provider: string;
   items: ModelItem[];
@@ -128,18 +136,20 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const filteredModels = useMemo(() => {
     const q = modelSearchQuery.trim().toLowerCase();
     if (!q) return models;
-    return models.filter(
-      (m) =>
+    return models.filter((m) => {
+      const providerLabel = formatProviderLabel(m.owned_by).toLowerCase();
+      return (
         m.id.toLowerCase().includes(q) ||
-        m.owned_by.toLowerCase().includes(q) ||
+        providerLabel.includes(q) ||
         (m.id === 'auto' && 'auto model router'.includes(q))
-    );
+      );
+    });
   }, [models, modelSearchQuery]);
 
   const groupedModels = useMemo<ModelGroup[]>(() => {
     const groups = new Map<string, ModelItem[]>();
     for (const model of filteredModels) {
-      const key = model.id === 'auto' ? 'Auto Routing' : model.owned_by || 'Other';
+      const key = model.id === 'auto' ? 'Auto Routing' : formatProviderLabel(model.owned_by);
       const existing = groups.get(key);
       if (existing) {
         existing.push(model);
@@ -260,7 +270,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                                   <p className="text-xs mt-0.5 leading-snug truncate text-[var(--text-secondary)]">
                                     {isAuto
                                       ? 'Mode-aware routing across Model Router providers'
-                                      : `Provider: ${model.owned_by}`}
+                                      : `Provider: ${formatProviderLabel(model.owned_by)}`}
                                   </p>
                                 </div>
                               </ComboboxItem>

@@ -21,7 +21,8 @@
         "backgroundColor": "#070706",
         "decorations": true,
         "resizable": true,
-        "center": true
+        "center": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {

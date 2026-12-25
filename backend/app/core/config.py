@@ -415,6 +415,10 @@ class Settings(BaseSettings):
         return (self.app_data_path / "personas.json").resolve()
 
     @property
+    def personal_memory_db_path(self) -> Path:
+        return (self.app_data_path / "personal_memory.db").resolve()
+
+    @property
     def packs_path(self) -> Path:
         return (self.app_data_path / "packs").resolve()
 

@@ -17,13 +17,17 @@ import {
   ToolApprovalRequest,
   ToolServerInfo,
   cancelPack,
+  approvePersonalDirective,
   cancelTaskRun,
   createNotebook,
   createTask,
   deleteConversation,
   deleteKnowledgeSource,
   deleteNotebook,
+  deletePersonalDirective,
+  deletePersonalFact,
   deleteTask,
+  dismissPersonalDirective,
   fetchActiveStreamIds,
   fetchAssistants,
   fetchAuthStatus,
@@ -31,6 +35,7 @@ import {
   fetchConversationExportHtml,
   fetchConversationMessagesPage,
   fetchConversations,
+  fetchDerivedMemories,
   fetchKnowledgeSources,
   fetchMemoryStatus,
   fetchModels,
@@ -61,6 +66,7 @@ import {
   saveResearchToNotebook,
   selectConversationBranch,
   sendBrowserInput,
+  suppressMemoryForConversation,
   toggleToolServer,
   updateNotebook,
   updateTask,
@@ -274,6 +280,12 @@ export default function App() {
   const [deepResearch, setDeepResearch] = useState<boolean>(false);
   const [deepThink, setDeepThink] = useState(false);
   const [escalate, setEscalate] = useState(false);
+  const [incognitoMode, setIncognitoMode] = useState(false);
+  const [pendingDeleteConv, setPendingDeleteConv] = useState<{
+    convId: string;
+    count: number;
+    deleteDerived: boolean;
+  } | null>(null);
   const [input, setInput] = useState<string>(() => getDraftForConversation(null));
   const [showDashboard, setShowDashboard] = useState(false);
   const [loadingMoreMessages, setLoadingMoreMessages] = useState(false);
@@ -558,6 +570,7 @@ export default function App() {
     agentMode,
     webSearch,
     deepResearch,
+    incognito: incognitoMode,
     escalate,
     attachedSourceIds,
     knowledgeSources,
@@ -1229,22 +1242,164 @@ export default function App() {
     setTimeout(() => textareaRef.current?.focus(), 50);
   }, []);
 
-  const handleDeleteChat = useCallback(
-    async (e: React.MouseEvent, convId: string) => {
-      e.stopPropagation();
+  const executeDeleteChat = useCallback(
+    async (convId: string, deleteDerivedMemories: boolean) => {
       if (isGenerating && streamingConvId === convId) {
         await handleStopGenerating();
       }
       try {
-        await deleteConversation(convId);
+        await deleteConversation(convId, { deleteDerivedMemories });
         setConversations((prev) => prev.filter((c) => c.id !== convId));
         if (activeConvId === convId) setActiveConvId(null);
-        showToast('Conversation deleted');
+        showToast(
+          deleteDerivedMemories
+            ? 'Conversation and derived memories deleted'
+            : 'Conversation deleted'
+        );
       } catch {
         showToast('Failed to delete conversation');
       }
     },
     [activeConvId, handleStopGenerating, isGenerating, showToast, streamingConvId]
+  );
+
+  const handleDeleteChat = useCallback(
+    async (e: React.MouseEvent, convId: string) => {
+      e.stopPropagation();
+      try {
+        const derived = await fetchDerivedMemories(convId);
+        if (derived.total_count > 0) {
+          setPendingDeleteConv({
+            convId,
+            count: derived.total_count,
+            deleteDerived: true,
+          });
+          return;
+        }
+      } catch {
+        // If check fails, proceed with normal delete
+      }
+      await executeDeleteChat(convId, false);
+    },
+    [executeDeleteChat]
+  );
+
+  const handleForgetMemory = useCallback(
+    async (id: string, kind: 'fact' | 'directive') => {
+      try {
+        if (kind === 'directive') {
+          await deletePersonalDirective(id);
+        } else {
+          await deletePersonalFact(id);
+        }
+        setConversations((prev) =>
+          prev.map((c) => ({
+            ...c,
+            messages: c.messages.map((m) => ({
+              ...m,
+              appliedMemories: m.appliedMemories?.filter((item) => item.id !== id),
+              capturedMemories: m.capturedMemories
+                ? {
+                    ...m.capturedMemories,
+                    captured_facts: m.capturedMemories.captured_facts.filter((f) => f.id !== id),
+                    pending_directives: m.capturedMemories.pending_directives.filter((d) => d.id !== id),
+                  }
+                : m.capturedMemories,
+            })),
+          }))
+        );
+        showToast('Memory forgotten');
+      } catch {
+        showToast('Failed to forget memory');
+      }
+    },
+    [showToast]
+  );
+
+  const handleSuppressMemory = useCallback(
+    async (memoryId: string) => {
+      if (!activeConvId) return;
+      try {
+        await suppressMemoryForConversation(activeConvId, memoryId);
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === activeConvId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) => ({
+                    ...m,
+                    appliedMemories: m.appliedMemories?.filter((item) => item.id !== memoryId),
+                  })),
+                }
+              : c
+          )
+        );
+        showToast('Muted for this conversation');
+      } catch {
+        showToast('Failed to mute memory');
+      }
+    },
+    [activeConvId, showToast]
+  );
+
+  const handleApproveDirectiveInline = useCallback(
+    async (directiveId: string) => {
+      try {
+        await approvePersonalDirective(directiveId);
+        setConversations((prev) =>
+          prev.map((c) => ({
+            ...c,
+            messages: c.messages.map((m) =>
+              m.capturedMemories
+                ? {
+                    ...m,
+                    capturedMemories: {
+                      ...m.capturedMemories,
+                      pending_directives: m.capturedMemories.pending_directives.filter(
+                        (d) => d.id !== directiveId
+                      ),
+                    },
+                  }
+                : m
+            ),
+          }))
+        );
+        showToast('Style directive approved');
+      } catch {
+        showToast('Failed to approve style directive');
+      }
+    },
+    [showToast]
+  );
+
+  const handleDismissDirectiveInline = useCallback(
+    async (directiveId: string) => {
+      try {
+        await dismissPersonalDirective(directiveId);
+        setConversations((prev) =>
+          prev.map((c) => ({
+            ...c,
+            messages: c.messages.map((m) =>
+              m.capturedMemories
+                ? {
+                    ...m,
+                    capturedMemories: {
+                      ...m.capturedMemories,
+                      pending_directives: m.capturedMemories.pending_directives.filter(
+                        (d) => d.id !== directiveId
+                      ),
+                    },
+                  }
+                : m
+            ),
+          }))
+        );
+        showToast('Style suggestion dismissed');
+      } catch {
+        showToast('Failed to dismiss suggestion');
+      }
+    },
+    [showToast]
   );
 
   const handleRenameConversation = useCallback(
@@ -2229,6 +2384,7 @@ export default function App() {
           onSelectModel={handleSelectModel}
           escalate={escalate}
           onToggleEscalate={() => setEscalate((prev) => !prev)}
+          incognito={Boolean(activeConversation ? activeConversation.incognito : incognitoMode)}
           activeConversation={activeConversation}
           currentNotebook={currentNotebook}
           onEditNotebook={(nb) => {
@@ -2369,6 +2525,9 @@ export default function App() {
                   onToggleDeepThink={() => setDeepThink((prev) => !prev)}
                   escalate={escalate}
                   onToggleEscalate={() => setEscalate((prev) => !prev)}
+                  incognito={incognitoMode}
+                  incognitoLocked={false}
+                  onToggleIncognito={() => setIncognitoMode((prev) => !prev)}
                   searchAllDocs={searchAllDocs}
                   onToggleSearchAllDocs={() => setSearchAllDocs((prev) => !prev)}
                   attachedSourceIds={attachedSourceIds}
@@ -2508,6 +2667,10 @@ export default function App() {
               hasMoreMessages={Boolean(activeConversation.hasMoreMessages)}
               loadingMoreMessages={loadingMoreMessages}
               onLoadEarlierMessages={() => void handleLoadEarlierMessages()}
+              onForgetMemory={handleForgetMemory}
+              onSuppressMemory={handleSuppressMemory}
+              onApproveDirective={handleApproveDirectiveInline}
+              onDismissDirective={handleDismissDirectiveInline}
             />
 
             <div className="relative shrink-0 bg-gradient-to-t from-[var(--bg-l0)] via-[var(--bg-l0)] to-transparent pt-2">
@@ -2535,6 +2698,9 @@ export default function App() {
                 onToggleDeepThink={() => setDeepThink((prev) => !prev)}
                 escalate={escalate}
                 onToggleEscalate={() => setEscalate((prev) => !prev)}
+                incognito={Boolean(activeConversation.incognito)}
+                incognitoLocked={activeConversation.messages.length > 0}
+                onToggleIncognito={() => setIncognitoMode((prev) => !prev)}
                 searchAllDocs={searchAllDocs}
                 onToggleSearchAllDocs={() => setSearchAllDocs((prev) => !prev)}
                 attachedSourceIds={attachedSourceIds}
@@ -2765,6 +2931,63 @@ export default function App() {
         onClose={() => setShortcutsModalOpen(false)}
       />
 
+      {pendingDeleteConv && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete conversation and derived memories"
+          data-testid="cascade-delete-dialog"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] p-5 shadow-2xl space-y-4">
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                Delete conversation?
+              </h3>
+              <p className="text-xs text-[var(--text-secondary)]">
+                This chat created {pendingDeleteConv.count}{' '}
+                {pendingDeleteConv.count === 1 ? 'memory' : 'memories'} in your local Personal Intelligence store.
+              </p>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-[var(--text-primary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={pendingDeleteConv.deleteDerived}
+                onChange={(e) =>
+                  setPendingDeleteConv((prev) =>
+                    prev ? { ...prev, deleteDerived: e.target.checked } : null
+                  )
+                }
+              />
+              <span>
+                Also delete {pendingDeleteConv.count}{' '}
+                {pendingDeleteConv.count === 1 ? 'memory' : 'memories'} created by this chat
+              </span>
+            </label>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteConv(null)}
+                className="px-3 py-1.5 rounded-xl text-xs font-medium border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = pendingDeleteConv;
+                  setPendingDeleteConv(null);
+                  void executeDeleteChat(target.convId, target.deleteDerived);
+                }}
+                className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 text-white hover:bg-rose-500"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Lazy-Loaded 3-Step First-Run Setup Wizard (M4.2) */}
       {wizardOpen && (
         <Suspense fallback={null}>
@@ -2819,6 +3042,7 @@ export default function App() {
             toolServers={toolServers}
             onToggleToolServer={handleToggleToolServer}
             onReconnectToolServer={handleReconnectToolServer}
+            onOpenMemoryDrawer={openMemoryDrawer}
             ttsRate={ttsRate}
             onSetTTSRate={setTTSRate}
             onPersonasChanged={setPersonas}

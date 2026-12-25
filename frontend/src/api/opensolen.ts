@@ -45,6 +45,88 @@ export interface MemoryNoteDetail extends MemoryNoteSummary {
   content: string;
 }
 
+export interface AppliedMemoryItem {
+  id: string;
+  kind: 'fact' | 'directive' | string;
+  statement: string;
+  provenance: 'user_declared' | 'user_inferred' | string;
+  confirmed_date?: string;
+  category?: string;
+  dimension?: string;
+  target_persona?: string;
+}
+
+export interface PersonalMemoryFact {
+  id: string;
+  category: string;
+  entity_key: string;
+  statement: string;
+  scope: 'global' | 'workspace' | string;
+  workspace_id?: string | null;
+  provenance: 'user_declared' | 'user_inferred' | string;
+  trust_tier: number;
+  confidence: number;
+  evidence_quote?: string;
+  is_pinned: boolean;
+  importance: number;
+  reinforcement_count: number;
+  status: string;
+  source_conversation_id?: string | null;
+  has_embedding?: boolean;
+  created_at: string;
+  last_confirmed_at: string;
+}
+
+export interface PersonalDirective {
+  id: string;
+  target_persona: string;
+  dimension: string;
+  rule: string;
+  trigger_condition?: string;
+  signal_type: string;
+  provenance: 'user_declared' | 'user_inferred' | string;
+  confidence: number;
+  evidence_quote?: string;
+  reinforcement_count: number;
+  status: 'active' | 'pending_approval' | 'superseded' | 'dismissed' | string;
+  source_conversation_id?: string | null;
+  created_at: string;
+  last_confirmed_at: string;
+}
+
+export interface PersonalMemorySnapshot {
+  id: string;
+  label: string;
+  fact_count: number;
+  directive_count: number;
+  created_at: string;
+}
+
+export interface PersonalMemoryState {
+  facts: PersonalMemoryFact[];
+  directives: PersonalDirective[];
+  pending_directives: PersonalDirective[];
+  snapshots: PersonalMemorySnapshot[];
+  settings: {
+    cross_chat_memory_enabled: boolean;
+    personal_intelligence_enabled: boolean;
+    memory_workspace_strict: boolean;
+  };
+}
+
+export interface CapturedMemoriesSummary {
+  captured_facts: PersonalMemoryFact[];
+  pending_directives: PersonalDirective[];
+  active_directives: PersonalDirective[];
+}
+
+export interface DerivedMemoriesResponse {
+  conversation_id: string;
+  facts: PersonalMemoryFact[];
+  directives: PersonalDirective[];
+  total_count: number;
+}
+
 export interface KnowledgeSource {
   id: string;
   file_id: string | null;
@@ -285,6 +367,7 @@ export interface ConversationSummary {
   last_activity_at?: string;
   notebook_id?: number | null;
   message_count?: number;
+  incognito?: boolean;
 }
 
 export interface ImageAttachment {
@@ -337,6 +420,8 @@ export interface BackendMessage {
   web_sources?: WebSourceCitation[];
   research_plan?: ResearchPlan | null;
   research_report?: ResearchReport | null;
+  applied_memories?: AppliedMemoryItem[];
+  captured_memories?: CapturedMemoriesSummary | null;
   metadata?: Record<string, unknown>;
 }
 
@@ -421,6 +506,7 @@ export interface StreamCallbacks {
     title: string;
     summary: string;
   }) => void;
+  onMemoryApplied?: (data: { memories: AppliedMemoryItem[]; token_estimate?: number }) => void;
   onSources?: (data: { sources: RagSourceCitation[]; web_sources?: WebSourceCitation[] }) => void;
   onMeta?: (data: {
     routed_via?: string | null;
@@ -710,6 +796,150 @@ export async function deleteMemoryNote(notePath: string): Promise<void> {
     method: 'DELETE',
   });
   await parseJsonResponse<{ deleted: boolean }>(res);
+}
+
+// Task Q: Personal Intelligence & Cross-Chat Memory API
+export async function fetchPersonalMemories(params?: {
+  q?: string;
+  category?: string;
+  scope?: string;
+}): Promise<PersonalMemoryState> {
+  const qs = new URLSearchParams();
+  if (params?.q?.trim()) qs.set('q', params.q.trim());
+  if (params?.category?.trim()) qs.set('category', params.category.trim());
+  if (params?.scope?.trim()) qs.set('scope', params.scope.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiFetch(`/api/memories/personal${suffix}`);
+  return parseJsonResponse<PersonalMemoryState>(res);
+}
+
+export async function createPersonalFact(payload: {
+  statement: string;
+  category?: string;
+  entity_key?: string;
+  scope?: string;
+  workspace_id?: string | null;
+  is_pinned?: boolean;
+}): Promise<PersonalMemoryFact> {
+  const res = await apiFetch('/api/memories/personal/facts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<PersonalMemoryFact>(res);
+}
+
+export async function updatePersonalFact(
+  factId: string,
+  payload: Partial<Pick<PersonalMemoryFact, 'statement' | 'category' | 'entity_key' | 'scope' | 'is_pinned' | 'importance'>>
+): Promise<PersonalMemoryFact> {
+  const res = await apiFetch(`/api/memories/personal/facts/${encodeURIComponent(factId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<PersonalMemoryFact>(res);
+}
+
+export async function deletePersonalFact(factId: string): Promise<void> {
+  const res = await apiFetch(`/api/memories/personal/facts/${encodeURIComponent(factId)}`, {
+    method: 'DELETE',
+  });
+  await parseJsonResponse<{ deleted: boolean }>(res);
+}
+
+export async function createPersonalDirective(payload: {
+  rule: string;
+  target_persona?: string;
+  dimension?: string;
+  trigger_condition?: string;
+  signal_type?: string;
+}): Promise<PersonalDirective> {
+  const res = await apiFetch('/api/memories/personal/directives', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<PersonalDirective>(res);
+}
+
+export async function approvePersonalDirective(directiveId: string): Promise<PersonalDirective> {
+  const res = await apiFetch(
+    `/api/memories/personal/directives/${encodeURIComponent(directiveId)}/approve`,
+    { method: 'POST' }
+  );
+  return parseJsonResponse<PersonalDirective>(res);
+}
+
+export async function dismissPersonalDirective(directiveId: string): Promise<PersonalDirective> {
+  const res = await apiFetch(
+    `/api/memories/personal/directives/${encodeURIComponent(directiveId)}/dismiss`,
+    { method: 'POST' }
+  );
+  return parseJsonResponse<PersonalDirective>(res);
+}
+
+export async function updatePersonalDirective(
+  directiveId: string,
+  payload: Partial<Pick<PersonalDirective, 'rule' | 'target_persona' | 'dimension' | 'trigger_condition' | 'status'>>
+): Promise<PersonalDirective> {
+  const res = await apiFetch(`/api/memories/personal/directives/${encodeURIComponent(directiveId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<PersonalDirective>(res);
+}
+
+export async function deletePersonalDirective(directiveId: string): Promise<void> {
+  const res = await apiFetch(`/api/memories/personal/directives/${encodeURIComponent(directiveId)}`, {
+    method: 'DELETE',
+  });
+  await parseJsonResponse<{ deleted: boolean }>(res);
+}
+
+export async function resetPersonaDirectives(targetPersona: string): Promise<{ deleted_count: number }> {
+  const res = await apiFetch(
+    `/api/memories/personal/personas/${encodeURIComponent(targetPersona)}/reset`,
+    { method: 'POST' }
+  );
+  return parseJsonResponse<{ deleted_count: number }>(res);
+}
+
+export async function restorePersonalSnapshot(
+  snapshotId: string
+): Promise<{ restored: boolean; fact_count: number; directive_count: number }> {
+  const res = await apiFetch(
+    `/api/memories/personal/snapshots/restore/${encodeURIComponent(snapshotId)}`,
+    { method: 'POST' }
+  );
+  return parseJsonResponse<{ restored: boolean; fact_count: number; directive_count: number }>(res);
+}
+
+export async function clearAllPersonalMemories(): Promise<{
+  cleared: boolean;
+  deleted_facts: number;
+  deleted_directives: number;
+}> {
+  const res = await apiFetch('/api/memories/personal', { method: 'DELETE' });
+  return parseJsonResponse<{ cleared: boolean; deleted_facts: number; deleted_directives: number }>(res);
+}
+
+export async function fetchDerivedMemories(conversationId: string): Promise<DerivedMemoriesResponse> {
+  const res = await apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/derived-memories`);
+  return parseJsonResponse<DerivedMemoriesResponse>(res);
+}
+
+export async function suppressMemoryForConversation(
+  conversationId: string,
+  memoryId: string
+): Promise<{ suppressed_memory_ids: string[] }> {
+  const res = await apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/suppress-memory`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ memory_id: memoryId }),
+  });
+  return parseJsonResponse<{ suppressed_memory_ids: string[] }>(res);
 }
 
 // Phase 3 & 5: Knowledge & File Vault API
@@ -1126,8 +1356,12 @@ export async function renameConversation(
   return parseJsonResponse<ConversationSummary>(res);
 }
 
-export async function deleteConversation(id: string): Promise<void> {
-  const res = await apiFetch(`/api/conversations/${encodeURIComponent(id)}`, {
+export async function deleteConversation(
+  id: string,
+  opts?: { deleteDerivedMemories?: boolean }
+): Promise<void> {
+  const qs = opts?.deleteDerivedMemories ? '?delete_derived_memories=true' : '';
+  const res = await apiFetch(`/api/conversations/${encodeURIComponent(id)}${qs}`, {
     method: 'DELETE',
   });
   await parseJsonResponse<{ deleted: boolean }>(res);
@@ -1239,6 +1473,11 @@ async function consumeSSE(
       callbacks.onResearchReport?.(parsed as unknown as ResearchReport);
     } else if (eventName === 'browser_state') {
       callbacks.onBrowserState?.(parsed as unknown as BrowserLiveState);
+    } else if (eventName === 'memory_applied') {
+      callbacks.onMemoryApplied?.({
+        memories: Array.isArray(parsed.memories) ? (parsed.memories as AppliedMemoryItem[]) : [],
+        token_estimate: typeof parsed.token_estimate === 'number' ? parsed.token_estimate : undefined,
+      });
     } else if (eventName === 'tool_approval_required' || eventName === 'approval_required') {
       callbacks.onToolApprovalRequired?.({
         approval_id: String(parsed.approval_id || ''),
@@ -1561,6 +1800,7 @@ export async function streamChat(
     attached_files?: AttachedFileMeta[];
     search_all_documents?: boolean;
     image_file_ids?: string[];
+    incognito?: boolean;
   },
   callbacks: StreamCallbacks,
   signal?: AbortSignal
@@ -2035,6 +2275,9 @@ export interface SettingsPayload {
     telemetry_enabled: boolean;
     catalog_sync_disabled: boolean;
     free_tier_reminders?: boolean;
+    cross_chat_memory_enabled?: boolean;
+    personal_intelligence_enabled?: boolean;
+    memory_workspace_strict?: boolean;
   };
   data: {
     chat_attachment_ttl_days: number;

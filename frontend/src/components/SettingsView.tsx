@@ -377,6 +377,7 @@ export interface SettingsViewProps {
   onPacksChanged?: (packs: PackItem[]) => void;
   onTerminalStatusChange?: (status: TerminalIsolationStatus) => void;
   onWorkspaceDirChanged?: (workspaceDir: string, recentFolders?: string[]) => void;
+  onOpenMemoryDrawer?: () => void;
   onToast?: (message: string) => void;
 }
 
@@ -408,6 +409,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onPacksChanged,
   onTerminalStatusChange,
   onWorkspaceDirChanged,
+  onOpenMemoryDrawer,
   onToast,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
@@ -2859,6 +2861,109 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <h2 className="text-sm font-semibold text-[var(--text-primary)]">
                         Privacy &amp; Remote Access
                       </h2>
+
+                      {/* Task Q: Cross-Chat Memory & Personal Intelligence Controls */}
+                      <div
+                        data-testid="privacy-memory-controls-card"
+                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] p-4 space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div>
+                            <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                              Cross-Chat Memory &amp; Personal Intelligence
+                            </h3>
+                            <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                              100% local SQLite + Markdown mirror with OWASP ASI06 secret scrubbing and untrusted reference injection.
+                            </p>
+                          </div>
+                          {onOpenMemoryDrawer && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onOpenMemoryDrawer();
+                              }}
+                              className="px-3 py-1.5 rounded-xl text-xs font-semibold border border-[var(--border-interactive)] bg-[var(--bg-l2)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors"
+                            >
+                              Manage Memory &amp; Personal Intelligence
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="space-y-2.5 pt-2 border-t border-[var(--border-subtle)]">
+                          <div className="flex items-center justify-between gap-3">
+                            <div>
+                              <div className="text-xs font-medium text-[var(--text-primary)]">Cross-Chat Memory</div>
+                              <div className="text-[11px] text-[var(--text-secondary)]">
+                                Inject relevant facts across conversations (paused keeps memories unused).
+                              </div>
+                            </div>
+                            <Switch
+                              aria-label="Cross-Chat Memory"
+                              checked={settingsData?.privacy?.cross_chat_memory_enabled !== false}
+                              onCheckedChange={(checked) => {
+                                void (async () => {
+                                  try {
+                                    const res = await patchSettings({ privacy: { cross_chat_memory_enabled: checked } });
+                                    setSettingsData(res.settings);
+                                    onToast?.(checked ? 'Cross-Chat Memory enabled' : 'Cross-Chat Memory paused');
+                                  } catch {
+                                    onToast?.('Failed to update Cross-Chat Memory setting');
+                                  }
+                                })();
+                              }}
+                            />
+                          </div>
+
+                          <div className="flex items-center justify-between gap-3">
+                            <div>
+                              <div className="text-xs font-medium text-[var(--text-primary)]">Personal Intelligence</div>
+                              <div className="text-[11px] text-[var(--text-secondary)]">
+                                Learn per-persona style and workflow directives (corrections require approval).
+                              </div>
+                            </div>
+                            <Switch
+                              aria-label="Personal Intelligence"
+                              checked={settingsData?.privacy?.personal_intelligence_enabled !== false}
+                              onCheckedChange={(checked) => {
+                                void (async () => {
+                                  try {
+                                    const res = await patchSettings({ privacy: { personal_intelligence_enabled: checked } });
+                                    setSettingsData(res.settings);
+                                    onToast?.(checked ? 'Personal Intelligence enabled' : 'Personal Intelligence paused');
+                                  } catch {
+                                    onToast?.('Failed to update Personal Intelligence setting');
+                                  }
+                                })();
+                              }}
+                            />
+                          </div>
+
+                          <div className="flex items-center justify-between gap-3">
+                            <div>
+                              <div className="text-xs font-medium text-[var(--text-primary)]">Workspace-Strict Memory</div>
+                              <div className="text-[11px] text-[var(--text-secondary)]">
+                                Restrict injected facts strictly to the currently active workspace folder.
+                              </div>
+                            </div>
+                            <Switch
+                              aria-label="Workspace-Strict Memory"
+                              checked={Boolean(settingsData?.privacy?.memory_workspace_strict)}
+                              onCheckedChange={(checked) => {
+                                void (async () => {
+                                  try {
+                                    const res = await patchSettings({ privacy: { memory_workspace_strict: checked } });
+                                    setSettingsData(res.settings);
+                                    onToast?.(checked ? 'Workspace-Strict Memory enabled' : 'Workspace-Strict Memory disabled');
+                                  } catch {
+                                    onToast?.('Failed to update Workspace-Strict Memory setting');
+                                  }
+                                })();
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </div>
 
                       {/* 1-Click Connect Your Phone Card */}
                       {(() => {

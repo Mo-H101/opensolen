@@ -218,6 +218,7 @@ class ChatStreamRequest(BaseModel):
     attached_files: Optional[list[AttachedFileMeta]] = Field(default=None, max_length=20)
     search_all_documents: bool = False
     image_file_ids: Optional[list[str]] = Field(default=None, max_length=4)
+    incognito: bool = False
 
 
 class StopGenerationRequest(BaseModel):
@@ -336,12 +337,15 @@ async def chat_stream_endpoint(
     conv_id = body.conversation_id
     is_new_chat = False
     resolved_notebook_id: Optional[int] = body.notebook_id
+    is_incognito = bool(body.incognito)
+    suppressed_memory_ids: set[str] = set()
 
     if not conv_id:
         conv = create_conversation(
             assistant=body.assistant,
             title="New Conversation",
             notebook_id=resolved_notebook_id,
+            incognito=is_incognito,
         )
         conv_id = conv["id"]
         is_new_chat = True
@@ -353,12 +357,16 @@ async def chat_stream_endpoint(
                 title="New Conversation",
                 conversation_id=conv_id,
                 notebook_id=resolved_notebook_id,
+                incognito=is_incognito,
             )
             is_new_chat = True
         else:
             if resolved_notebook_id is None:
                 resolved_notebook_id = existing.get("notebook_id")
             existing_msgs = get_messages(conv_id)
+            # Incognito flag is locked once the first message is sent
+            is_incognito = bool(existing.get("incognito", False))
+            suppressed_memory_ids = set(existing.get("suppressed_memory_ids") or [])
             if len(existing_msgs) == 0 and (
                 not existing.get("title")
                 or existing["title"] == "New Conversation"
@@ -550,6 +558,7 @@ async def chat_stream_endpoint(
                     "conversation_id": conv_id,
                     "user_message_id": user_message_id,
                     "notebook_id": resolved_notebook_id,
+                    "incognito": is_incognito,
                     "images": linked_images,
                     "attached_files": attached_files_payload,
                 },
@@ -562,6 +571,7 @@ async def chat_stream_endpoint(
                         "title": "New Conversation",
                         "assistant": body.assistant,
                         "notebook_id": resolved_notebook_id,
+                        "incognito": is_incognito,
                     },
                 )
 
@@ -602,17 +612,52 @@ async def chat_stream_endpoint(
                 except Exception:
                     logger.exception("Fast web search failed; proceeding with normal chat.")
 
+            applied_memories: list[dict[str, Any]] = []
+            personal_memory_context = ""
+            if not is_incognito:
+                try:
+                    from app.services.personal_intelligence import (
+                        get_memory_privacy_flags,
+                        personal_intelligence_store,
+                    )
+
+                    mem_flags = get_memory_privacy_flags()
+                    mem_res = await asyncio.to_thread(
+                        personal_intelligence_store.retrieve_memory_context,
+                        effective_message_text,
+                        active_persona=body.assistant if body.assistant != "auto" else resolved_mode,
+                        workspace_id=str(settings.workspace_path),
+                        cross_chat_memory_enabled=mem_flags["cross_chat_memory_enabled"],
+                        personal_intelligence_enabled=mem_flags["personal_intelligence_enabled"],
+                        workspace_strict=mem_flags["memory_workspace_strict"],
+                        incognito=is_incognito,
+                        suppressed_memory_ids=suppressed_memory_ids,
+                    )
+                    personal_memory_context = mem_res.get("untrusted_context") or ""
+                    applied_memories = mem_res.get("applied_memories") or []
+                    if applied_memories:
+                        _publish(
+                            "memory_applied",
+                            {
+                                "memories": applied_memories,
+                                "token_estimate": mem_res.get("token_estimate", 0),
+                            },
+                        )
+                except Exception:
+                    logger.debug("Personal intelligence retrieval skipped due to error.", exc_info=True)
+
             prompt = build_messages(
                 messages=prior_history,
                 message=current_message_payload,
                 profile=profile,
                 knowledge_context=knowledge_context,
                 deep_think=body.deep_think,
-                memory_connected=True,
+                memory_connected=not is_incognito,
                 notebook=notebook,
                 agent_mode=body.agent_mode,
                 history_multimodal_map=history_multimodal_map,
                 web_search_context=web_search_context,
+                personal_memory_context=personal_memory_context,
             )
 
             if body.deep_research and body.deep_research_plan_only:
@@ -783,6 +828,8 @@ async def chat_stream_endpoint(
                 msg_metadata["sources"] = structured_web_sources
             if executed_tool_calls:
                 msg_metadata["tool_calls"] = list(executed_tool_calls)
+            if applied_memories:
+                msg_metadata["applied_memories"] = list(applied_memories)
             if generated_research_plan is not None:
                 msg_metadata["research_plan"] = generated_research_plan
                 msg_metadata["status"] = "awaiting_approval"
@@ -858,6 +905,47 @@ async def chat_stream_endpoint(
                 },
             )
 
+        # Schedule non-blocking background Personal Intelligence extraction (user turn only)
+        if not is_incognito and not outcome.stopped and message_text.strip():
+            prior_asst_text = ""
+            for prev_m in reversed(prior_history):
+                if prev_m.get("role") == "assistant":
+                    prior_asst_text = str(prev_m.get("content") or "")
+                    break
+
+            async def _bg_extract_memory() -> None:
+                try:
+                    from app.services.personal_intelligence import extract_and_consolidate_turn
+
+                    cap = await extract_and_consolidate_turn(
+                        user_message=message_text,
+                        prior_assistant=prior_asst_text,
+                        conversation_id=conv_id,
+                        workspace_id=str(settings.workspace_path),
+                        incognito=is_incognito,
+                    )
+                    has_captures = bool(
+                        cap.get("captured_facts")
+                        or cap.get("pending_directives")
+                        or cap.get("active_directives")
+                    )
+                    if has_captures and user_message_id is not None:
+                        updated_user_meta = dict(user_metadata)
+                        updated_user_meta["captured_memories"] = {
+                            "captured_facts": cap.get("captured_facts") or [],
+                            "pending_directives": cap.get("pending_directives") or [],
+                            "active_directives": cap.get("active_directives") or [],
+                        }
+                        update_message(
+                            user_message_id,
+                            message_text,
+                            metadata=updated_user_meta,
+                        )
+                except Exception:
+                    logger.debug("Background personal memory extraction failed.", exc_info=True)
+
+            asyncio.create_task(_bg_extract_memory())
+
         done_payload: dict[str, Any] = {
             "conversation_id": conv_id,
             "message_id": assistant_msg_id,
@@ -868,7 +956,10 @@ async def chat_stream_endpoint(
             "incomplete": outcome.incomplete,
             "incomplete_reason": outcome.incomplete_reason,
             "resume_available": outcome.resume_available,
+            "incognito": is_incognito,
         }
+        if applied_memories:
+            done_payload["applied_memories"] = applied_memories
         if linked_assistant_images:
             done_payload["images"] = linked_assistant_images
         if generated_research_plan is not None:

@@ -186,6 +186,7 @@ def build_messages(
     agent_mode: bool = False,
     history_multimodal_map: Optional[dict[int, str | list[dict[str, Any]]]] = None,
     web_search_context: str = "",
+    personal_memory_context: str = "",
 ) -> list[dict[str, Any]]:
     """
     Build the final OpenAI-compatible message list sent to FreeLLMAPI.
@@ -197,6 +198,9 @@ def build_messages(
     3. Notebook instructions (when the conversation belongs to a Notebook)
     4. Basic Memory Protocol (scoped to `notebooks/<slug>/` when in a Notebook)
     5. Retrieved Document Context (when RAG chunks are present)
+
+    OWASP ASI06 Invariant: `personal_memory_context` (`<user_memory_context trust="untrusted_reference_data">`)
+    is NEVER injected into the `system` prompt; it is placed immediately ahead of the user's message.
     """
     sections: list[str] = []
 
@@ -278,7 +282,24 @@ def build_messages(
         override_content = mm_map.get(int(msg_id)) if msg_id is not None else None
         prompt.append(_sanitize_history_message(item, multimodal_content=override_content))
 
+    cleaned_memory = (personal_memory_context or "").strip()
     if message is not None:
-        prompt.append({"role": "user", "content": message})
+        if cleaned_memory:
+            if isinstance(message, list):
+                prompt.append(
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": cleaned_memory}, *message],
+                    }
+                )
+            else:
+                prompt.append(
+                    {
+                        "role": "user",
+                        "content": f"{cleaned_memory}\n\n{message}",
+                    }
+                )
+        else:
+            prompt.append({"role": "user", "content": message})
 
     return prompt

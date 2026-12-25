@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   Download,
+  EyeOff,
   FileCode2,
   FileText,
   Flame,
@@ -60,6 +61,7 @@ interface ChatHeaderProps {
   onSelectModel: (id: string) => void;
   escalate: boolean;
   onToggleEscalate: () => void;
+  incognito?: boolean;
   activeConversation: UIConversation | null;
   currentNotebook: NotebookSummary | null;
   onEditNotebook: (nb: NotebookSummary) => void;
@@ -102,6 +104,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   onSelectModel,
   escalate,
   onToggleEscalate,
+  incognito = false,
   activeConversation,
   currentNotebook,
   onEditNotebook,
@@ -297,6 +300,17 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             <Flame className="w-3 h-3" />
             <span>Heavy</span>
           </button>
+        )}
+
+        {(incognito || activeConversation?.incognito) && (
+          <span
+            data-testid="header-incognito-badge"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)]"
+            title="Incognito chat — zero memory reads or writes"
+          >
+            <EyeOff className="w-3 h-3" />
+            <span>Incognito</span>
+          </span>
         )}
 
         {currentNotebook && (

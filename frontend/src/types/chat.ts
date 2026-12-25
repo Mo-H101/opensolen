@@ -1,9 +1,11 @@
 import { BarChart3, Layers, PenTool, Zap } from 'lucide-react';
 import {
   AgentPlanStep,
+  AppliedMemoryItem,
   AssistantProfile,
   AttachedFileMeta,
   BackendMessage,
+  CapturedMemoriesSummary,
   ConversationSummary,
   ImageAttachment,
   RagSourceCitation,
@@ -51,6 +53,8 @@ export interface UIMessage {
   incomplete?: boolean;
   incompleteReason?: string | null;
   resumeAvailable?: boolean;
+  appliedMemories?: AppliedMemoryItem[];
+  capturedMemories?: CapturedMemoriesSummary | null;
 }
 
 export interface UIConversation {
@@ -61,6 +65,7 @@ export interface UIConversation {
   updatedAtIso?: string | null;
   assistant: string;
   notebookId?: number | null;
+  incognito?: boolean;
   messages: UIMessage[];
   loaded: boolean;
   hasMoreMessages?: boolean;
@@ -209,6 +214,7 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
         : Array.isArray((m.metadata as { attached_files?: AttachedFileMeta[] } | undefined)?.attached_files)
         ? ((m.metadata as { attached_files?: AttachedFileMeta[] }).attached_files || [])
         : [];
+      const capturedMeta = (m.captured_memories ?? (m.metadata as { captured_memories?: CapturedMemoriesSummary } | undefined)?.captured_memories ?? null) as CapturedMemoriesSummary | null;
       result.push({
         id: `db-${m.id}`,
         dbId: m.id,
@@ -220,6 +226,7 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
         content: m.content || '',
         images: m.images && m.images.length > 0 ? m.images : undefined,
         attachedFiles: metaAttached.length > 0 ? metaAttached : undefined,
+        capturedMemories: capturedMeta,
         timestamp: formatTime(m.created_at),
       });
     } else if (m.role === 'assistant' && m.tool_calls_json) {
@@ -324,6 +331,11 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
         researchPlan,
         researchReport,
         isDeepResearch: Boolean(researchPlan || researchReport),
+        appliedMemories: Array.isArray(m.applied_memories)
+          ? m.applied_memories
+          : Array.isArray(meta.applied_memories)
+          ? (meta.applied_memories as AppliedMemoryItem[])
+          : undefined,
         model: 'OpenSolen',
         timestamp: formatTime(m.created_at),
         feedback: null,
@@ -377,6 +389,7 @@ export function mapSummary(c: ConversationSummary): UIConversation {
     updatedAtIso: refTime || null,
     assistant: c.assistant || 'auto',
     notebookId: c.notebook_id ?? null,
+    incognito: Boolean(c.incognito),
     messages: [],
     loaded: false,
   };

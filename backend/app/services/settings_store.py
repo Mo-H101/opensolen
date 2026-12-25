@@ -249,6 +249,9 @@ def default_settings_payload() -> dict[str, Any]:
             "opensolen_auth_localhost_bypass": bool(settings.opensolen_auth_localhost_bypass),
             "telemetry_enabled": False,
             "catalog_sync_disabled": bool(getattr(settings, "catalog_sync_disabled", True)),
+            "cross_chat_memory_enabled": True,
+            "personal_intelligence_enabled": True,
+            "memory_workspace_strict": False,
         },
         "data": {
             "chat_attachment_ttl_days": int(settings.chat_attachment_ttl_days),
@@ -575,6 +578,15 @@ class SettingsStore:
             # Hard privacy invariants
             updated["privacy"]["telemetry_enabled"] = False
             updated["about"]["telemetry_enabled"] = False
+            updated["privacy"]["cross_chat_memory_enabled"] = bool(
+                updated["privacy"].get("cross_chat_memory_enabled", True)
+            )
+            updated["privacy"]["personal_intelligence_enabled"] = bool(
+                updated["privacy"].get("personal_intelligence_enabled", True)
+            )
+            updated["privacy"]["memory_workspace_strict"] = bool(
+                updated["privacy"].get("memory_workspace_strict", False)
+            )
 
             # Detect restart-required field changes
             for dotted, reason in RESTART_REQUIRED_PATHS.items():

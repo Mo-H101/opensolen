@@ -60,6 +60,7 @@ interface UseChatStreamOptions {
   agentMode: boolean;
   webSearch?: boolean;
   deepResearch?: boolean;
+  incognito?: boolean;
   escalate: boolean;
   attachedSourceIds: string[];
   knowledgeSources?: KnowledgeSource[];
@@ -88,6 +89,7 @@ export function useChatStream({
   agentMode,
   webSearch = false,
   deepResearch = false,
+  incognito = false,
   escalate,
   attachedSourceIds,
   knowledgeSources = [],
@@ -290,6 +292,7 @@ export function useChatStream({
             attached_files: attachedFilesToSend.length > 0 ? attachedFilesToSend : undefined,
             search_all_documents: searchAllDocs,
             image_file_ids: imageFileIds.length > 0 ? imageFileIds : undefined,
+            incognito: Boolean(activeConversation?.incognito ?? incognito),
           },
           {
             onConversation: ({ conversation_id, user_message_id, notebook_id, images, attached_files }) => {
@@ -338,6 +341,21 @@ export function useChatStream({
                   )
                 );
               }
+            },
+            onMemoryApplied: ({ memories }) => {
+              if (!memories || memories.length === 0) return;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId ? { ...m, appliedMemories: memories } : m
+                        ),
+                      }
+                    : c
+                )
+              );
             },
             onNewThreadCreated: ({ conversation_id, title, assistant, notebook_id }) => {
               if (!conversation_id) return;

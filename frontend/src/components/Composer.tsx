@@ -5,6 +5,7 @@ import {
   Brain,
   Check,
   ChevronDown,
+  EyeOff,
   FileText,
   Flame,
   FolderOpen,
@@ -121,6 +122,9 @@ interface ComposerProps {
   contextFillPct?: number;
   lastTurnTokens?: number | null;
   routerCooldownLabel?: string | null;
+  incognito?: boolean;
+  incognitoLocked?: boolean;
+  onToggleIncognito?: () => void;
 }
 
 export const Composer: React.FC<ComposerProps> = ({
@@ -175,6 +179,9 @@ export const Composer: React.FC<ComposerProps> = ({
   contextFillPct = 0,
   lastTurnTokens = null,
   routerCooldownLabel = null,
+  incognito = false,
+  incognitoLocked = false,
+  onToggleIncognito,
 }) => {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [docsMenuOpen, setDocsMenuOpen] = useState(false);
@@ -302,6 +309,7 @@ export const Composer: React.FC<ComposerProps> = ({
     agentMode ||
     deepResearch ||
     escalate ||
+    incognito ||
     Boolean(activeCustomPersona) ||
     uploadingKnowledge ||
     uploadingImages ||
@@ -433,6 +441,31 @@ export const Composer: React.FC<ComposerProps> = ({
                   <span>
                     {interimTranscript ? `Listening: ${interimTranscript}` : 'Listening...'}
                   </span>
+                </div>
+              )}
+
+              {incognito && (
+                <div
+                  data-testid="composer-incognito-chip"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
+                    isDark
+                      ? 'bg-zinc-500/15 border-zinc-400/35 text-zinc-200'
+                      : 'bg-slate-100 border-slate-300 text-slate-800'
+                  }`}
+                  title={incognitoLocked ? 'Incognito chat (locked after first message)' : 'Incognito: zero memory reads or writes'}
+                >
+                  <EyeOff className="w-3 h-3" />
+                  <span>Incognito</span>
+                  {onToggleIncognito && !incognitoLocked && (
+                    <button
+                      type="button"
+                      onClick={onToggleIncognito}
+                      className="ms-0.5 opacity-60 hover:opacity-100"
+                      aria-label="Disable Incognito Mode"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -956,6 +989,70 @@ export const Composer: React.FC<ComposerProps> = ({
                             {searchAllDocs && <Check className="w-3 h-3" />}
                           </span>
                         </button>
+
+                        {onToggleIncognito && (
+                          <button
+                            type="button"
+                            data-testid="composer-incognito-option"
+                            disabled={incognitoLocked}
+                            aria-pressed={incognito}
+                            onClick={() => {
+                              if (!incognitoLocked) {
+                                onToggleIncognito();
+                              }
+                            }}
+                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-start transition-colors disabled:opacity-55 disabled:cursor-not-allowed ${
+                              incognito
+                                ? isDark
+                                  ? 'bg-zinc-500/20 text-zinc-100'
+                                  : 'bg-slate-200 text-slate-900'
+                                : isDark
+                                ? 'hover:bg-white/[0.06] text-zinc-200'
+                                : 'hover:bg-slate-100 text-slate-800'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0">
+                              <span
+                                className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                                  incognito
+                                    ? isDark
+                                      ? 'bg-zinc-500/25 text-zinc-100'
+                                      : 'bg-slate-300 text-slate-900'
+                                    : isDark
+                                    ? 'bg-white/[0.05] text-zinc-400'
+                                    : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                <EyeOff className="w-3.5 h-3.5" />
+                              </span>
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium">
+                                  Incognito (No Memory)
+                                </span>
+                                <span
+                                  className={`block text-[10px] ${
+                                    isDark ? 'text-zinc-500' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {incognitoLocked
+                                    ? 'Locked after first message'
+                                    : 'Zero memory reads or writes for this chat'}
+                                </span>
+                              </span>
+                            </span>
+                            <span
+                              className={`w-4 h-4 rounded-md flex items-center justify-center border shrink-0 ${
+                                incognito
+                                  ? 'bg-zinc-600 border-zinc-400 text-white'
+                                  : isDark
+                                  ? 'border-white/20'
+                                  : 'border-slate-300'
+                              }`}
+                            >
+                              {incognito && <Check className="w-3 h-3" />}
+                            </span>
+                          </button>
+                        )}
 
                         <button
                           type="button"

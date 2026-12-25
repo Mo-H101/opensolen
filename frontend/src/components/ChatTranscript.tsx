@@ -61,6 +61,10 @@ interface ChatTranscriptProps {
   hasMoreMessages?: boolean;
   loadingMoreMessages?: boolean;
   onLoadEarlierMessages?: () => void;
+  onForgetMemory?: (id: string, kind: 'fact' | 'directive') => Promise<void> | void;
+  onSuppressMemory?: (id: string) => Promise<void> | void;
+  onApproveDirective?: (id: string) => Promise<void> | void;
+  onDismissDirective?: (id: string) => Promise<void> | void;
 }
 
 export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
@@ -98,6 +102,10 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
   hasMoreMessages = false,
   loadingMoreMessages = false,
   onLoadEarlierMessages,
+  onForgetMemory,
+  onSuppressMemory,
+  onApproveDirective,
+  onDismissDirective,
 }) => {
   const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({
     resize: 'smooth',
@@ -171,6 +179,10 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
         onSwitchBranch={onSwitchBranch}
         notebooks={notebooks}
         onSaveResearchToNotebook={onSaveResearchToNotebook}
+        onForgetMemory={onForgetMemory}
+        onSuppressMemory={onSuppressMemory}
+        onApproveDirective={onApproveDirective}
+        onDismissDirective={onDismissDirective}
       />
     );
   };

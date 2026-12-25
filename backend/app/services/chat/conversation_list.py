@@ -22,6 +22,9 @@ def get_conversations(
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
+        cols = {str(r["name"]) for r in cursor.execute("PRAGMA table_info(conversations)").fetchall()}
+        incognito_select = ", c.incognito" if "incognito" in cols else ""
+
         cursor.execute(
             f"""
             SELECT
@@ -32,7 +35,7 @@ def get_conversations(
                 c.notebook_id,
                 COALESCE(c.updated_at, c.last_activity_at, MAX(m.created_at), c.created_at) AS last_activity_at,
                 COALESCE(c.updated_at, c.last_activity_at, MAX(m.created_at), c.created_at) AS updated_at,
-                COUNT(m.id) AS message_count
+                COUNT(m.id) AS message_count{incognito_select}
             FROM conversations c
             LEFT JOIN messages m ON m.conversation_id = c.id
             {where_sql}
@@ -55,6 +58,7 @@ def get_conversations(
             "last_activity_at": row["last_activity_at"],
             "notebook_id": row["notebook_id"],
             "message_count": row["message_count"],
+            "incognito": bool(row["incognito"]) if "incognito" in set(row.keys()) else False,
         }
         for row in rows
     ]

@@ -17,28 +17,50 @@ def create_conversation(
     title: str = "New Conversation",
     conversation_id: Optional[str] = None,
     notebook_id: Optional[int] = None,
+    incognito: bool = False,
 ) -> dict[str, Any]:
     conv_id = conversation_id or str(uuid.uuid4())
     created_at = _utc_now_iso()
+    incognito_int = 1 if incognito else 0
     conn = get_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute(
-            """
-            INSERT INTO conversations (
-                id,
-                assistant,
-                title,
-                created_at,
-                notebook_id,
-                last_activity_at,
-                updated_at,
-                active_leaf_id
+        cols = {str(r["name"]) for r in cursor.execute("PRAGMA table_info(conversations)").fetchall()}
+        if "incognito" in cols:
+            cursor.execute(
+                """
+                INSERT INTO conversations (
+                    id,
+                    assistant,
+                    title,
+                    created_at,
+                    notebook_id,
+                    last_activity_at,
+                    updated_at,
+                    active_leaf_id,
+                    incognito
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (conv_id, assistant, title, created_at, notebook_id, created_at, created_at, incognito_int),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
-            """,
-            (conv_id, assistant, title, created_at, notebook_id, created_at, created_at),
-        )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO conversations (
+                    id,
+                    assistant,
+                    title,
+                    created_at,
+                    notebook_id,
+                    last_activity_at,
+                    updated_at,
+                    active_leaf_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (conv_id, assistant, title, created_at, notebook_id, created_at, created_at),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -52,6 +74,8 @@ def create_conversation(
         "notebook_id": notebook_id,
         "last_activity_at": created_at,
         "active_leaf_id": None,
+        "incognito": bool(incognito),
+        "suppressed_memory_ids": [],
     }
 
 
@@ -59,9 +83,15 @@ def get_conversation(conversation_id: str) -> Optional[dict[str, Any]]:
     conn = get_connection()
     try:
         cursor = conn.cursor()
+        cols = {str(r["name"]) for r in cursor.execute("PRAGMA table_info(conversations)").fetchall()}
+        select_extra = ""
+        if "incognito" in cols:
+            select_extra += ", incognito"
+        if "suppressed_memory_ids_json" in cols:
+            select_extra += ", suppressed_memory_ids_json"
         cursor.execute(
-            """
-            SELECT id, assistant, title, created_at, notebook_id, last_activity_at, updated_at, active_leaf_id
+            f"""
+            SELECT id, assistant, title, created_at, notebook_id, last_activity_at, updated_at, active_leaf_id{select_extra}
             FROM conversations
             WHERE id = ?
             """,
@@ -74,7 +104,16 @@ def get_conversation(conversation_id: str) -> Optional[dict[str, Any]]:
     if row is None:
         return None
 
+    row_keys = set(row.keys())
     resolved_updated = row["updated_at"] or row["last_activity_at"] or row["created_at"]
+    suppressed_ids: list[str] = []
+    if "suppressed_memory_ids_json" in row_keys and row["suppressed_memory_ids_json"]:
+        try:
+            parsed = json.loads(row["suppressed_memory_ids_json"])
+            if isinstance(parsed, list):
+                suppressed_ids = [str(x) for x in parsed if str(x).strip()]
+        except Exception:
+            pass
     return {
         "id": row["id"],
         "assistant": row["assistant"],
@@ -84,7 +123,45 @@ def get_conversation(conversation_id: str) -> Optional[dict[str, Any]]:
         "notebook_id": row["notebook_id"],
         "last_activity_at": resolved_updated,
         "active_leaf_id": int(row["active_leaf_id"]) if row["active_leaf_id"] is not None else None,
+        "incognito": bool(row["incognito"]) if "incognito" in row_keys else False,
+        "suppressed_memory_ids": suppressed_ids,
     }
+
+
+def suppress_memory_for_conversation(conversation_id: str, memory_id: str) -> list[str]:
+    """Add `memory_id` to the per-thread suppressed list so it is never injected in this chat."""
+    clean_id = (memory_id or "").strip()
+    if not clean_id:
+        return []
+    conn = get_connection()
+    try:
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+        if "suppressed_memory_ids_json" not in cols:
+            return []
+        row = conn.execute(
+            "SELECT suppressed_memory_ids_json FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Conversation '{conversation_id}' not found.")
+        current: list[str] = []
+        if row["suppressed_memory_ids_json"]:
+            try:
+                parsed = json.loads(row["suppressed_memory_ids_json"])
+                if isinstance(parsed, list):
+                    current = [str(x) for x in parsed if str(x).strip()]
+            except Exception:
+                pass
+        if clean_id not in current:
+            current.append(clean_id)
+        conn.execute(
+            "UPDATE conversations SET suppressed_memory_ids_json = ? WHERE id = ?",
+            (json.dumps(current, ensure_ascii=False), conversation_id),
+        )
+        conn.commit()
+        return current
+    finally:
+        conn.close()
 
 
 def touch_conversation_activity(
@@ -277,6 +354,10 @@ def _row_to_message(
                     msg["research_report"] = parsed_meta["research_report"]
                 if isinstance(parsed_meta.get("attached_files"), list):
                     msg["attached_files"] = parsed_meta["attached_files"]
+                if isinstance(parsed_meta.get("applied_memories"), list):
+                    msg["applied_memories"] = parsed_meta["applied_memories"]
+                if isinstance(parsed_meta.get("captured_memories"), dict):
+                    msg["captured_memories"] = parsed_meta["captured_memories"]
         except Exception:
             pass
     if branch_index is not None:

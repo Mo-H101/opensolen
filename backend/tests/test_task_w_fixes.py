@@ -67,7 +67,7 @@ def test_consolidate_extraction_rejects_one_off_browser_directive_and_holds_user
     assert res1["pending_directives"] == []
     assert store.list_directives(status="all") == []
 
-    # 2. Genuine user_correction directive must enter pending_approval (never auto-activate)
+    # 2. High-confidence (>= 0.85) clean user_correction auto-promotes to active (Task Y autonomous learning)
     corr_msg = "No, keep answers concise with runnable code first."
     res2 = store.consolidate_extraction(
         {
@@ -87,9 +87,32 @@ def test_consolidate_extraction_rejects_one_off_browser_directive_and_holds_user
         scrubbed_user_message=corr_msg,
         conversation_id="conv-w-2",
     )
-    assert res2["active_directives"] == []
-    assert len(res2["pending_directives"]) == 1
-    assert res2["pending_directives"][0]["status"] == "pending_approval"
+    assert len(res2["active_directives"]) == 1
+    assert res2["active_directives"][0]["status"] == "active"
+
+    # 3. Lower-confidence (< 0.85) single observation enters silent observing until reinforced
+    obs_msg = "Prefer shorter headings here."
+    res3 = store.consolidate_extraction(
+        {
+            "facts": [],
+            "directives": [
+                {
+                    "target_persona": "global",
+                    "dimension": "formatting",
+                    "rule": "Prefer shorter headings.",
+                    "signal_type": "user_correction",
+                    "confidence": 0.78,
+                    "evidence_quote": "shorter headings",
+                }
+            ],
+            "forget_requests": [],
+        },
+        scrubbed_user_message=obs_msg,
+        conversation_id="conv-w-3",
+    )
+    assert res3["active_directives"] == []
+    assert len(res3["pending_directives"]) == 1
+    assert res3["pending_directives"][0]["status"] == "observing"
 
 
 def test_usage_policy_forbids_quoting_or_mentioning_policy_to_user(tmp_path: Path) -> None:

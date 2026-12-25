@@ -56,6 +56,7 @@ import {
   type VaultStatusResponse,
   approveToolPin,
   cancelPack,
+  clearAllPersonalMemories,
   createPersona,
   deletePersona,
   enableTailscaleServe,
@@ -539,6 +540,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [phoneUrlTab, setPhoneUrlTab] = useState<'tailscale' | 'wifi'>('tailscale');
   const [copiedPhoneUrl, setCopiedPhoneUrl] = useState(false);
 
+  const [confirmClearMemory, setConfirmClearMemory] = useState(false);
+  const [clearingMemory, setClearingMemory] = useState(false);
   const [vaultStatus, setVaultStatus] = useState<VaultStatusResponse | null>(null);
   const [restoreConfirmFile, setRestoreConfirmFile] = useState<File | null>(null);
   const [restoringBackup, setRestoringBackup] = useState(false);
@@ -3025,7 +3028,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               }}
                               className="px-3 py-1.5 rounded-xl text-xs font-semibold border border-[var(--border-interactive)] bg-[var(--bg-l2)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors"
                             >
-                              Manage Memory &amp; Personal Intelligence
+                              Open Memory Notes
                             </button>
                           )}
                         </div>
@@ -3035,7 +3038,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <div>
                               <div className="text-xs font-medium text-[var(--text-primary)]">Cross-Chat Memory</div>
                               <div className="text-[11px] text-[var(--text-secondary)]">
-                                Inject relevant facts across conversations (paused keeps memories unused).
+                                Silently remember helpful context from past chats so OpenSolen knows you better over time.
                               </div>
                             </div>
                             <Switch
@@ -3059,7 +3062,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <div>
                               <div className="text-xs font-medium text-[var(--text-primary)]">Personal Intelligence</div>
                               <div className="text-[11px] text-[var(--text-secondary)]">
-                                Learn per-persona style and workflow directives (corrections require approval).
+                                Continuously learn your communication style and preferences to tailor responses automatically.
                               </div>
                             </div>
                             <Switch
@@ -3083,7 +3086,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <div>
                               <div className="text-xs font-medium text-[var(--text-primary)]">Workspace-Strict Memory</div>
                               <div className="text-[11px] text-[var(--text-secondary)]">
-                                Restrict injected facts strictly to the currently active workspace folder.
+                                Keep project context isolated to the active workspace.
                               </div>
                             </div>
                             <Switch
@@ -3101,6 +3104,58 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 })();
                               }}
                             />
+                          </div>
+
+                          <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border-subtle)] flex-wrap">
+                            <div>
+                              <div className="text-xs font-medium text-[var(--text-primary)]">Learned Memory</div>
+                              <div className="text-[11px] text-[var(--text-secondary)]">
+                                Wipe all learned facts and communication preferences in one click.
+                              </div>
+                            </div>
+                            {confirmClearMemory ? (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmClearMemory(false)}
+                                  disabled={clearingMemory}
+                                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid="confirm-clear-learned-memory-btn"
+                                  disabled={clearingMemory}
+                                  onClick={() => {
+                                    void (async () => {
+                                      setClearingMemory(true);
+                                      try {
+                                        await clearAllPersonalMemories();
+                                        setConfirmClearMemory(false);
+                                        onToast?.('Cleared all learned memory');
+                                      } catch {
+                                        onToast?.('Failed to clear learned memory');
+                                      } finally {
+                                        setClearingMemory(false);
+                                      }
+                                    })();
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-500 disabled:opacity-50"
+                                >
+                                  {clearingMemory ? 'Clearing…' : 'Confirm Clear'}
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                data-testid="clear-learned-memory-btn"
+                                onClick={() => setConfirmClearMemory(true)}
+                                className="px-3 py-1.5 rounded-xl text-xs font-semibold border border-rose-500/35 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 transition-colors"
+                              >
+                                Clear Learned Memory
+                              </button>
+                            )}
                           </div>
                         </div>
                       </div>

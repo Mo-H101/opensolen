@@ -218,7 +218,7 @@ def test_consolidation_gates_pending_approval_and_bitemporal_superseding(tmp_pat
                 "dimension": "avoidance",
                 "rule": "Avoid using emojis in responses.",
                 "signal_type": "user_correction",
-                "confidence": 0.85,
+                "confidence": 0.78,
                 "evidence_quote": "Stop using emojis",
             },
         ],
@@ -235,7 +235,7 @@ def test_consolidation_gates_pending_approval_and_bitemporal_superseding(tmp_pat
     assert len(res["active_directives"]) == 1
     assert res["active_directives"][0]["dimension"] == "verbosity"
     assert len(res["pending_directives"]) == 1
-    assert res["pending_directives"][0]["status"] == "pending_approval"
+    assert res["pending_directives"][0]["status"] == "observing"
 
     # Bi-temporal superseding on same entity_key with updated fact
     res2 = store.consolidate_extraction(

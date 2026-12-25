@@ -58,6 +58,7 @@ class FreeLLMAPIClient:
 
     def __init__(self) -> None:
         self._client: Optional[httpx.AsyncClient] = None
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
         self._catalog_ids: list[str] = []
         self._catalog_fetched_at: float = 0.0
         self._catalog_ttl_seconds: float = 300.0
@@ -97,7 +98,12 @@ class FreeLLMAPIClient:
 
     async def startup(self) -> None:
         """Create the shared pooled AsyncClient (called in FastAPI lifespan)."""
-        if self._client is None or self._client.is_closed:
+        current_loop = asyncio.get_running_loop()
+        loop_changed = (
+            self._client_loop is not None
+            and (self._client_loop is not current_loop or self._client_loop.is_closed())
+        )
+        if self._client is None or self._client.is_closed or loop_changed:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(
                     connect=10.0,
@@ -110,12 +116,23 @@ class FreeLLMAPIClient:
                     max_keepalive_connections=20,
                 ),
             )
+            self._client_loop = current_loop
 
     async def aclose(self) -> None:
         """Close the shared AsyncClient cleanly on shutdown."""
-        if self._client is not None and not self._client.is_closed:
-            await self._client.aclose()
+        client = self._client
+        client_loop = self._client_loop
         self._client = None
+        self._client_loop = None
+        if client is not None and not client.is_closed:
+            try:
+                current_loop = asyncio.get_running_loop()
+                if client_loop is None or (
+                    client_loop is current_loop and not client_loop.is_closed()
+                ):
+                    await client.aclose()
+            except RuntimeError:
+                pass
 
     async def recycle_pool(self) -> None:
         """Close stale HTTP connections and recreate the pooled AsyncClient (e.g. after sleep/hibernate)."""
@@ -123,7 +140,12 @@ class FreeLLMAPIClient:
         await self.startup()
 
     async def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
+        current_loop = asyncio.get_running_loop()
+        if (
+            self._client is None
+            or self._client.is_closed
+            or self._client_loop is not current_loop
+        ):
             await self.startup()
         assert self._client is not None
         return self._client

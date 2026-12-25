@@ -4,6 +4,7 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { MemoryDrawer } from '../components/MemoryDrawer';
 import { MessageBubble } from '../components/MessageBubble';
 import { Composer } from '../components/Composer';
+import { SettingsView } from '../components/SettingsView';
 import * as api from '../api/opensolen';
 import type { UIMessage } from '../types/chat';
 
@@ -12,68 +13,90 @@ vi.mock('../api/opensolen', async () => {
   return {
     ...actual,
     fetchPersonalMemories: vi.fn(),
-    createPersonalFact: vi.fn(),
-    updatePersonalFact: vi.fn(),
-    deletePersonalFact: vi.fn(),
-    approvePersonalDirective: vi.fn(),
-    dismissPersonalDirective: vi.fn(),
-    deletePersonalDirective: vi.fn(),
-    resetPersonaDirectives: vi.fn(),
-    restorePersonalSnapshot: vi.fn(),
     clearAllPersonalMemories: vi.fn(),
     patchSettings: vi.fn(),
+    getSettings: vi.fn(),
+    getVaultStatus: vi.fn(),
+    fetchRemoteAccessInfo: vi.fn(),
     fetchMemoryNotes: vi.fn(),
+    fetchMemoryNote: vi.fn(),
     resolveApiUrl: (u: string) => u,
   };
 });
 
-describe('Task Q — Personal Intelligence & Transparent Memory UX', () => {
+describe('Task Q / Task Y — Ambient Cross-Chat Memory, Clean Chat UI & Privacy Controls', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(api.fetchMemoryNotes).mockResolvedValue([]);
+    vi.mocked(api.fetchMemoryNotes).mockResolvedValue([
+      {
+        path: 'projects/opensolen.md',
+        title: 'OpenSolen Notes',
+        updated_at: '2026-12-25T10:00:00Z',
+        size: 120,
+      },
+    ]);
+    vi.mocked(api.fetchMemoryNote).mockResolvedValue({
+      path: 'projects/opensolen.md',
+      title: 'OpenSolen Notes',
+      content: '# OpenSolen Notes\n\nLocal-first assistant.',
+      updated_at: '2026-12-25T10:00:00Z',
+      size: 40,
+    });
     vi.mocked(api.patchSettings).mockResolvedValue({
       saved: true,
       restart_required: false,
       restart_reasons: [],
-      settings: {} as api.PatchSettingsResponse['settings'],
+      settings: {
+        privacy: {
+          cross_chat_memory_enabled: false,
+          personal_intelligence_enabled: true,
+          memory_workspace_strict: false,
+        },
+      } as unknown as api.PatchSettingsResponse['settings'],
+    });
+    vi.mocked(api.clearAllPersonalMemories).mockResolvedValue({
+      cleared: true,
+      deleted_facts: 3,
+      deleted_directives: 1,
     });
   });
 
-  it('MemoryDrawer renders Cross-Chat Memory & Personal Intelligence toggles, Facts add/pin/delete, Pending Suggestions, and Paused banner', async () => {
-    const initialFact: api.PersonalMemoryFact = {
-      id: 'fact_1',
-      category: 'environment',
-      entity_key: 'dev_os',
-      statement: 'User runs Windows 11 with PowerShell 5.1.',
-      scope: 'global',
-      provenance: 'user_declared',
-      trust_tier: 2,
-      confidence: 1.0,
-      is_pinned: false,
-      importance: 0.7,
-      reinforcement_count: 1,
-      status: 'active',
-      created_at: '2026-12-25T10:00:00Z',
-      last_confirmed_at: '2026-12-25T10:00:00Z',
-    };
-    const pendingDir: api.PersonalDirective = {
-      id: 'dir_pending_1',
-      target_persona: 'code_architect',
-      dimension: 'code_style',
-      rule: 'Prefer minimal targeted diffs.',
-      signal_type: 'user_correction',
-      provenance: 'user_inferred',
-      confidence: 0.88,
-      reinforcement_count: 1,
-      status: 'pending_approval',
-      created_at: '2026-12-25T10:00:00Z',
-      last_confirmed_at: '2026-12-25T10:00:00Z',
-    };
-
+  it('MemoryDrawer focuses cleanly on Markdown Notes + compact Active/Paused status without exposing raw facts or approval lists', async () => {
     vi.mocked(api.fetchPersonalMemories).mockResolvedValue({
-      facts: [initialFact],
+      facts: [
+        {
+          id: 'fact_1',
+          category: 'environment',
+          entity_key: 'dev_os',
+          statement: 'User runs Windows 11 with PowerShell 5.1.',
+          scope: 'global',
+          provenance: 'user_declared',
+          trust_tier: 2,
+          confidence: 1.0,
+          is_pinned: false,
+          importance: 0.7,
+          reinforcement_count: 1,
+          status: 'active',
+          created_at: '2026-12-25T10:00:00Z',
+          last_confirmed_at: '2026-12-25T10:00:00Z',
+        },
+      ],
       directives: [],
-      pending_directives: [pendingDir],
+      pending_directives: [
+        {
+          id: 'dir_pending_1',
+          target_persona: 'code_architect',
+          dimension: 'code_style',
+          rule: 'Prefer minimal targeted diffs.',
+          signal_type: 'user_correction',
+          provenance: 'user_inferred',
+          confidence: 0.8,
+          reinforcement_count: 1,
+          status: 'observing',
+          created_at: '2026-12-25T10:00:00Z',
+          last_confirmed_at: '2026-12-25T10:00:00Z',
+        },
+      ],
       snapshots: [],
       settings: {
         cross_chat_memory_enabled: true,
@@ -81,80 +104,64 @@ describe('Task Q — Personal Intelligence & Transparent Memory UX', () => {
         memory_workspace_strict: false,
       },
     });
-    vi.mocked(api.createPersonalFact).mockResolvedValue({
-      ...initialFact,
-      id: 'fact_2',
-      statement: 'User prefers pytest.',
-    });
-    vi.mocked(api.updatePersonalFact).mockResolvedValue({
-      ...initialFact,
-      is_pinned: true,
-    });
-    vi.mocked(api.deletePersonalFact).mockResolvedValue(undefined);
-    vi.mocked(api.approvePersonalDirective).mockResolvedValue({
-      ...pendingDir,
-      status: 'active',
-      provenance: 'user_declared',
-    });
 
-    const onToast = vi.fn();
+    const onOpenPrivacySettings = vi.fn();
     render(
       <MemoryDrawer
         isOpen={true}
         onClose={vi.fn()}
         isDark={true}
-        memoryStatus={{ connected: true, url: 'native://memory_engine', tool_count: 4, note_count: 0 }}
+        memoryStatus={{ connected: true, url: 'native://memory_engine', tool_count: 4, note_count: 1 }}
         onStatusChange={vi.fn()}
-        onToast={onToast}
+        onToast={vi.fn()}
+        onOpenPrivacySettings={onOpenPrivacySettings}
       />
     );
 
-    // Wait for initial fact to load
-    expect(await screen.findByText('User runs Windows 11 with PowerShell 5.1.')).toBeTruthy();
+    // Shows Markdown Notes & quiet Adaptive Memory status bar
+    expect(await screen.findByText('OpenSolen Notes')).toBeTruthy();
+    expect(screen.getByTestId('adaptive-memory-status-badge').textContent).toContain('Active');
 
-    // Pause Cross-Chat Memory -> shows exact Paused banner copy
-    const pauseToggle = screen.getByRole('switch', { name: 'Toggle Cross-Chat Memory' });
-    fireEvent.click(pauseToggle);
-    expect(
-      await screen.findByText('Paused — saved memories are kept but unused')
-    ).toBeTruthy();
+    // Quick link to Settings -> Privacy works
+    fireEvent.click(screen.getByTestId('memory-drawer-privacy-link'));
+    expect(onOpenPrivacySettings).toHaveBeenCalledTimes(1);
 
-    // Add a fact manually
-    fireEvent.click(screen.getByRole('button', { name: /Add Fact/i }));
-    fireEvent.change(screen.getByLabelText('New personal fact statement'), {
-      target: { value: 'User prefers pytest.' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Fact' }));
-    expect(await screen.findByText('User prefers pytest.')).toBeTruthy();
-
-    // Pin the original fact
-    const pinButtons = screen.getAllByRole('button', { name: 'Pin fact' });
-    fireEvent.click(pinButtons[0]);
-    await waitFor(() => {
-      expect(api.updatePersonalFact).toHaveBeenCalled();
-    });
-
-    // Delete a fact
-    const delButtons = screen.getAllByRole('button', { name: 'Delete fact' });
-    fireEvent.click(delButtons[0]);
-    await waitFor(() => {
-      expect(api.deletePersonalFact).toHaveBeenCalled();
-    });
-
-    // Switch to Personal Intelligence tab and approve Pending Suggestion
-    fireEvent.click(screen.getByRole('tab', { name: /Personal Intelligence/i }));
-    expect(await screen.findByText('Prefer minimal targeted diffs.')).toBeTruthy();
-    expect(screen.getByRole('switch', { name: 'Toggle Personal Intelligence' })).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
-    await waitFor(() => {
-      expect(api.approvePersonalDirective).toHaveBeenCalledWith('dir_pending_1');
-    });
+    // Raw internal facts and manual approval lists must NOT be exposed in MemoryDrawer
+    expect(screen.queryByText('User runs Windows 11 with PowerShell 5.1.')).toBeNull();
+    expect(screen.queryByText('Prefer minimal targeted diffs.')).toBeNull();
+    expect(screen.queryByRole('tab', { name: /Facts/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
   });
 
-  it('MessageBubble renders N memories applied attribution popover with Not relevant here and Forget actions', async () => {
-    const onForget = vi.fn();
-    const onSuppress = vi.fn();
+  it('MessageBubble keeps chat clutter-free without Memory +1 or N memories applied pills', () => {
+    const userMsg: UIMessage = {
+      id: 'user-1',
+      role: 'user',
+      content: 'Hi, my name is Alex and I use Windows 11.',
+      timestamp: '10:29 AM',
+      capturedMemories: {
+        captured_facts: [
+          {
+            id: 'fact_name',
+            category: 'identity',
+            entity_key: 'user.name',
+            statement: "User's name is Alex.",
+            scope: 'global',
+            provenance: 'user_declared',
+            trust_tier: 2,
+            confidence: 0.95,
+            is_pinned: true,
+            importance: 0.9,
+            reinforcement_count: 1,
+            status: 'active',
+            created_at: '2026-12-25T10:00:00Z',
+            last_confirmed_at: '2026-12-25T10:00:00Z',
+          },
+        ],
+        pending_directives: [],
+        active_directives: [],
+      },
+    };
     const assistantMsg: UIMessage = {
       id: 'asst-1',
       role: 'assistant',
@@ -168,17 +175,36 @@ describe('Task Q — Personal Intelligence & Transparent Memory UX', () => {
           provenance: 'user_declared',
           confirmed_date: '2026-12-25',
         },
-        {
-          id: 'dir_concise',
-          kind: 'directive',
-          statement: 'Keep replies concise.',
-          provenance: 'user_inferred',
-          confirmed_date: '2026-12-25',
-        },
       ],
     };
 
-    render(
+    const { rerender } = render(
+      <MessageBubble
+        msg={userMsg}
+        idx={0}
+        isDark={true}
+        isGenerating={false}
+        isLastStreaming={false}
+        agentMode={false}
+        deepThink={false}
+        pendingApproval={null}
+        copiedMsgId={null}
+        editingMsgId={null}
+        editingMsgDraft=""
+        onEditingDraftChange={vi.fn()}
+        onStartEdit={vi.fn()}
+        onCancelEdit={vi.fn()}
+        onSubmitEdit={vi.fn()}
+        onCopy={vi.fn()}
+        onRegenerate={vi.fn()}
+        onFeedback={vi.fn()}
+        onApprovalDecision={vi.fn()}
+      />
+    );
+    expect(screen.queryByTestId('memory-captured-pill')).toBeNull();
+    expect(screen.queryByText(/Memory \+1/i)).toBeNull();
+
+    rerender(
       <MessageBubble
         msg={assistantMsg}
         idx={1}
@@ -200,24 +226,84 @@ describe('Task Q — Personal Intelligence & Transparent Memory UX', () => {
         onRegenerate={vi.fn()}
         onFeedback={vi.fn()}
         onApprovalDecision={vi.fn()}
-        onForgetMemory={onForget}
-        onSuppressMemory={onSuppress}
+      />
+    );
+    expect(screen.queryByTestId('memories-applied-pill')).toBeNull();
+    expect(screen.queryByText(/memories applied/i)).toBeNull();
+  });
+
+  it('SettingsView Privacy tab provides Cross-Chat Memory, Personal Intelligence, Workspace-Strict toggles and Clear Learned Memory button', async () => {
+    vi.mocked(api.getSettings).mockResolvedValue({
+      general: {
+        theme: 'dark',
+        palette: 'atelier-clay',
+        density: 'comfortable',
+        language: 'auto',
+        workspace_dir: '',
+        onboarding_completed: true,
+        onboarding_path: 'local',
+      },
+      privacy: {
+        cross_chat_memory_enabled: true,
+        personal_intelligence_enabled: true,
+        memory_workspace_strict: false,
+        remote_access_enabled: false,
+      },
+      secrets: {},
+    } as unknown as api.PatchSettingsResponse['settings']);
+    vi.mocked(api.getVaultStatus).mockResolvedValue({
+      backend: 'dpapi',
+      unlocked: true,
+      secret_count: 0,
+      has_legacy_env_keys: false,
+    } as unknown as api.VaultStatusResponse);
+    vi.mocked(api.fetchRemoteAccessInfo).mockResolvedValue({
+      passphrase_configured: false,
+      tailscale: { installed: false, serve_active: false },
+      lan: { url: null },
+    } as unknown as api.RemoteAccessNetworkInfo);
+
+    const onToast = vi.fn();
+    render(
+      <SettingsView
+        isOpen={true}
+        initialTab="privacy"
+        onClose={vi.fn()}
+        theme="dark"
+        palette="atelier-clay"
+        density="comfortable"
+        onSetTheme={vi.fn()}
+        onSetPalette={vi.fn()}
+        onSetDensity={vi.fn()}
+        simplifyChatControls={false}
+        onSetSimplifyChatControls={vi.fn()}
+        developerMode={false}
+        onSetDeveloperMode={vi.fn()}
+        rtlMode="auto"
+        onSetRtlMode={vi.fn()}
+        models={[{ id: 'auto', owned_by: 'Model Router' }]}
+        selectedModelId="auto"
+        onSelectModel={vi.fn()}
+        toolServers={[]}
+        ttsRate={1}
+        onSetTTSRate={vi.fn()}
+        onToast={onToast}
       />
     );
 
-    const pill = screen.getByTestId('memories-applied-pill');
-    expect(pill.textContent).toContain('2 memories applied');
+    expect(await screen.findByRole('switch', { name: 'Cross-Chat Memory' })).toBeTruthy();
+    expect(screen.getByRole('switch', { name: 'Personal Intelligence' })).toBeTruthy();
+    expect(screen.getByRole('switch', { name: 'Workspace-Strict Memory' })).toBeTruthy();
 
-    fireEvent.click(pill);
-    expect(await screen.findByText('User runs Windows 11 with PowerShell 5.1.')).toBeTruthy();
+    // Clear Learned Memory button with confirmation calls DELETE /api/memories/personal
+    fireEvent.click(screen.getByTestId('clear-learned-memory-btn'));
+    const confirmBtn = await screen.findByTestId('confirm-clear-learned-memory-btn');
+    fireEvent.click(confirmBtn);
 
-    const notRelevantBtns = screen.getAllByRole('button', { name: 'Not relevant here' });
-    fireEvent.click(notRelevantBtns[0]);
-    expect(onSuppress).toHaveBeenCalledWith('fact_win');
-
-    const forgetBtns = screen.getAllByRole('button', { name: 'Forget' });
-    fireEvent.click(forgetBtns[1]);
-    expect(onForget).toHaveBeenCalledWith('dir_concise', 'directive');
+    await waitFor(() => {
+      expect(api.clearAllPersonalMemories).toHaveBeenCalledTimes(1);
+      expect(onToast).toHaveBeenCalledWith('Cleared all learned memory');
+    });
   });
 
   it('Composer Incognito toggle locks cleanly for incognito chats after first message', async () => {

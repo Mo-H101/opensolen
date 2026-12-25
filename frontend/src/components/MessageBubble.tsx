@@ -2,7 +2,6 @@ import React, { useEffect, useId, useState } from 'react';
 import { BRAND } from '../config/brand';
 import {
   BookMarked,
-  Brain,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -142,10 +141,6 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onSwitchBranch,
   notebooks = [],
   onSaveResearchToNotebook,
-  onForgetMemory,
-  onSuppressMemory,
-  onApproveDirective,
-  onDismissDirective,
 }) => {
   const isUser = msg.role === 'user';
   const headingId = useId();
@@ -419,66 +414,6 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   className="px-4 py-2.5 rounded-2xl text-[var(--prose-font-size,15px)] leading-[1.6] whitespace-pre-wrap border border-[var(--user-bubble-border)] bg-[var(--user-bubble-bg)] text-[var(--text-primary)]"
                 >
                   {msg.content}
-                </div>
-              )}
-              {msg.capturedMemories && (msg.capturedMemories.captured_facts.length > 0 || msg.capturedMemories.pending_directives.length > 0) && (
-                <div
-                  data-testid="memory-captured-pill"
-                  className="flex flex-wrap items-center justify-end gap-1.5 mt-1.5"
-                >
-                  {msg.capturedMemories.captured_facts.map((fact) => (
-                    <span
-                      key={fact.id}
-                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] border ${
-                        isDark
-                          ? 'bg-indigo-500/10 border-indigo-500/25 text-indigo-300'
-                          : 'bg-indigo-50 border-indigo-200 text-indigo-700'
-                      }`}
-                    >
-                      <Brain className="w-3 h-3" />
-                      <span>Memory +1</span>
-                      {onForgetMemory && (
-                        <button
-                          type="button"
-                          onClick={() => void onForgetMemory(fact.id, 'fact')}
-                          className="underline hover:opacity-80 font-medium"
-                        >
-                          Undo
-                        </button>
-                      )}
-                    </span>
-                  ))}
-                  {msg.capturedMemories.pending_directives.map((dir) => (
-                    <span
-                      key={dir.id}
-                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] border ${
-                        isDark
-                          ? 'bg-amber-500/10 border-amber-500/25 text-amber-300'
-                          : 'bg-amber-50 border-amber-200 text-amber-800'
-                      }`}
-                    >
-                      <Sparkles className="w-3 h-3" />
-                      <span>Style suggestion +1</span>
-                      {onApproveDirective && (
-                        <button
-                          type="button"
-                          onClick={() => void onApproveDirective(dir.id)}
-                          className="underline hover:opacity-80 font-medium text-emerald-400"
-                        >
-                          Approve
-                        </button>
-                      )}
-                      {onDismissDirective && (
-                        <button
-                          type="button"
-                          onClick={() => void onDismissDirective(dir.id)}
-                          className="underline hover:opacity-80"
-                        >
-                          Dismiss
-                        </button>
-                      )}
-                    </span>
-                  ))}
                 </div>
               )}
               <div className="flex items-center justify-end gap-1.5 mt-1">
@@ -1023,88 +958,6 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   <ThumbsDown className="w-3.5 h-3.5" />
                 </button>
                 </div>
-
-                {msg.appliedMemories && msg.appliedMemories.length > 0 && (
-                  <PopoverRoot modal={false}>
-                    <PopoverTrigger
-                      data-testid="memories-applied-pill"
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] border transition-colors ${
-                        isDark
-                          ? 'bg-indigo-500/10 border-indigo-500/25 text-indigo-300 hover:bg-indigo-500/20'
-                          : 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
-                      }`}
-                    >
-                      <Brain className="w-3 h-3" />
-                      <span>
-                        {msg.appliedMemories.length === 1
-                          ? '1 memory applied'
-                          : `${msg.appliedMemories.length} memories applied`}
-                      </span>
-                    </PopoverTrigger>
-                    <PopoverPortal>
-                      <PopoverPositioner side="top" align="start">
-                        <PopoverPopup data-native-overlay="true" className="w-80 p-3 space-y-2">
-                          <div className="text-xs font-semibold flex items-center justify-between">
-                            <span>Applied Memories ({msg.appliedMemories.length})</span>
-                          </div>
-                          <div className="space-y-2 max-h-60 overflow-y-auto opensolen-scrollbar">
-                            {msg.appliedMemories.map((mem) => (
-                              <div
-                                key={mem.id}
-                                className={`rounded-lg border p-2 text-xs space-y-1.5 ${
-                                  isDark
-                                    ? 'border-white/[0.08] bg-white/[0.03]'
-                                    : 'border-slate-200 bg-slate-50'
-                                }`}
-                              >
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span
-                                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded ${
-                                      mem.provenance === 'user_declared'
-                                        ? 'bg-emerald-500/15 text-emerald-300'
-                                        : 'bg-sky-500/15 text-sky-300'
-                                    }`}
-                                  >
-                                    {mem.provenance === 'user_declared' ? 'Declared' : 'Inferred'}
-                                  </span>
-                                  {mem.confirmed_date && (
-                                    <span className="text-[10px] opacity-60">{mem.confirmed_date}</span>
-                                  )}
-                                </div>
-                                <p className="text-xs leading-snug">{mem.statement}</p>
-                                <div className="flex items-center gap-2 pt-0.5">
-                                  {onSuppressMemory && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void onSuppressMemory(mem.id)}
-                                      className="text-[11px] underline opacity-80 hover:opacity-100"
-                                    >
-                                      Not relevant here
-                                    </button>
-                                  )}
-                                  {onForgetMemory && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        void onForgetMemory(
-                                          mem.id,
-                                          mem.kind === 'directive' ? 'directive' : 'fact'
-                                        )
-                                      }
-                                      className="text-[11px] underline text-rose-400 hover:text-rose-300"
-                                    >
-                                      Forget
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </PopoverPopup>
-                      </PopoverPositioner>
-                    </PopoverPortal>
-                  </PopoverRoot>
-                )}
               </div>
             )}
           </div>

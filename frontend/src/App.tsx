@@ -35,7 +35,6 @@ import {
   fetchConversationExportHtml,
   fetchConversationMessagesPage,
   fetchConversations,
-  fetchDerivedMemories,
   fetchKnowledgeSources,
   fetchMemoryStatus,
   fetchModels,
@@ -333,11 +332,6 @@ export default function App() {
   const [deepThink, setDeepThink] = useState(false);
   const [escalate, setEscalate] = useState(false);
   const [incognitoMode, setIncognitoMode] = useState(false);
-  const [pendingDeleteConv, setPendingDeleteConv] = useState<{
-    convId: string;
-    count: number;
-    deleteDerived: boolean;
-  } | null>(null);
   const [input, setInput] = useState<string>(() => getDraftForConversation(null));
   const [showDashboard, setShowDashboard] = useState(false);
   const [loadingMoreMessages, setLoadingMoreMessages] = useState(false);
@@ -1255,8 +1249,7 @@ export default function App() {
     mobileDrawerOpen;
 
   const [hasDomPopoverOverlay, setHasDomPopoverOverlay] = useState(false);
-  const embeddedBrowserObscured =
-    hasOpenOverlay || Boolean(pendingDeleteConv) || hasDomPopoverOverlay;
+  const embeddedBrowserObscured = hasOpenOverlay || hasDomPopoverOverlay;
 
   // Always hide/close the native child WebView2 on page reload (Ctrl+R) or unload.
   useEffect(() => {
@@ -1535,19 +1528,6 @@ export default function App() {
   const handleDeleteChat = useCallback(
     async (e: React.MouseEvent, convId: string) => {
       e.stopPropagation();
-      try {
-        const derived = await fetchDerivedMemories(convId);
-        if (derived.total_count > 0) {
-          setPendingDeleteConv({
-            convId,
-            count: derived.total_count,
-            deleteDerived: true,
-          });
-          return;
-        }
-      } catch {
-        // If check fails, proceed with normal delete
-      }
       await executeDeleteChat(convId, false);
     },
     [executeDeleteChat]
@@ -3204,6 +3184,10 @@ export default function App() {
         memoryStatus={memoryStatus}
         onStatusChange={setMemoryStatus}
         onToast={showToast}
+        onOpenPrivacySettings={() => {
+          setMemoryDrawerOpen(false);
+          openSettingsAtTab('privacy');
+        }}
         refreshTrigger={memoryRefreshKey}
       />
 
@@ -3271,62 +3255,7 @@ export default function App() {
         onClose={() => setShortcutsModalOpen(false)}
       />
 
-      {pendingDeleteConv && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Delete conversation and derived memories"
-          data-testid="cascade-delete-dialog"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-        >
-          <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] p-5 shadow-2xl space-y-4">
-            <div className="space-y-1">
-              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                Delete conversation?
-              </h3>
-              <p className="text-xs text-[var(--text-secondary)]">
-                This chat created {pendingDeleteConv.count}{' '}
-                {pendingDeleteConv.count === 1 ? 'memory' : 'memories'} in your local Personal Intelligence store.
-              </p>
-            </div>
-            <label className="flex items-center gap-2 text-xs text-[var(--text-primary)] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={pendingDeleteConv.deleteDerived}
-                onChange={(e) =>
-                  setPendingDeleteConv((prev) =>
-                    prev ? { ...prev, deleteDerived: e.target.checked } : null
-                  )
-                }
-              />
-              <span>
-                Also delete {pendingDeleteConv.count}{' '}
-                {pendingDeleteConv.count === 1 ? 'memory' : 'memories'} created by this chat
-              </span>
-            </label>
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPendingDeleteConv(null)}
-                className="px-3 py-1.5 rounded-xl text-xs font-medium border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const target = pendingDeleteConv;
-                  setPendingDeleteConv(null);
-                  void executeDeleteChat(target.convId, target.deleteDerived);
-                }}
-                className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 text-white hover:bg-rose-500"
-              >
-                Delete
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+
 
       {/* Lazy-Loaded 3-Step First-Run Setup Wizard (M4.2) */}
       {wizardOpen && (

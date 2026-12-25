@@ -191,7 +191,7 @@ describe('Task W — Child WebView2 Lifecycle, Smooth Resize, Popover Hiding & D
     });
   });
 
-  it('marks the Applied Memories popover with data-native-overlay="true"', async () => {
+  it('keeps chat messages clutter-free without inline Applied Memories pills', () => {
     render(
       <MessageBubble
         msg={{
@@ -230,14 +230,8 @@ describe('Task W — Child WebView2 Lifecycle, Smooth Resize, Popover Hiding & D
       />
     );
 
-    const pill = screen.getByTestId('memories-applied-pill');
-    fireEvent.click(pill);
-
-    await waitFor(() => {
-      const overlayEl = document.querySelector('[data-native-overlay="true"]');
-      expect(overlayEl).not.toBeNull();
-      expect(overlayEl?.textContent).toContain('Applied Memories (1)');
-    });
+    expect(screen.queryByTestId('memories-applied-pill')).toBeNull();
+    expect(screen.getByText('Here is your personalized answer.')).toBeInTheDocument();
   });
 
   it('never renders AuthLockScreen in Tauri desktop mode on repeated authenticated:false and triggers beforeunload browser cleanup', async () => {

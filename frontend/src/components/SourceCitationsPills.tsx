@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, ExternalLink, FileText, Globe } from 'lucide-react';
+import { ChevronDown, ChevronRight, ExternalLink, FileText, Globe, PanelRightOpen } from 'lucide-react';
 import { RagSourceCitation, WebSourceCitation } from '../api/opensolen';
 import { handleExternalLinkClick } from '../utils/externalLinks';
 
@@ -7,6 +7,7 @@ interface SourceCitationsPillsProps {
   sources?: RagSourceCitation[];
   webSources?: WebSourceCitation[];
   isDark: boolean;
+  onOpenInSideBrowser?: (url: string, title?: string) => void;
 }
 
 const MONOGRAM_PALETTE = [
@@ -69,6 +70,7 @@ export const SourceCitationsPills: React.FC<SourceCitationsPillsProps> = ({
   sources,
   webSources,
   isDark,
+  onOpenInSideBrowser,
 }) => {
   const [webExpanded, setWebExpanded] = useState(false);
   const [ragExpanded, setRagExpanded] = useState(false);
@@ -188,13 +190,13 @@ export const SourceCitationsPills: React.FC<SourceCitationsPillsProps> = ({
               </div>
               <ul className="space-y-1.5 max-h-64 overflow-y-auto opensolen-scrollbar">
                 {safeWebSources.map((src) => (
-                  <li key={`${src.index}-${src.url}`}>
+                  <li key={`${src.index}-${src.url}`} className="flex items-start gap-1">
                     <a
                       href={src.url}
                       target="_blank"
                       rel="noopener noreferrer"
                       onClick={(e) => handleExternalLinkClick(e, src.url)}
-                      className="group/src flex items-start gap-2.5 p-2 rounded-xl border border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-l3)] transition-colors text-start"
+                      className="group/src flex-1 min-w-0 flex items-start gap-2.5 p-2 rounded-xl border border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-l3)] transition-colors text-start"
                     >
                       <span
                         aria-hidden="true"
@@ -219,6 +221,18 @@ export const SourceCitationsPills: React.FC<SourceCitationsPillsProps> = ({
                         )}
                       </div>
                     </a>
+                    {onOpenInSideBrowser && (
+                      <button
+                        type="button"
+                        data-testid="open-in-side-browser-btn"
+                        aria-label="Open in side browser"
+                        title="Open in side browser"
+                        onClick={() => onOpenInSideBrowser(src.url, src.title)}
+                        className="mt-1.5 p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--accent-text)] hover:bg-[var(--bg-l3)] transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                      >
+                        <PanelRightOpen className="w-3.5 h-3.5 rtl:-scale-x-100" aria-hidden="true" />
+                      </button>
+                    )}
                   </li>
                 ))}
               </ul>

@@ -435,6 +435,7 @@ export interface StreamCallbacks {
   onResearchProgress?: (data: ResearchProgressEvent) => void;
   onResearchPlan?: (data: ResearchPlan) => void;
   onResearchReport?: (data: ResearchReport) => void;
+  onBrowserState?: (data: BrowserLiveState) => void;
   onToolApprovalRequired?: (data: ToolApprovalRequest) => void;
   onToolStart?: (data: {
     id: string;
@@ -1236,6 +1237,8 @@ async function consumeSSE(
       callbacks.onResearchPlan?.(parsed as unknown as ResearchPlan);
     } else if (eventName === 'research_report') {
       callbacks.onResearchReport?.(parsed as unknown as ResearchReport);
+    } else if (eventName === 'browser_state') {
+      callbacks.onBrowserState?.(parsed as unknown as BrowserLiveState);
     } else if (eventName === 'tool_approval_required' || eventName === 'approval_required') {
       callbacks.onToolApprovalRequired?.({
         approval_id: String(parsed.approval_id || ''),
@@ -2354,4 +2357,148 @@ export async function importEnvToVault(envPath?: string): Promise<Record<string,
     body: JSON.stringify(envPath ? { env_path: envPath } : {}),
   });
   return parseJsonResponse<Record<string, unknown>>(res);
+}
+
+// --- Task P: Live Resizable Playwright Browser Split-Pane ---
+
+export type BrowserControlMode = 'agent' | 'user';
+
+export interface BrowserLiveState {
+  conversation_id: string;
+  active: boolean;
+  url: string;
+  title: string;
+  viewport_width: number;
+  viewport_height: number;
+  control_mode: BrowserControlMode;
+  last_frame_b64?: string | null;
+  last_frame_mime?: string;
+  has_frame?: boolean;
+  status_text: string;
+  updated_at: string;
+}
+
+export interface BrowserInputPayload {
+  conversation_id: string;
+  action: 'navigate' | 'back' | 'forward' | 'reload' | 'click' | 'type' | 'key' | 'scroll';
+  url?: string;
+  x_ratio?: number;
+  y_ratio?: number;
+  text?: string;
+  submit?: boolean;
+  key?: string;
+  delta_x?: number;
+  delta_y?: number;
+  standalone?: boolean;
+}
+
+export async function fetchBrowserState(
+  conversationId: string,
+  signal?: AbortSignal
+): Promise<BrowserLiveState> {
+  const res = await apiFetch(
+    `/api/browser/state?conversation_id=${encodeURIComponent(conversationId)}`,
+    { signal }
+  );
+  return parseJsonResponse<BrowserLiveState>(res);
+}
+
+export async function setBrowserControl(
+  conversationId: string,
+  mode: BrowserControlMode
+): Promise<{ ok: boolean; state: BrowserLiveState }> {
+  const res = await apiFetch('/api/browser/control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conversation_id: conversationId, mode }),
+  });
+  return parseJsonResponse<{ ok: boolean; state: BrowserLiveState }>(res);
+}
+
+export async function sendBrowserInput(
+  payload: BrowserInputPayload
+): Promise<{ ok: boolean; message?: string; state: BrowserLiveState }> {
+  const res = await apiFetch('/api/browser/input', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<{ ok: boolean; message?: string; state: BrowserLiveState }>(res);
+}
+
+export async function closeBrowserLive(
+  conversationId: string
+): Promise<{ ok: boolean; state: BrowserLiveState }> {
+  const res = await apiFetch('/api/browser/close', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conversation_id: conversationId }),
+  });
+  return parseJsonResponse<{ ok: boolean; state: BrowserLiveState }>(res);
+}
+
+export async function streamBrowserEvents(
+  conversationId: string,
+  handlers: {
+    onFrame?: (state: BrowserLiveState) => void;
+    onControl?: (state: BrowserLiveState) => void;
+    onClosed?: (state: BrowserLiveState) => void;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await apiFetch(
+    `/api/browser/stream?conversation_id=${encodeURIComponent(conversationId)}`,
+    {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      signal,
+    }
+  );
+  if (!res.ok || !res.body) {
+    throw new Error(`Browser stream unavailable (${res.status})`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const dispatch = (block: string) => {
+    const lines = block.split(/\r?\n/);
+    let eventName = 'frame';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+    try {
+      const parsed = JSON.parse(dataLines.join('\n')) as BrowserLiveState;
+      if (eventName === 'frame') {
+        handlers.onFrame?.(parsed);
+      } else if (eventName === 'control') {
+        handlers.onControl?.(parsed);
+      } else if (eventName === 'closed') {
+        handlers.onClosed?.(parsed);
+      }
+    } catch {
+      // Ignore malformed SSE payloads
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || '';
+      for (const block of blocks) {
+        if (block.trim()) dispatch(block);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }

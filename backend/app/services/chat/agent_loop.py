@@ -29,6 +29,7 @@ from fastapi import Request
 import logging
 
 from app.core.config import settings
+from app.services.browser_live import browser_live_broker
 from app.services.chat.conversation import add_message
 from app.services.continuity.context_manager import compact_chat_history
 from app.services.files.exceptions import (
@@ -1518,6 +1519,34 @@ async def run_agentic_stream(
                     )
                     continue
 
+            # 2b. Live Browser control handoff: if user took over Playwright control, pause cleanly before next browser step
+            browser_handback_note: Optional[str] = None
+            if server_id == "playwright":
+                if browser_live_broker.is_user_controlled(conversation_id):
+                    yield (
+                        "status",
+                        {
+                            "stage": "browser_paused",
+                            "message": "Paused — waiting for you to hand back browser control",
+                        },
+                    )
+                    proceed, browser_handback_note = await browser_live_broker.wait_for_agent_control(
+                        conversation_id,
+                        cancel_event=cancel_event,
+                    )
+                    if not proceed or cancel_event.is_set() or await _is_disconnected(request):
+                        outcome.stopped = True
+                        return
+                else:
+                    browser_handback_note = browser_live_broker.consume_handback_note(conversation_id)
+                if browser_handback_note:
+                    working_messages.append(
+                        {
+                            "role": "system",
+                            "content": browser_handback_note,
+                        }
+                    )
+
             # 3. Approved or read-only tool: execute via MCPManager
             args_preview = redact_text(
                 json.dumps(parsed_args, default=str, ensure_ascii=False)
@@ -1597,6 +1626,38 @@ async def run_agentic_stream(
             if saved_tool_images:
                 tool_result_payload["images"] = saved_tool_images
             yield ("tool_result", tool_result_payload)
+
+            # 3b. Live Browser frame capture & auto-open broadcast for Playwright actions
+            if server_id == "playwright":
+                page_url, page_title = browser_live_broker.extract_page_metadata(
+                    raw_tool_name,
+                    parsed_args,
+                    raw_output_text,
+                )
+                if raw_tool_images:
+                    last_frame = raw_tool_images[-1]
+                    browser_live_broker.publish_frame(
+                        conversation_id,
+                        frame_b64=last_frame.get("data"),
+                        frame_mime=last_frame.get("mime_type") or "image/png",
+                        url=page_url,
+                        title=page_title,
+                        status_text="Agent browsing…",
+                        activate=True,
+                    )
+                else:
+                    await browser_live_broker.capture_live_frame(
+                        conversation_id,
+                        timeout_seconds=4.0,
+                        fallback_url=page_url,
+                        fallback_title=page_title,
+                        status_text="Agent browsing…",
+                        broadcast=True,
+                    )
+                yield (
+                    "browser_state",
+                    browser_live_broker.get_state(conversation_id, include_frame=False),
+                )
 
             taint_store.record_tool_result(conversation_id, server_id, raw_tool_name)
             model_tool_content = (

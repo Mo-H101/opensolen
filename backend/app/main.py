@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from app.api.auth import AuthGateMiddleware, router as auth_router
 from app.api.backup import router as backup_router
+from app.api.browser_live import router as browser_live_router
 from app.api.chat import router as chat_router
 from app.api.conversations import router as conversations_router
 from app.api.dashboard import router as dashboard_router
@@ -392,6 +393,7 @@ app.include_router(notebooks_router)
 app.include_router(research_router)
 app.include_router(search_router)
 app.include_router(chat_router)
+app.include_router(browser_live_router)
 app.include_router(memories_router)
 app.include_router(files_router)
 app.include_router(knowledge_router)

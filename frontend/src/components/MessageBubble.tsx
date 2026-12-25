@@ -88,6 +88,7 @@ interface MessageBubbleProps {
     depthTier: 'focused' | 'comprehensive' | 'exhaustive';
   }) => void;
   onOpenResearchReport?: (report: ResearchReport) => void;
+  onOpenInSideBrowser?: (url: string, title?: string) => void;
   isSpeaking?: boolean;
   isLoadingSpeech?: boolean;
   ttsSupported?: boolean;
@@ -128,6 +129,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onPreviewArtifact,
   onStartResearch,
   onOpenResearchReport,
+  onOpenInSideBrowser,
   isSpeaking = false,
   isLoadingSpeech = false,
   ttsSupported = false,
@@ -597,6 +599,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   sources={msg.sources}
                   webSources={msg.webSources || msg.researchReport.used_sources}
                   isDark={isDark}
+                  onOpenInSideBrowser={onOpenInSideBrowser}
                 />
               </div>
             ) : msg.researchPlan ? null : shouldShowLoadingShimmer({
@@ -756,6 +759,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   sources={msg.sources}
                   webSources={msg.webSources}
                   isDark={isDark}
+                  onOpenInSideBrowser={onOpenInSideBrowser}
                 />
               </div>
             )}

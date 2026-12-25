@@ -44,6 +44,7 @@ interface ChatTranscriptProps {
     depthTier: 'focused' | 'comprehensive' | 'exhaustive';
   }) => void;
   onOpenResearchReport?: (report: ResearchReport) => void;
+  onOpenInSideBrowser?: (url: string, title?: string) => void;
   ttsSupported: boolean;
   speakingMsgId: string | null;
   ttsLoadingMsgId: string | null;
@@ -85,6 +86,7 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
   onPreviewArtifact,
   onStartResearch,
   onOpenResearchReport,
+  onOpenInSideBrowser,
   ttsSupported,
   speakingMsgId,
   ttsLoadingMsgId,
@@ -161,6 +163,7 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
         onPreviewArtifact={onPreviewArtifact}
         onStartResearch={onStartResearch}
         onOpenResearchReport={onOpenResearchReport}
+        onOpenInSideBrowser={onOpenInSideBrowser}
         ttsSupported={ttsSupported}
         isSpeaking={speakingMsgId === msg.id}
         isLoadingSpeech={ttsLoadingMsgId === msg.id}

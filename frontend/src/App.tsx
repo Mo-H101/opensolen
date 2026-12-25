@@ -3,6 +3,7 @@ import { BRAND } from './config/brand';
 import {
   AssistantProfile,
   AuthStatus,
+  BrowserLiveState,
   ImageAttachment,
   KnowledgeSource,
   MemoryStatus,
@@ -59,6 +60,7 @@ import {
   runTaskNow,
   saveResearchToNotebook,
   selectConversationBranch,
+  sendBrowserInput,
   toggleToolServer,
   updateNotebook,
   updateTask,
@@ -126,6 +128,7 @@ import { copyTextToClipboard } from './utils/clipboard';
 
 const ArtifactPreviewPane = lazy(() => import('./components/ArtifactPreviewPane'));
 const ResearchReportPane = lazy(() => import('./components/ResearchReportPane'));
+const LiveBrowserPane = lazy(() => import('./components/LiveBrowserPane'));
 const FirstRunWizard = lazy(() => import('./components/FirstRunWizard'));
 const SettingsView = lazy(() => import('./components/SettingsView'));
 
@@ -449,10 +452,11 @@ export default function App() {
   );
 
   const [activeResearchReport, setActiveResearchReport] = useState<ResearchReport | null>(null);
+  const [activeLiveBrowser, setActiveLiveBrowser] = useState<BrowserLiveState | null>(null);
   const prevConvIdRef = useRef<string | null>(activeConvId);
 
   // Scope right-side panes strictly to the active conversation so switching chats
-  // or starting a New Chat never leaves a prior chat's report or artifact open.
+  // or starting a New Chat never leaves a prior chat's report, artifact, or browser open.
   useEffect(() => {
     const prevId = prevConvIdRef.current;
     prevConvIdRef.current = activeConvId;
@@ -462,20 +466,68 @@ export default function App() {
     if (!isTempPromotion) {
       setActiveResearchReport(null);
       setActiveArtifact(null);
+      setActiveLiveBrowser(null);
     }
   }, [activeConvId]);
 
   const handleOpenResearchReport = useCallback((report: ResearchReport) => {
     setActiveArtifact(null);
+    setActiveLiveBrowser(null);
     setActiveResearchReport(report);
   }, []);
 
   const handleResearchReportReady = useCallback((report: ResearchReport) => {
     if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
       setActiveArtifact(null);
+      setActiveLiveBrowser(null);
       setActiveResearchReport(report);
     }
   }, []);
+
+  const handleBrowserStateUpdate = useCallback((state: BrowserLiveState) => {
+    if (!state || !state.active) return;
+    setActiveArtifact(null);
+    setActiveResearchReport(null);
+    setActiveLiveBrowser((prev) =>
+      prev && prev.conversation_id === state.conversation_id
+        ? { ...prev, ...state, last_frame_b64: state.last_frame_b64 ?? prev.last_frame_b64 }
+        : state
+    );
+  }, []);
+
+  const handleOpenInSideBrowser = useCallback(
+    (url: string, title?: string) => {
+      const convId = activeConvId || 'standalone-browser';
+      setActiveArtifact(null);
+      setActiveResearchReport(null);
+      setActiveLiveBrowser({
+        conversation_id: convId,
+        active: true,
+        url,
+        title: title || '',
+        viewport_width: 1280,
+        viewport_height: 720,
+        control_mode: 'user',
+        status_text: 'Opening page…',
+        updated_at: new Date().toISOString(),
+      });
+      void sendBrowserInput({
+        conversation_id: convId,
+        action: 'navigate',
+        url,
+        standalone: true,
+      })
+        .then((res) => {
+          if (res.state) {
+            setActiveLiveBrowser(res.state);
+          }
+        })
+        .catch((err) => {
+          showToast(err instanceof Error ? err.message : 'Failed to open URL in side browser');
+        });
+    },
+    [activeConvId, showToast]
+  );
 
   const {
     isGenerating,
@@ -520,6 +572,7 @@ export default function App() {
     setNotebooks,
     setMemoryStatus,
     onResearchReportReady: handleResearchReportReady,
+    onBrowserState: handleBrowserStateUpdate,
     showToast,
   });
 
@@ -1035,6 +1088,7 @@ export default function App() {
       if (convId !== activeConvId) {
         setActiveResearchReport(null);
         setActiveArtifact(null);
+        setActiveLiveBrowser(null);
       }
       setShowDashboard(false);
       setActiveConvId(convId);
@@ -1141,6 +1195,7 @@ export default function App() {
     stopSpeaking();
     setActiveResearchReport(null);
     setActiveArtifact(null);
+    setActiveLiveBrowser(null);
     setShowDashboard(false);
     setActiveConvId(null);
     setInput(getDraftForConversation(null));
@@ -1155,6 +1210,7 @@ export default function App() {
     stopSpeaking();
     setActiveResearchReport(null);
     setActiveArtifact(null);
+    setActiveLiveBrowser(null);
     setShowDashboard(true);
     setActiveConvId(null);
     setActiveNotebookId(null);
@@ -2435,10 +2491,12 @@ export default function App() {
               onApprovalDecision={handleToolApprovalDecision}
               onPreviewArtifact={(artifact) => {
                 setActiveResearchReport(null);
+                setActiveLiveBrowser(null);
                 setActiveArtifact(artifact);
               }}
               onStartResearch={(payload) => void handleStartResearchPlan(payload)}
               onOpenResearchReport={handleOpenResearchReport}
+              onOpenInSideBrowser={handleOpenInSideBrowser}
               ttsSupported={ttsSupported}
               speakingMsgId={speakingMsgId}
               ttsLoadingMsgId={ttsLoadingMsgId}
@@ -2446,7 +2504,7 @@ export default function App() {
               onSwitchBranch={(messageId) => void handleSwitchBranch(messageId)}
               notebooks={notebooks}
               onSaveResearchToNotebook={handleSaveResearchToNotebook}
-              artifactOpen={Boolean(activeArtifact || activeResearchReport)}
+              artifactOpen={Boolean(activeArtifact || activeResearchReport || activeLiveBrowser)}
               hasMoreMessages={Boolean(activeConversation.hasMoreMessages)}
               loadingMoreMessages={loadingMoreMessages}
               onLoadEarlierMessages={() => void handleLoadEarlierMessages()}
@@ -2513,7 +2571,7 @@ export default function App() {
         )}
       </main>
 
-      {(activeArtifact || activeResearchReport) && (
+      {(activeArtifact || activeResearchReport || activeLiveBrowser) && (
         <>
           <SplitPaneResizer
             widthPct={rightPaneWidthPct}
@@ -2563,6 +2621,23 @@ export default function App() {
                   onClose={() => setActiveResearchReport(null)}
                   notebooks={notebooks}
                   onSaveResearchToNotebook={handleSaveResearchToNotebook}
+                  onOpenInSideBrowser={handleOpenInSideBrowser}
+                  embeddedInSplit
+                />
+              </Suspense>
+            ) : activeLiveBrowser ? (
+              <Suspense
+                fallback={
+                  <aside className="w-full h-full border-s border-[var(--border-subtle)] bg-[var(--bg-l0)] flex items-center justify-center text-xs text-[var(--text-muted)]">
+                    Loading live browser…
+                  </aside>
+                }
+              >
+                <LiveBrowserPane
+                  conversationId={activeLiveBrowser.conversation_id}
+                  initialState={activeLiveBrowser}
+                  isDark={isDark}
+                  onClose={() => setActiveLiveBrowser(null)}
                   embeddedInSplit
                 />
               </Suspense>

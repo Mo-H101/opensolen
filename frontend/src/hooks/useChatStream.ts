@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AttachedFileMeta,
+  BrowserLiveState,
   ImageAttachment,
   KnowledgeSource,
   MemoryStatus,
@@ -73,6 +74,7 @@ interface UseChatStreamOptions {
   setNotebooks: React.Dispatch<React.SetStateAction<NotebookSummary[]>>;
   setMemoryStatus: React.Dispatch<React.SetStateAction<MemoryStatus | null>>;
   onResearchReportReady?: (report: ResearchReport) => void;
+  onBrowserState?: (state: BrowserLiveState) => void;
   showToast: (msg: string) => void;
 }
 
@@ -100,6 +102,7 @@ export function useChatStream({
   setNotebooks,
   setMemoryStatus,
   onResearchReportReady,
+  onBrowserState,
   showToast,
 }: UseChatStreamOptions) {
   const [isGenerating, setIsGenerating] = useState(false);
@@ -508,6 +511,9 @@ export function useChatStream({
                 )
               );
               onResearchReportReady?.(report);
+            },
+            onBrowserState: (browserState) => {
+              onBrowserState?.(browserState);
             },
             onToolApprovalRequired: (approval) => {
               setPendingApproval(approval);
@@ -2022,6 +2028,9 @@ export function useChatStream({
                 )
               );
               onResearchReportReady?.(report);
+            },
+            onBrowserState: (browserState) => {
+              onBrowserState?.(browserState);
             },
             onDone: ({
               message_id,

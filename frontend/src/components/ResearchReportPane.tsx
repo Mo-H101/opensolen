@@ -11,6 +11,7 @@ import {
   FileText,
   ListTree,
   Loader2,
+  PanelRightOpen,
   Plus,
   X,
 } from 'lucide-react';
@@ -42,6 +43,7 @@ interface ResearchReportPaneProps {
     notebook_id?: number | null;
     new_notebook_name?: string | null;
   }) => Promise<void>;
+  onOpenInSideBrowser?: (url: string, title?: string) => void;
   embeddedInSplit?: boolean;
 }
 
@@ -64,6 +66,7 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
   onClose,
   notebooks = [],
   onSaveResearchToNotebook,
+  onOpenInSideBrowser,
   embeddedInSplit = false,
 }) => {
   const [tocOpen, setTocOpen] = useState(false);
@@ -230,13 +233,13 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
     if (!safeUrl) return null;
     const domain = extractDomainLabel(safeUrl, src.domain);
     return (
-      <li key={`${idx}-${safeUrl}`}>
+      <li key={`${idx}-${safeUrl}`} className="flex items-start gap-1">
         <a
           href={safeUrl}
           target="_blank"
           rel="noopener noreferrer"
           onClick={(e) => handleExternalLinkClick(e, safeUrl)}
-          className="group/row flex items-start gap-2.5 p-2 rounded-xl border border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-l3)] transition-colors text-start"
+          className="group/row flex-1 min-w-0 flex items-start gap-2.5 p-2 rounded-xl border border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-l3)] transition-colors text-start"
         >
           <span
             aria-hidden="true"
@@ -259,6 +262,18 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
             )}
           </div>
         </a>
+        {onOpenInSideBrowser && (
+          <button
+            type="button"
+            data-testid="open-in-side-browser-btn"
+            aria-label="Open in side browser"
+            title="Open in side browser"
+            onClick={() => onOpenInSideBrowser(safeUrl, src.title)}
+            className="mt-1.5 p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--accent-text)] hover:bg-[var(--bg-l3)] transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+          >
+            <PanelRightOpen className="w-3.5 h-3.5 rtl:-scale-x-100" aria-hidden="true" />
+          </button>
+        )}
       </li>
     );
   };

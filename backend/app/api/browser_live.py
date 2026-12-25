@@ -7,6 +7,7 @@ Endpoints:
 - POST /api/browser/control
 - POST /api/browser/input
 - POST /api/browser/close
+- POST /api/browser/register-cdp
 """
 
 from __future__ import annotations
@@ -45,6 +46,10 @@ class BrowserInputRequest(BaseModel):
 
 class BrowserCloseRequest(BaseModel):
     conversation_id: str = Field(..., min_length=1, max_length=200)
+
+
+class BrowserRegisterCdpRequest(BaseModel):
+    cdp_url: str = Field(..., min_length=1, max_length=256)
 
 
 def _format_sse(event_name: str, payload: dict[str, Any]) -> str:
@@ -126,3 +131,11 @@ async def send_browser_input(body: BrowserInputRequest) -> dict[str, Any]:
 async def close_browser_live(body: BrowserCloseRequest) -> dict[str, Any]:
     state = browser_live_broker.close_session(body.conversation_id)
     return {"ok": True, "state": state}
+
+
+@router.post("/register-cdp")
+async def register_browser_cdp(body: BrowserRegisterCdpRequest) -> dict[str, Any]:
+    try:
+        return await browser_live_broker.register_cdp_endpoint(body.cdp_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

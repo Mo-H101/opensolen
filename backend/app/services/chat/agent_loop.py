@@ -1519,9 +1519,25 @@ async def run_agentic_stream(
                     )
                     continue
 
-            # 2b. Live Browser control handoff: if user took over Playwright control, pause cleanly before next browser step
+            # 2b. Live Browser control handoff: ensure desktop embedded browser is open & visible, and pause cleanly if user took control
             browser_handback_note: Optional[str] = None
             if server_id == "playwright":
+                if browser_live_broker.has_desktop_cdp:
+                    initial_url = (
+                        str(parsed_args.get("url") or "").strip()
+                        if isinstance(parsed_args, dict)
+                        else ""
+                    )
+                    browser_live_broker.publish_frame(
+                        conversation_id,
+                        url=initial_url or None,
+                        status_text="Agent browsing…",
+                        activate=True,
+                    )
+                    yield (
+                        "browser_state",
+                        browser_live_broker.get_state(conversation_id, include_frame=False),
+                    )
                 if browser_live_broker.is_user_controlled(conversation_id):
                     yield (
                         "status",
@@ -1640,6 +1656,14 @@ async def run_agentic_stream(
                         conversation_id,
                         frame_b64=last_frame.get("data"),
                         frame_mime=last_frame.get("mime_type") or "image/png",
+                        url=page_url,
+                        title=page_title,
+                        status_text="Agent browsing…",
+                        activate=True,
+                    )
+                elif browser_live_broker.has_desktop_cdp:
+                    browser_live_broker.publish_frame(
+                        conversation_id,
                         url=page_url,
                         title=page_title,
                         status_text="Agent browsing…",

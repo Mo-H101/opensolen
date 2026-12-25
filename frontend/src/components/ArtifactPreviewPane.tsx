@@ -134,6 +134,8 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
   const zoomRef = useRef<number>(1);
   const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const panDragRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null);
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const lastPinchDistRef = useRef<number | null>(null);
 
   zoomRef.current = zoom;
   panRef.current = pan;
@@ -195,23 +197,38 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
     return () => window.cancelAnimationFrame(rafId);
   }, [artifact.code, artifact.language, isZoomablePreview, mermaidSvg, computeFitScale]);
 
-  // Native non-passive capture-phase wheel listener for smooth Windows Precision Touchpad
-  // pinch-zoom (ctrlKey) & two-finger pan without triggering WebView2 page zoom.
+  // Window-level non-passive capture-phase wheel listener for smooth Windows WebView2
+  // trackpad pinch-to-zoom (ctrlKey/metaKey) & two-finger pan without zooming the app window.
   useEffect(() => {
-    const viewport = diagramViewportRef.current;
-    if (!viewport || !isZoomablePreview) return;
+    if (!isZoomablePreview) return;
+
+    const isPointInsideViewport = (e: WheelEvent, viewport: HTMLDivElement): boolean => {
+      const rect = viewport.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        return (
+          e.clientX >= rect.left &&
+          e.clientX <= rect.right &&
+          e.clientY >= rect.top &&
+          e.clientY <= rect.bottom
+        );
+      }
+      // Fallback for zero-sized layout environments (e.g. jsdom unit tests)
+      return e.target instanceof Node && viewport.contains(e.target);
+    };
 
     const handleWheel = (e: WheelEvent) => {
-      if (e.cancelable) {
-        e.preventDefault();
-      }
+      const viewport = diagramViewportRef.current;
+      if (!viewport || !isPointInsideViewport(e, viewport)) return;
+
       if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
         e.stopPropagation();
         const rect = viewport.getBoundingClientRect();
         const cx = e.clientX - (rect.left + rect.width / 2);
         const cy = e.clientY - (rect.top + rect.height / 2);
         const prevZoom = zoomRef.current;
-        const factor = Math.exp(-e.deltaY * 0.008);
+        const clampedDelta = Math.max(-12, Math.min(12, e.deltaY));
+        const factor = Math.exp(-clampedDelta * 0.015);
         const nextZoom = clampZoom(prevZoom * factor);
         if (nextZoom !== prevZoom) {
           const ratio = nextZoom / prevZoom;
@@ -223,6 +240,9 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
           setPan(nextPan);
         }
       } else {
+        if (e.cancelable) {
+          e.preventDefault();
+        }
         setPan((prev) => ({
           x: prev.x - e.deltaX,
           y: prev.y - e.deltaY,
@@ -230,8 +250,70 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
       }
     };
 
-    viewport.addEventListener('wheel', handleWheel, { passive: false, capture: true });
-    return () => viewport.removeEventListener('wheel', handleWheel, { capture: true });
+    window.addEventListener('wheel', handleWheel, { passive: false, capture: true });
+    return () => window.removeEventListener('wheel', handleWheel, { capture: true });
+  }, [isZoomablePreview]);
+
+  // Two-finger PointerEvent pinch-to-zoom for touchscreens and touchpads emitting touch pointers
+  useEffect(() => {
+    const viewport = diagramViewportRef.current;
+    if (!viewport || !isZoomablePreview) return;
+
+    const pointers = activePointersRef.current;
+
+    const getPinchDistance = (): number | null => {
+      if (pointers.size < 2) return null;
+      const iter = pointers.values();
+      const p1 = iter.next().value;
+      const p2 = iter.next().value;
+      if (!p1 || !p2) return null;
+      return Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse') return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 2) {
+        lastPinchDistRef.current = getPinchDistance();
+      }
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (!pointers.has(e.pointerId)) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 2) {
+        const nextDist = getPinchDistance();
+        const prevDist = lastPinchDistRef.current;
+        if (nextDist && prevDist && prevDist > 0) {
+          const ratio = nextDist / prevDist;
+          const nextZoom = clampZoom(zoomRef.current * ratio);
+          if (nextZoom !== zoomRef.current) {
+            setZoom(nextZoom);
+          }
+        }
+        lastPinchDistRef.current = nextDist;
+      }
+    };
+
+    const handlePointerEnd = (e: PointerEvent) => {
+      pointers.delete(e.pointerId);
+      if (pointers.size < 2) {
+        lastPinchDistRef.current = null;
+      }
+    };
+
+    viewport.addEventListener('pointerdown', handlePointerDown);
+    viewport.addEventListener('pointermove', handlePointerMove);
+    viewport.addEventListener('pointerup', handlePointerEnd);
+    viewport.addEventListener('pointercancel', handlePointerEnd);
+    return () => {
+      pointers.clear();
+      lastPinchDistRef.current = null;
+      viewport.removeEventListener('pointerdown', handlePointerDown);
+      viewport.removeEventListener('pointermove', handlePointerMove);
+      viewport.removeEventListener('pointerup', handlePointerEnd);
+      viewport.removeEventListener('pointercancel', handlePointerEnd);
+    };
   }, [isZoomablePreview]);
 
   // Click-and-drag panning listeners

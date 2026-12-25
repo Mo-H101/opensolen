@@ -18,9 +18,19 @@ export interface DesktopBootstrapPayload {
   ipcHeader: string;
 }
 
+interface TauriEventPayload<T> {
+  payload: T;
+}
+
 interface TauriInvokeRuntime {
   core?: {
     invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+  event?: {
+    listen?: <T>(
+      event: string,
+      handler: (event: TauriEventPayload<T>) => void
+    ) => Promise<() => void>;
   };
 }
 
@@ -53,6 +63,10 @@ function getTauriInvoke(): (<T>(cmd: string, args?: Record<string, unknown>) => 
 
 export function isTauriDesktopRuntime(): boolean {
   return getTauriInvoke() !== null;
+}
+
+export function isTauriDesktop(): boolean {
+  return isTauriDesktopRuntime();
 }
 
 async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Promise<void> {
@@ -386,6 +400,96 @@ export async function pickDesktopWorkspaceFolder(): Promise<string | null> {
       return selected.trim();
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+export interface EmbeddedBrowserInfo {
+  cdpPort: number;
+  cdpUrl: string;
+  url: string;
+}
+
+export interface BrowserNavigatedEvent {
+  url: string;
+  title: string;
+}
+
+export async function openEmbeddedBrowser(
+  url: string,
+  x: number,
+  y: number,
+  width: number,
+  height: number
+): Promise<EmbeddedBrowserInfo | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return invoke<EmbeddedBrowserInfo>('open_embedded_browser', {
+    url,
+    x,
+    y,
+    width,
+    height,
+  });
+}
+
+export async function setEmbeddedBrowserBounds(
+  x: number,
+  y: number,
+  width: number,
+  height: number
+): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('set_embedded_browser_bounds', { x, y, width, height });
+}
+
+export async function setEmbeddedBrowserVisible(visible: boolean): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('set_embedded_browser_visible', { visible });
+}
+
+export async function embeddedBrowserNavigate(url: string): Promise<EmbeddedBrowserInfo | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return invoke<EmbeddedBrowserInfo>('embedded_browser_navigate', { url });
+}
+
+export async function embeddedBrowserNavAction(
+  action: 'back' | 'forward' | 'reload'
+): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('embedded_browser_nav_action', { action });
+}
+
+export async function closeEmbeddedBrowser(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('close_embedded_browser');
+}
+
+export async function getEmbeddedBrowserCdpInfo(): Promise<EmbeddedBrowserInfo | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return invoke<EmbeddedBrowserInfo | null>('get_embedded_browser_cdp_info');
+}
+
+export async function listenEmbeddedBrowserNavigated(
+  handler: (payload: BrowserNavigatedEvent) => void
+): Promise<(() => void) | null> {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as { __TAURI__?: TauriInvokeRuntime };
+  const listenFn = win.__TAURI__?.event?.listen;
+  if (typeof listenFn !== 'function') return null;
+  try {
+    return await listenFn<BrowserNavigatedEvent>('opensolen-browser-navigated', (evt) => {
+      if (evt && evt.payload) {
+        handler(evt.payload);
+      }
+    });
   } catch {
     return null;
   }

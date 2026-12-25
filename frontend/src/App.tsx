@@ -76,10 +76,13 @@ import {
 } from './api/opensolen';
 import { Upload } from 'lucide-react';
 import {
+  closeEmbeddedBrowser,
   exportHtmlToDesktopPdf,
   initDesktopBootstrap,
+  isTauriDesktop,
   isTauriDesktopRuntime,
   pickDesktopWorkspaceFolder,
+  setEmbeddedBrowserVisible,
   syncDesktopActiveWork,
 } from './api/desktopIpc';
 import type { ArtifactPayload } from './components/ArtifactPreviewPane';
@@ -479,6 +482,10 @@ export default function App() {
       setActiveResearchReport(null);
       setActiveArtifact(null);
       setActiveLiveBrowser(null);
+      if (isTauriDesktop()) {
+        void setEmbeddedBrowserVisible(false).catch(() => {});
+        void closeEmbeddedBrowser().catch(() => {});
+      }
     }
   }, [activeConvId]);
 
@@ -523,20 +530,22 @@ export default function App() {
         status_text: 'Opening page…',
         updated_at: new Date().toISOString(),
       });
-      void sendBrowserInput({
-        conversation_id: convId,
-        action: 'navigate',
-        url,
-        standalone: true,
-      })
-        .then((res) => {
-          if (res.state) {
-            setActiveLiveBrowser(res.state);
-          }
+      if (!isTauriDesktop()) {
+        void sendBrowserInput({
+          conversation_id: convId,
+          action: 'navigate',
+          url,
+          standalone: true,
         })
-        .catch((err) => {
-          showToast(err instanceof Error ? err.message : 'Failed to open URL in side browser');
-        });
+          .then((res) => {
+            if (res.state) {
+              setActiveLiveBrowser(res.state);
+            }
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : 'Failed to open URL in side browser');
+          });
+      }
     },
     [activeConvId, showToast]
   );
@@ -1029,6 +1038,42 @@ export default function App() {
     tasksDrawerOpen ||
     notebookModalOpen ||
     mobileDrawerOpen;
+
+  const [hasDomPopoverOverlay, setHasDomPopoverOverlay] = useState(false);
+  const embeddedBrowserObscured =
+    hasOpenOverlay || Boolean(pendingDeleteConv) || hasDomPopoverOverlay;
+
+  // Native child WebView2 renders above HTML overlays: hide whenever any modal, drawer,
+  // or dropdown menu (Export/Model/etc.) opens, and restore cleanly when closed.
+  useEffect(() => {
+    if (!activeLiveBrowser || !isTauriDesktop()) {
+      setHasDomPopoverOverlay(false);
+      return;
+    }
+    const POPOVER_SELECTOR =
+      '[role="dialog"][data-open], [role="alertdialog"][data-open], [role="menu"][data-open], [role="listbox"][data-open], [data-radix-popper-content-wrapper]';
+    const checkDomOverlays = () => {
+      setHasDomPopoverOverlay(Boolean(document.querySelector(POPOVER_SELECTOR)));
+    };
+    checkDomOverlays();
+    const observer = new MutationObserver(checkDomOverlays);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-open', 'aria-expanded'],
+    });
+    return () => observer.disconnect();
+  }, [activeLiveBrowser]);
+
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    if (!activeLiveBrowser) {
+      void setEmbeddedBrowserVisible(false).catch(() => {});
+      return;
+    }
+    void setEmbeddedBrowserVisible(!embeddedBrowserObscured).catch(() => {});
+  }, [activeLiveBrowser, embeddedBrowserObscured]);
 
   const focusComposerIfSafe = useCallback(() => {
     if (
@@ -2805,6 +2850,7 @@ export default function App() {
                   isDark={isDark}
                   onClose={() => setActiveLiveBrowser(null)}
                   embeddedInSplit
+                  overlayObscured={embeddedBrowserObscured}
                 />
               </Suspense>
             ) : null}

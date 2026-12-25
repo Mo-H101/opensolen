@@ -28,6 +28,13 @@
     "allow-get-update-capabilities",
     "allow-open-external-url",
     "allow-open-exported-file",
-    "allow-pick-workspace-folder"
+    "allow-pick-workspace-folder",
+    "allow-open-embedded-browser",
+    "allow-set-embedded-browser-bounds",
+    "allow-set-embedded-browser-visible",
+    "allow-embedded-browser-navigate",
+    "allow-embedded-browser-nav-action",
+    "allow-close-embedded-browser",
+    "allow-get-embedded-browser-cdp-info"
   ]
 }

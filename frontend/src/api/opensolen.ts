@@ -2680,6 +2680,17 @@ export async function closeBrowserLive(
   return parseJsonResponse<{ ok: boolean; state: BrowserLiveState }>(res);
 }
 
+export async function registerBrowserCdp(
+  cdpUrl: string
+): Promise<{ ok: boolean; cdp_url: string }> {
+  const res = await apiFetch('/api/browser/register-cdp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cdp_url: cdpUrl }),
+  });
+  return parseJsonResponse<{ ok: boolean; cdp_url: string }>(res);
+}
+
 export async function streamBrowserEvents(
   conversationId: string,
   handlers: {

@@ -5,6 +5,7 @@
 #[allow(dead_code)]
 pub mod brand;
 mod job_object;
+pub mod live_browser;
 mod pdf_export;
 mod power_manager;
 #[cfg(test)]
@@ -703,6 +704,119 @@ fn get_update_capabilities(window: tauri::WebviewWindow) -> Result<UpdateCapabil
     Ok(current_update_capabilities())
 }
 
+#[tauri::command]
+fn open_embedded_browser(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    supervisor: State<'_, Arc<ServiceSupervisor>>,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<live_browser::EmbeddedBrowserInfo, String> {
+    live_browser::validate_embedded_browser_caller(window.label(), "open_embedded_browser")?;
+    live_browser::open_or_update_embedded_browser(
+        &window,
+        &app,
+        &supervisor.opensolen_root(),
+        browser_state.inner(),
+        &url,
+        x,
+        y,
+        width,
+        height,
+    )
+}
+
+#[tauri::command]
+fn set_embedded_browser_bounds(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    live_browser::validate_embedded_browser_caller(window.label(), "set_embedded_browser_bounds")?;
+    live_browser::update_embedded_browser_bounds(&app, x, y, width, height)
+}
+
+#[tauri::command]
+fn set_embedded_browser_visible(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+    visible: bool,
+) -> Result<(), String> {
+    live_browser::validate_embedded_browser_caller(window.label(), "set_embedded_browser_visible")?;
+    live_browser::update_embedded_browser_visible(&app, browser_state.inner(), visible)
+}
+
+#[tauri::command]
+fn embedded_browser_navigate(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+    url: String,
+) -> Result<live_browser::EmbeddedBrowserInfo, String> {
+    live_browser::validate_embedded_browser_caller(window.label(), "embedded_browser_navigate")?;
+    live_browser::navigate_embedded_browser(&app, browser_state.inner(), &url)
+}
+
+#[tauri::command]
+fn embedded_browser_nav_action(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    action: String,
+) -> Result<(), String> {
+    live_browser::validate_embedded_browser_caller(window.label(), "embedded_browser_nav_action")?;
+    live_browser::run_embedded_browser_nav_action(&app, &action)
+}
+
+#[tauri::command]
+fn close_embedded_browser(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+) -> Result<(), String> {
+    live_browser::validate_embedded_browser_caller(window.label(), "close_embedded_browser")?;
+    live_browser::hide_and_close_embedded_browser(&app, browser_state.inner())
+}
+
+#[tauri::command]
+fn get_embedded_browser_cdp_info(
+    window: tauri::WebviewWindow,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+) -> Result<Option<live_browser::EmbeddedBrowserInfo>, String> {
+    live_browser::validate_embedded_browser_caller(window.label(), "get_embedded_browser_cdp_info")?;
+    Ok(browser_state.get_info())
+}
+
+/// Disables WebView2 native pinch-to-zoom hijacking on the `main` window so Windows
+/// Precision Touchpad two-finger pinch delivers `wheel` (`ctrlKey: true`) events to JS
+/// (e.g., `ArtifactPreviewPane`) while preserving normal zoom controls.
+#[cfg(target_os = "windows")]
+fn configure_main_webview_pinch_zoom(window: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings5;
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |webview| unsafe {
+        if let Ok(core) = webview.controller().CoreWebView2() {
+            if let Ok(settings) = core.Settings() {
+                let _ = settings.SetIsZoomControlEnabled(true);
+                if let Ok(settings5) = settings.cast::<ICoreWebView2Settings5>() {
+                    let _ = settings5.SetIsPinchZoomEnabled(false);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn configure_main_webview_pinch_zoom(_window: &tauri::WebviewWindow) {}
+
 /// Formats the native error dialog message shown when the Microsoft Edge WebView2
 /// Evergreen Runtime is missing or corrupted on Windows.
 pub fn format_webview2_repair_message(error_detail: &str) -> String {
@@ -965,6 +1079,7 @@ pub fn run() {
     let supervisor = Arc::new(ServiceSupervisor::new(opensolen_root.clone()));
     let power_manager = Arc::new(PowerManager::new(opensolen_root.clone()));
     let exported_allowlist = Arc::new(ExportedFileAllowlist::new());
+    let embedded_browser = Arc::new(live_browser::EmbeddedBrowserState::new());
     let supervisor_for_setup = Arc::clone(&supervisor);
     let supervisor_for_exit = Arc::clone(&supervisor);
 
@@ -972,6 +1087,7 @@ pub fn run() {
         .manage(Arc::clone(&supervisor))
         .manage(Arc::clone(&power_manager))
         .manage(Arc::clone(&exported_allowlist))
+        .manage(Arc::clone(&embedded_browser))
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             reveal_main_window(app);
         }))
@@ -992,7 +1108,14 @@ pub fn run() {
             get_update_capabilities,
             open_external_url,
             open_exported_file,
-            pick_workspace_folder
+            pick_workspace_folder,
+            open_embedded_browser,
+            set_embedded_browser_bounds,
+            set_embedded_browser_visible,
+            embedded_browser_navigate,
+            embedded_browser_nav_action,
+            close_embedded_browser,
+            get_embedded_browser_cdp_info
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
@@ -1037,6 +1160,7 @@ pub fn run() {
             // before first paint so there is zero white titlebar flash.
             if let Some(main_win) = app.get_webview_window("main") {
                 apply_native_titlebar_theme(&main_win, true);
+                configure_main_webview_pinch_zoom(&main_win);
             }
 
             setup_tray(app, Arc::clone(&supervisor_for_setup))?;

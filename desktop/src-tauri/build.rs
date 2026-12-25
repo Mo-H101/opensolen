@@ -18,6 +18,13 @@ fn main() {
                 "open_external_url",
                 "open_exported_file",
                 "pick_workspace_folder",
+                "open_embedded_browser",
+                "set_embedded_browser_bounds",
+                "set_embedded_browser_visible",
+                "embedded_browser_navigate",
+                "embedded_browser_nav_action",
+                "close_embedded_browser",
+                "get_embedded_browser_cdp_info",
             ]),
         ),
     )

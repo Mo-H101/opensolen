@@ -221,14 +221,19 @@ def _build_stdio_server_params(
     base_dir: Optional[Path] = None,
     proxy_port: Optional[int] = None,
     quarantine_downloads_dir: Optional[Path] = None,
+    cdp_endpoint: Optional[str] = None,
 ) -> StdioServerParameters:
     """
     Construct StdioServerParameters from a server config entry, resolving any
     relative `cwd` or `--output-dir` paths against the backend directory and
     ensuring those directories exist before spawning the subprocess.
 
-    For Playwright MCP servers, enforces SSRF proxy routing, `--isolated`,
-    `--proxy-bypass-list=<-loopback>`, and an isolated downloads quarantine dir.
+    For Playwright MCP servers:
+    - When `cdp_endpoint` is provided (desktop embedded WebView2), attaches via
+      `--cdp-endpoint=<cdp_url>` without `--headless`.
+    - Otherwise (headless CI / remote web fallback), enforces SSRF proxy routing,
+      `--isolated`, `--headless`, `--proxy-bypass-list=<-loopback>`, and an
+      isolated downloads quarantine dir.
     """
     command = _resolve_stdio_command(str(server_config.get("command") or "").strip())
     if not command:
@@ -300,34 +305,59 @@ def _build_stdio_server_params(
     )
 
     if is_playwright:
-        if "--isolated" not in resolved_args:
-            resolved_args.append("--isolated")
-        if "--headless" not in resolved_args:
-            resolved_args.append("--headless")
-        pw_pack_dir = (settings.packs_path / "browser-playwright").resolve()
-        if pw_pack_dir.is_dir():
-            env["PLAYWRIGHT_BROWSERS_PATH"] = str(pw_pack_dir)
-        has_exec_path = any(
-            a == "--executable-path" or a.startswith("--executable-path=")
-            for a in resolved_args
-        )
-        chrome_exe = _discover_playwright_chromium_executable()
-        if chrome_exe is not None:
-            env["PLAYWRIGHT_MCP_EXECUTABLE_PATH"] = str(chrome_exe)
-            if not has_exec_path:
-                resolved_args.append(f"--executable-path={chrome_exe}")
+        cleaned_cdp = str(cdp_endpoint or "").strip() or None
         qdir = (quarantine_downloads_dir or get_playwright_quarantine_dir()).resolve()
         qdir.mkdir(parents=True, exist_ok=True)
         env["OPENSOLEN_DOWNLOADS_QUARANTINE_DIR"] = str(qdir)
         if not has_output_dir:
             resolved_args.append(f"--output-dir={qdir}")
-        active_proxy_port = proxy_port if proxy_port is not None else ssrf_proxy.port
-        if active_proxy_port is not None:
-            proxy_url = f"http://127.0.0.1:{int(active_proxy_port)}"
-            resolved_args.append(f"--proxy-server={proxy_url}")
-            env["PLAYWRIGHT_MCP_PROXY_SERVER"] = proxy_url
-            # Pass bypass via env var so Windows cmd.exe (npx.cmd) never interprets '<' or '>' as redirection
-            env["PLAYWRIGHT_MCP_PROXY_BYPASS"] = "<-loopback>"
+
+        if cleaned_cdp:
+            # Attach directly to the live desktop embedded WebView2 browser via CDP:
+            # strip headless/isolated/executable/cdp-endpoint flags so Playwright drives
+            # the visible embedded browser rather than spawning a hidden Chromium instance.
+            filtered_args: list[str] = []
+            skip_next = False
+            for a in resolved_args:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a in ("--cdp-endpoint", "--executable-path"):
+                    skip_next = True
+                    continue
+                if (
+                    a in ("--headless", "--isolated")
+                    or a.startswith("--cdp-endpoint=")
+                    or a.startswith("--executable-path=")
+                ):
+                    continue
+                filtered_args.append(a)
+            filtered_args.append(f"--cdp-endpoint={cleaned_cdp}")
+            resolved_args = filtered_args
+        else:
+            if "--isolated" not in resolved_args:
+                resolved_args.append("--isolated")
+            if "--headless" not in resolved_args:
+                resolved_args.append("--headless")
+            pw_pack_dir = (settings.packs_path / "browser-playwright").resolve()
+            if pw_pack_dir.is_dir():
+                env["PLAYWRIGHT_BROWSERS_PATH"] = str(pw_pack_dir)
+            has_exec_path = any(
+                a == "--executable-path" or a.startswith("--executable-path=")
+                for a in resolved_args
+            )
+            chrome_exe = _discover_playwright_chromium_executable()
+            if chrome_exe is not None:
+                env["PLAYWRIGHT_MCP_EXECUTABLE_PATH"] = str(chrome_exe)
+                if not has_exec_path:
+                    resolved_args.append(f"--executable-path={chrome_exe}")
+            active_proxy_port = proxy_port if proxy_port is not None else ssrf_proxy.port
+            if active_proxy_port is not None:
+                proxy_url = f"http://127.0.0.1:{int(active_proxy_port)}"
+                resolved_args.append(f"--proxy-server={proxy_url}")
+                env["PLAYWRIGHT_MCP_PROXY_SERVER"] = proxy_url
+                # Pass bypass via env var so Windows cmd.exe (npx.cmd) never interprets '<' or '>' as redirection
+                env["PLAYWRIGHT_MCP_PROXY_BYPASS"] = "<-loopback>"
 
     from mcp.client.stdio import StdioServerParameters
 
@@ -927,6 +957,7 @@ class MCPManager:
         self._servers: dict[str, ManagedServer] = {}
         self._server_order: list[str] = []
         self._config_lock = asyncio.Lock()
+        self._playwright_cdp_endpoint: Optional[str] = None
 
     def _config_path(self) -> Path:
         return settings.mcp_servers_config_path
@@ -1207,12 +1238,16 @@ class MCPManager:
                 )
             elif transport_type == "stdio":
                 proxy_port: Optional[int] = None
+                cdp_endpoint: Optional[str] = None
                 if str(server.id).strip().lower() == "playwright":
-                    proxy_port = await ssrf_proxy.start()
+                    cdp_endpoint = self._playwright_cdp_endpoint
+                    if not cdp_endpoint:
+                        proxy_port = await ssrf_proxy.start()
                 params = _build_stdio_server_params(
                     server.config,
                     server_id=server.id,
                     proxy_port=proxy_port,
+                    cdp_endpoint=cdp_endpoint,
                 )
                 stdio_errlog = tempfile.TemporaryFile(
                     mode="w+", encoding="utf-8", errors="replace"
@@ -1569,6 +1604,33 @@ class MCPManager:
             await self._disconnect_server(server_id)
 
         return server.to_status_dict()
+
+    @property
+    def playwright_cdp_endpoint(self) -> Optional[str]:
+        return self._playwright_cdp_endpoint
+
+    async def set_playwright_cdp_endpoint(
+        self,
+        cdp_url: Optional[str],
+        *,
+        reconnect: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Configure Playwright MCP to attach to the desktop embedded WebView2
+        browser via `--cdp-endpoint=<cdp_url>` (or clear to revert to headless).
+        """
+        self._ensure_loaded()
+        normalized = str(cdp_url or "").strip() or None
+        changed = normalized != self._playwright_cdp_endpoint
+        self._playwright_cdp_endpoint = normalized
+        server = self._servers.get("playwright")
+        if server is None:
+            return {"id": "playwright", "connected": False, "cdp_endpoint": normalized}
+        if reconnect and server.enabled and (changed or not server.is_connected):
+            await self._connect_server("playwright")
+        status = server.to_status_dict()
+        status["cdp_endpoint"] = normalized
+        return status
 
     async def reconnect_server(self, server_id: str) -> dict[str, Any]:
         """Reconnect an existing MCP server (reloading its on-disk config first)."""

@@ -25,6 +25,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
+from urllib.parse import urlparse
 
 from app.services.mcp.manager import mcp_manager
 from app.services.redaction import redact_text
@@ -71,6 +72,32 @@ _SUBSCRIBER_QUEUE_MAX = 32
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def validate_cdp_url(raw_url: str) -> str:
+    """
+    Validate that a Chrome DevTools Protocol endpoint is strictly bound to
+    loopback (`127.0.0.1` or `localhost`) on an unprivileged port (`1024..65535`).
+    """
+    trimmed = str(raw_url or "").strip()
+    if not trimmed:
+        raise ValueError("cdp_url is required.")
+    parsed = urlparse(trimmed)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("cdp_url must use http:// or https://.")
+    if parsed.username or parsed.password:
+        raise ValueError("cdp_url must not contain embedded credentials.")
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("127.0.0.1", "localhost"):
+        raise ValueError("cdp_url host must be strictly 127.0.0.1 or localhost.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("cdp_url contains an invalid port.") from exc
+    if port is None or port < 1024 or port > 65535:
+        raise ValueError("cdp_url port must be between 1024 and 65535.")
+    return f"{scheme}://{host}:{port}"
 
 
 def _clean_frame_b64(raw_b64: Optional[str], default_mime: str = "image/png") -> tuple[Optional[str], str]:
@@ -135,6 +162,37 @@ class BrowserLiveBroker:
 
     def __init__(self) -> None:
         self._sessions: dict[str, BrowserLiveSession] = {}
+        self._cdp_endpoint: Optional[str] = None
+
+    @property
+    def cdp_endpoint(self) -> Optional[str]:
+        return self._cdp_endpoint
+
+    @property
+    def has_desktop_cdp(self) -> bool:
+        return bool(self._cdp_endpoint)
+
+    async def register_cdp_endpoint(
+        self,
+        cdp_url: str,
+        *,
+        reconnect: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Validate and store the desktop embedded WebView2 CDP endpoint, then
+        configure/reconnect Playwright MCP with `--cdp-endpoint=<cdp_url>`.
+        """
+        normalized = validate_cdp_url(cdp_url)
+        self._cdp_endpoint = normalized
+        pw_status = await mcp_manager.set_playwright_cdp_endpoint(
+            normalized,
+            reconnect=reconnect,
+        )
+        return {
+            "ok": True,
+            "cdp_url": normalized,
+            "playwright": pw_status,
+        }
 
     def _normalize_conv_id(self, conversation_id: str) -> str:
         cid = str(conversation_id or "").strip()
@@ -336,6 +394,7 @@ class BrowserLiveBroker:
 
     def reset_for_tests(self) -> None:
         self._sessions.clear()
+        self._cdp_endpoint = None
 
     def extract_page_metadata(
         self,

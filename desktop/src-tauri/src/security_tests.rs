@@ -123,6 +123,13 @@ fn capabilities_bind_strictly_to_main_with_least_privilege() {
             "allow-open-external-url",
             "allow-open-exported-file",
             "allow-pick-workspace-folder",
+            "allow-open-embedded-browser",
+            "allow-set-embedded-browser-bounds",
+            "allow-set-embedded-browser-visible",
+            "allow-embedded-browser-navigate",
+            "allow-embedded-browser-nav-action",
+            "allow-close-embedded-browser",
+            "allow-get-embedded-browser-cdp-info",
         ] {
             assert!(
                 perms.contains(&required_perm),
@@ -205,6 +212,13 @@ fn build_rs_registers_app_manifest_commands_for_tauri_acl() {
         "open_external_url",
         "open_exported_file",
         "pick_workspace_folder",
+        "open_embedded_browser",
+        "set_embedded_browser_bounds",
+        "set_embedded_browser_visible",
+        "embedded_browser_navigate",
+        "embedded_browser_nav_action",
+        "close_embedded_browser",
+        "get_embedded_browser_cdp_info",
     ] {
         let quoted = format!("\"{cmd}\"");
         assert!(
@@ -531,4 +545,44 @@ fn main_window_disables_tauri_drag_drop_interception_for_html5_uploads() {
     );
     assert!(crate::validate_main_window_caller("main", "pick_workspace_folder").is_ok());
     assert!(crate::validate_main_window_caller("popup", "pick_workspace_folder").is_err());
+}
+
+#[test]
+fn embedded_browser_validates_schemes_nav_actions_and_main_window_only() {
+    use crate::live_browser::{
+        validate_embedded_browser_caller, validate_embedded_browser_url, validate_nav_action,
+    };
+
+    // Allowed URL schemes
+    assert!(validate_embedded_browser_url("https://example.com/docs").is_ok());
+    assert!(validate_embedded_browser_url("http://example.com/path?x=1").is_ok());
+    assert!(validate_embedded_browser_url("about:blank").is_ok());
+
+    // Blocked URL schemes
+    assert!(validate_embedded_browser_url("file:///C:/Windows/win.ini").is_err());
+    assert!(validate_embedded_browser_url("javascript:alert(1)").is_err());
+    assert!(validate_embedded_browser_url("data:text/html,<script>alert(1)</script>").is_err());
+    assert!(validate_embedded_browser_url("cmd:calc.exe").is_err());
+    assert!(validate_embedded_browser_url("").is_err());
+
+    // Main window caller enforcement
+    for cmd in [
+        "open_embedded_browser",
+        "set_embedded_browser_bounds",
+        "set_embedded_browser_visible",
+        "embedded_browser_navigate",
+        "embedded_browser_nav_action",
+        "close_embedded_browser",
+        "get_embedded_browser_cdp_info",
+    ] {
+        assert!(validate_embedded_browser_caller("main", cmd).is_ok());
+        assert!(validate_embedded_browser_caller("live-browser", cmd).is_err());
+        assert!(validate_embedded_browser_caller("popup", cmd).is_err());
+    }
+
+    // Nav actions
+    assert_eq!(validate_nav_action("back").as_deref(), Ok("back"));
+    assert_eq!(validate_nav_action("forward").as_deref(), Ok("forward"));
+    assert_eq!(validate_nav_action("reload").as_deref(), Ok("reload"));
+    assert!(validate_nav_action("eval").is_err());
 }

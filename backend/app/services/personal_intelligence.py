@@ -21,7 +21,7 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
@@ -470,12 +470,17 @@ _PI_EXTRACTION_SYSTEM_PROMPT = """You are OpenSolen's Local Personal Memory & St
 Analyze ONLY the text inside <user_message>. NEVER extract facts from <prior_assistant_context> (it exists solely to disambiguate user corrections like "No, use pytest instead").
 NEVER extract secrets, API keys, passwords, tokens, credit cards, SSNs, IBAN/Sheba, or national IDs.
 
+Always capture these high-value user details when explicitly stated:
+- User's name: category="identity", entity_key="user.name", statement="User's name is <Name>.", is_pinned=true.
+- Ongoing personal, health, or life context (e.g., having the flu, traveling, moving): category="life_context", ttl_days=21 (for temporary illnesses/events), e.g., statement="User mentioned having the flu.".
+- Active projects, tech stack, OS/environment, and explicit communication/workflow preferences (directives).
+
 Return ONLY a single valid JSON object with exact keys:
 {
   "facts": [
     {
       "category": "identity|project|tech_stack|environment|domain_knowledge|life_context",
-      "entity_key": "short_snake_case_key",
+      "entity_key": "short_snake_case_or_dotted_key",
       "statement": "Concise, durable factual statement about the user or their project.",
       "scope": "global|workspace",
       "provenance": "user_declared|user_inferred",
@@ -483,6 +488,7 @@ Return ONLY a single valid JSON object with exact keys:
       "evidence_quote": "Exact short verbatim quote from <user_message> supporting this fact",
       "is_pinned": false,
       "importance": 0.6,
+      "ttl_days": null,
       "supersedes_hint": false
     }
   ],
@@ -1119,7 +1125,7 @@ class PersonalIntelligenceStore:
             prov = "user_declared"
         trust_tier = 2 if prov == "user_declared" else 1
 
-        clean_key = re.sub(r"[^a-z0-9_]+", "_", (entity_key or "").strip().lower()).strip("_")[:64]
+        clean_key = re.sub(r"[^a-z0-9_.]+", "_", (entity_key or "").strip().lower()).strip("_.")[:64]
         if not clean_key:
             words = re.findall(r"[a-zA-Z0-9\u0600-\u06FF]+", clean_stmt.lower())[:4]
             clean_key = "_".join(words)[:64] or f"fact_{uuid.uuid4().hex[:6]}"
@@ -1823,6 +1829,15 @@ class PersonalIntelligenceStore:
                 scope = str(raw_fact.get("scope") or "global").strip().lower()
                 if scope == "workspace" and not workspace_id:
                     scope = "global"
+                expires_at_val: Optional[str] = raw_fact.get("expires_at")
+                raw_ttl = raw_fact.get("ttl_days")
+                if not expires_at_val and raw_ttl is not None:
+                    try:
+                        ttl_int = int(raw_ttl)
+                        if ttl_int > 0:
+                            expires_at_val = (_utc_now() + timedelta(days=ttl_int)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    except (TypeError, ValueError):
+                        pass
                 try:
                     saved = self.create_fact(
                         statement=stmt,
@@ -1833,12 +1848,15 @@ class PersonalIntelligenceStore:
                         provenance=str(raw_fact.get("provenance") or "user_inferred"),
                         confidence=conf,
                         evidence_quote=quote,
+                        expires_at=expires_at_val,
                         is_pinned=bool(raw_fact.get("is_pinned", False)),
                         importance=float(raw_fact.get("importance", 0.6) or 0.6),
                         source_conversation_id=conversation_id,
                         supersedes_hint=bool(raw_fact.get("supersedes_hint", False)),
                     )
                     captured_facts.append(saved)
+                    if saved.get("entity_key") in ("user.name", "user_name"):
+                        _sync_user_display_name_from_statement(saved.get("statement") or "")
                 except ValueError:
                     continue
 
@@ -2274,6 +2292,282 @@ def get_memory_privacy_flags() -> dict[str, bool]:
         }
 
 
+_NAME_FROM_STATEMENT_RE = re.compile(
+    r"(?:user(?:'s|\s+s)?\s+name\s+is|call\s+the\s+user|named)\s+([A-Za-z\u0600-\u06FF][A-Za-z\u0600-\u06FF' -]{0,40}?)(?:[.,!?;:]|$)",
+    re.IGNORECASE,
+)
+
+
+def _sync_user_display_name_from_statement(statement: str) -> Optional[str]:
+    """Extract a clean name from a `user.name` fact statement and sync it into SettingsStore."""
+    raw = (statement or "").strip()
+    if not raw or contains_secret_or_pii(raw):
+        return None
+    m = _NAME_FROM_STATEMENT_RE.search(raw)
+    if not m:
+        return None
+    name = " ".join(m.group(1).split()).strip(" .,-'\"?!;:")
+    if not name or len(name) > 60:
+        return None
+    try:
+        from app.services.settings_store import settings_store
+
+        settings_store.set_user_display_name(name)
+        return name
+    except Exception:
+        logger.debug("Could not sync user_display_name to SettingsStore.", exc_info=True)
+        return None
+
+
+_NON_NAME_WORDS: frozenset[str] = frozenset(
+    {
+        "a", "an", "the", "my", "your", "our", "his", "her", "their", "this", "that",
+        "not", "no", "very", "so", "too", "just", "really", "actually", "currently",
+        "here", "there", "back", "home", "away", "out", "in", "on", "at", "from", "with",
+        "good", "great", "fine", "okay", "ok", "well", "better", "worse", "sorry", "sure",
+        "ready", "done", "busy", "free", "tired", "sick", "ill", "happy", "sad", "glad",
+        "afraid", "worried", "confused", "stuck", "lost", "new", "old", "young", "tall",
+        "working", "trying", "having", "getting", "going", "doing", "making", "looking",
+        "using", "building", "running", "writing", "reading", "testing", "asking",
+        "thinking", "planning", "starting", "finishing", "recovering", "dealing",
+        "interested", "excited", "learning", "studying", "coding", "developing",
+        "developer", "engineer", "student", "teacher", "doctor", "designer", "manager",
+        "feeling", "experiencing", "suffering", "coming", "leaving", "traveling",
+    }
+)
+
+_FALLBACK_NAME_EXPLICIT_RE = re.compile(
+    r"\b(?:my\s+name\s+is|call\s+me)\s+([A-Za-z\u0600-\u06FF][A-Za-z\u0600-\u06FF'\-]{1,24}(?:\s+[A-Z\u0600-\u06FF][A-Za-z\u0600-\u06FF'\-]{1,24})?)(?=\s*(?:[,.;!?\n]|and\b|but\b|from\b|in\b|with\b|$))",
+    re.IGNORECASE,
+)
+
+_FALLBACK_NAME_IM_RE = re.compile(
+    r"\b(?:hi[,!]?\s+|hello[,!]?\s+|hey[,!]?\s+)?(?:i['’]m|i\s+am)\s+([A-Z\u0600-\u06FF][a-zA-Z\u0600-\u06FF'\-]{1,24})(?=\s*(?:[,.;!?\n]|and\b|but\b|$))",
+)
+
+_FALLBACK_HEALTH_RE = re.compile(
+    r"\b(?:i(?:\s+have|'ve\s+got|\s+got|\s+caught)\s+(?:the\s+|a\s+)?(flu|influenza|cold|bad\s+cold|covid(?:-\d+)?|fever|migraine|stomach\s+bug|sore\s+throat|sinus\s+infection|bronchitis)|"
+    r"i(?:'m|\s+am)\s+(?:sick\s+with|down\s+with|recovering\s+from)\s+(?:the\s+|a\s+)?(flu|influenza|cold|covid(?:-\d+)?|fever|migraine|stomach\s+bug|surgery))\b",
+    re.IGNORECASE,
+)
+
+_FALLBACK_DIRECTIVE_RE = re.compile(
+    r"\b(?:going\s+forward|from\s+now\s+on)[,:]?\s+(?:please\s+)?([^\n.!?]{8,180})",
+    re.IGNORECASE,
+)
+
+_FALLBACK_REMEMBER_RE = re.compile(
+    r"\bremember\s+that\s+([^\n.!?]{6,180})",
+    re.IGNORECASE,
+)
+
+
+def deterministic_fallback_extract(scrubbed_user_message: str) -> dict[str, Any]:
+    """
+    Zero-failure conservative local fallback extractor operating strictly on
+    already-scrubbed user text (OWASP ASI06 compliant).
+    Captures unmistakable explicit user name introductions, temporary health/life
+    context (ttl_days=21), and explicit preference directives when the Quick Model
+    is unavailable or returns empty.
+    """
+    text = (scrubbed_user_message or "").strip()
+    out: dict[str, Any] = {"facts": [], "directives": [], "forget_requests": []}
+    if not text:
+        return out
+
+    # 1. Explicit user name introduction
+    name_match = _FALLBACK_NAME_EXPLICIT_RE.search(text) or _FALLBACK_NAME_IM_RE.search(text)
+    if name_match:
+        raw_name = " ".join(name_match.group(1).split()).strip(" .,-'\"?!;:")
+        name_tokens = [t.lower() for t in raw_name.split()]
+        if (
+            raw_name
+            and 2 <= len(raw_name) <= 40
+            and not any(t in _NON_NAME_WORDS for t in name_tokens)
+            and not contains_secret_or_pii(raw_name)
+        ):
+            formatted_name = " ".join(
+                tok[0].upper() + tok[1:] if tok and tok[0].isascii() and tok[0].islower() else tok
+                for tok in raw_name.split()
+            )
+            out["facts"].append(
+                {
+                    "category": "identity",
+                    "entity_key": "user.name",
+                    "statement": f"User's name is {formatted_name}.",
+                    "scope": "global",
+                    "provenance": "user_declared",
+                    "confidence": 0.95,
+                    "evidence_quote": name_match.group(0).strip(),
+                    "is_pinned": True,
+                    "importance": 0.9,
+                    "supersedes_hint": True,
+                }
+            )
+
+    # 2. Clear temporary health / life context (ttl_days=21)
+    health_match = _FALLBACK_HEALTH_RE.search(text)
+    if health_match:
+        condition = (health_match.group(1) or health_match.group(2) or "").strip().lower()
+        if condition and not contains_secret_or_pii(condition):
+            slug = re.sub(r"[^a-z0-9]+", "_", condition).strip("_") or "illness"
+            article = "the " if condition in ("flu", "influenza") else ("a " if condition in ("cold", "bad cold", "fever", "migraine", "stomach bug", "sore throat", "sinus infection") else "")
+            stmt = f"User mentioned having {article}{condition}."
+            out["facts"].append(
+                {
+                    "category": "life_context",
+                    "entity_key": f"health.{slug}",
+                    "statement": stmt,
+                    "scope": "global",
+                    "provenance": "user_declared",
+                    "confidence": 0.92,
+                    "evidence_quote": health_match.group(0).strip(),
+                    "is_pinned": False,
+                    "importance": 0.8,
+                    "ttl_days": 21,
+                    "supersedes_hint": True,
+                }
+            )
+
+    # 3. Explicit style/workflow preference directives ("going forward, always ...", "from now on, ...")
+    dir_match = _FALLBACK_DIRECTIVE_RE.search(text)
+    if dir_match:
+        rule_text = " ".join(dir_match.group(1).split()).strip(" .,-;:")
+        if rule_text and not contains_secret_or_pii(rule_text):
+            out["directives"].append(
+                {
+                    "target_persona": "global",
+                    "dimension": "workflow",
+                    "rule": rule_text[0].upper() + rule_text[1:] + ".",
+                    "trigger_condition": "",
+                    "signal_type": "explicit_request",
+                    "confidence": 0.92,
+                    "evidence_quote": dir_match.group(0).strip(),
+                }
+            )
+
+    # 4. Explicit "remember that ..." statements
+    rem_match = _FALLBACK_REMEMBER_RE.search(text)
+    if rem_match:
+        clause = " ".join(rem_match.group(1).split()).strip(" .,-;:")
+        if clause and not contains_secret_or_pii(clause):
+            low_clause = clause.lower()
+            if low_clause.startswith(("always ", "never ", "use ", "prefer ", "keep ", "respond ", "reply ")):
+                out["directives"].append(
+                    {
+                        "target_persona": "global",
+                        "dimension": "workflow",
+                        "rule": clause[0].upper() + clause[1:] + ".",
+                        "trigger_condition": "",
+                        "signal_type": "explicit_request",
+                        "confidence": 0.9,
+                        "evidence_quote": rem_match.group(0).strip(),
+                    }
+                )
+            elif not out["facts"]:
+                stmt = clause[0].upper() + clause[1:] + "."
+                out["facts"].append(
+                    {
+                        "category": "domain_knowledge",
+                        "entity_key": "user.note",
+                        "statement": stmt,
+                        "scope": "global",
+                        "provenance": "user_declared",
+                        "confidence": 0.9,
+                        "evidence_quote": rem_match.group(0).strip(),
+                        "is_pinned": False,
+                        "importance": 0.75,
+                    }
+                )
+
+    return out
+
+
+def _merge_fallback_extraction(
+    primary: dict[str, Any],
+    fallback: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge deterministic fallback items into primary LLM extraction without duplicating keys."""
+    merged_facts = list(primary.get("facts") or [])
+    existing_keys = {
+        str(f.get("entity_key") or "").strip().lower()
+        for f in merged_facts
+        if isinstance(f, dict)
+    }
+    for fb_fact in fallback.get("facts") or []:
+        ek = str(fb_fact.get("entity_key") or "").strip().lower()
+        if ek and ek not in existing_keys:
+            merged_facts.append(fb_fact)
+            existing_keys.add(ek)
+
+    merged_dirs = list(primary.get("directives") or [])
+    if not merged_dirs and fallback.get("directives"):
+        merged_dirs.extend(fallback["directives"])
+
+    return {
+        "facts": merged_facts,
+        "directives": merged_dirs,
+        "forget_requests": list(primary.get("forget_requests") or []),
+    }
+
+
+async def _call_quick_model_json(
+    prompt_messages: list[dict[str, str]],
+) -> str:
+    """
+    Call the active Quick Model via `freellmapi_client.achat_messages`.
+    Tries structured `response_format={"type": "json_object"}` first; if the
+    provider returns HTTP 400 or rejects `response_format`, transparently retries
+    with a plain JSON-only completion.
+    """
+    from app.services.llm.freellmapi_client import FreeLLMAPIError, freellmapi_client
+    from app.services.mode_router import resolve_quick_model
+
+    quick_model = resolve_quick_model()["model"]
+    base_payload: dict[str, Any] = {
+        "model": quick_model,
+        "messages": prompt_messages,
+        "temperature": 0.0,
+        "max_tokens": 700,
+    }
+    structured_payload = {
+        **base_payload,
+        "response_format": {"type": "json_object"},
+    }
+
+    try:
+        response, _routed = await freellmapi_client.achat_messages(structured_payload)
+    except FreeLLMAPIError as exc:
+        status_code = getattr(exc, "status_code", None)
+        err_low = str(exc).lower()
+        if status_code == 400 or any(
+            marker in err_low
+            for marker in ("response_format", "json_object", "json_schema", "unsupported", "invalid_request")
+        ):
+            plain_messages = list(prompt_messages)
+            plain_messages[-1] = {
+                "role": "user",
+                "content": (
+                    str(prompt_messages[-1].get("content") or "")
+                    + "\n\nRespond ONLY with a single raw valid JSON object and no surrounding commentary."
+                ),
+            }
+            response, _routed = await freellmapi_client.achat_messages(
+                {**base_payload, "messages": plain_messages}
+            )
+        else:
+            raise
+
+    if isinstance(response, dict):
+        return str(
+            response.get("choices", [{}])[0]
+            .get("message", {})
+            .get("content", "")
+            or ""
+        )
+    return str(response or "")
+
+
 async def extract_and_consolidate_turn(
     *,
     user_message: str,
@@ -2288,7 +2582,8 @@ async def extract_and_consolidate_turn(
 ) -> dict[str, Any]:
     """
     Non-blocking quick-model extraction & consolidation pipeline for a completed user turn.
-    Skips paused, incognito, or trivial turns cleanly.
+    Skips paused, incognito, or trivial turns cleanly, and falls back to the conservative
+    deterministic extractor whenever the Quick Model fails or misses explicit statements.
     """
     empty = {
         "captured_facts": [],
@@ -2316,7 +2611,9 @@ async def extract_and_consolidate_turn(
 
     scrubbed = scrub_for_memory_extraction(user_message, prior_assistant=prior_assistant)
     cleaned_user = scrubbed["user_message"]
-    if len(cleaned_user) < 12:
+    fallback_parsed = deterministic_fallback_extract(cleaned_user)
+    has_fallback_items = bool(fallback_parsed["facts"] or fallback_parsed["directives"])
+    if len(cleaned_user) < 12 and not has_fallback_items:
         return empty
 
     prompt_messages = [
@@ -2324,34 +2621,26 @@ async def extract_and_consolidate_turn(
         {"role": "user", "content": scrubbed["prompt_payload"]},
     ]
 
+    raw_reply = ""
+    llm_failed = False
     try:
         if llm_fn is not None:
-            raw_reply = llm_fn(prompt_messages)
-            if asyncio.iscoroutine(raw_reply):
-                raw_reply = await raw_reply
+            reply_val = llm_fn(prompt_messages)
+            if asyncio.iscoroutine(reply_val):
+                reply_val = await reply_val
+            raw_reply = str(reply_val or "")
         else:
-            from app.services.llm.freellmapi_client import freellmapi_client
-            from app.services.mode_router import resolve_quick_model
-
-            quick_model = resolve_quick_model()["model"]
-            response = await freellmapi_client.chat_completion(
-                messages=prompt_messages,
-                model=quick_model,
-                temperature=0.0,
-                max_tokens=700,
-            )
-            raw_reply = (
-                response.get("choices", [{}])[0]
-                .get("message", {})
-                .get("content", "")
-                if isinstance(response, dict)
-                else str(response or "")
-            )
+            raw_reply = await _call_quick_model_json(prompt_messages)
     except Exception as exc:
-        logger.debug("Quick-model personal memory extraction skipped due to error: %s", exc)
+        llm_failed = True
+        logger.debug("Quick-model personal memory extraction fell back due to error: %s", exc)
+
+    parsed = _parse_json_response(raw_reply) if not llm_failed else {"facts": [], "directives": [], "forget_requests": []}
+    if has_fallback_items:
+        parsed = _merge_fallback_extraction(parsed, fallback_parsed)
+    elif llm_failed:
         return empty
 
-    parsed = _parse_json_response(str(raw_reply or ""))
     target_store = store or personal_intelligence_store
     result = await asyncio.to_thread(
         target_store.consolidate_extraction,

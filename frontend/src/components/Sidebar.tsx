@@ -269,21 +269,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
         tasks.length;
   const memoryCount = typeof memoryStatus?.note_count === 'number' ? memoryStatus.note_count : 0;
 
-  // Gemini-style inline Notebooks: most-recently-updated first, max 3 shown,
-  // always including the currently active notebook if outside top 3.
+  // Inline Notebooks: most-recently-updated first, max 2 shown between
+  // `+ New notebook` and `All notebooks`, always including the active notebook if outside top 2.
   const orderedNotebooks = [...notebooks].sort((a, b) => {
     const aTime = a.updated_at || a.created_at || '';
     const bTime = b.updated_at || b.created_at || '';
     return bTime.localeCompare(aTime);
   });
-  let visibleNotebooks = orderedNotebooks.slice(0, 3);
+  let visibleNotebooks = orderedNotebooks.slice(0, 2);
   if (
     activeNotebookId != null &&
     !visibleNotebooks.some((nb) => nb.id === activeNotebookId)
   ) {
     const activeNb = orderedNotebooks.find((nb) => nb.id === activeNotebookId);
     if (activeNb) {
-      visibleNotebooks = [...orderedNotebooks.slice(0, 2), activeNb];
+      visibleNotebooks = orderedNotebooks.length > 1 ? [orderedNotebooks[0], activeNb] : [activeNb];
     }
   }
   const filteredDrawerNotebooks = orderedNotebooks.filter((nb) => {
@@ -715,10 +715,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     setAllNotebooksOpen(true);
                   }}
                   data-testid="sidebar-all-notebooks-btn"
-                  className="w-full flex items-center gap-2.5 h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+                  className="w-full flex items-center justify-between gap-2 h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
                 >
-                  <MoreHorizontal className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.7} />
-                  <span className="truncate">All notebooks</span>
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <MoreHorizontal className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.7} />
+                    <span className="truncate">All notebooks</span>
+                  </span>
+                  {notebooks.length > 0 && (
+                    <span
+                      data-testid="sidebar-all-notebooks-count"
+                      className="px-1.5 py-0.5 rounded-full text-[10px] font-mono tabular-nums bg-[var(--bg-l2)] text-[var(--text-muted)] shrink-0"
+                    >
+                      {notebooks.length}
+                    </span>
+                  )}
                 </button>
               </div>
             </section>

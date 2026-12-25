@@ -162,6 +162,10 @@ const SETTINGS_TABS: TabMeta[] = [
       'personas',
       'starter personas',
       'developer mode',
+      'name',
+      'your name',
+      'greetings',
+      'personalization',
     ],
     advancedKeywords: ['developer mode', 'startup', 'hotkey'],
   },
@@ -273,9 +277,17 @@ const SETTINGS_TABS: TabMeta[] = [
   {
     id: 'privacy',
     label: 'Privacy & Remote Access',
-    subtitle: 'Local-first privacy guarantees, passphrase lock, and Tailscale.',
+    subtitle: 'Cross-Chat Memory, Personal Intelligence, passphrase lock, and Tailscale.',
     icon: Shield,
     standardKeywords: [
+      'memory',
+      'cross-chat memory',
+      'remember',
+      'personal intelligence',
+      'forget',
+      'incognito',
+      'name',
+      'personalization',
       'telemetry',
       'disabled',
       'free-tier reminders',
@@ -377,6 +389,7 @@ export interface SettingsViewProps {
   onPacksChanged?: (packs: PackItem[]) => void;
   onTerminalStatusChange?: (status: TerminalIsolationStatus) => void;
   onWorkspaceDirChanged?: (workspaceDir: string, recentFolders?: string[]) => void;
+  onUserDisplayNameChanged?: (nextName: string) => void;
   onOpenMemoryDrawer?: () => void;
   onToast?: (message: string) => void;
 }
@@ -409,6 +422,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onPacksChanged,
   onTerminalStatusChange,
   onWorkspaceDirChanged,
+  onUserDisplayNameChanged,
   onOpenMemoryDrawer,
   onToast,
 }) => {
@@ -417,6 +431,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const [settingsData, setSettingsData] = useState<SettingsPayload | null>(null);
+  const [userDisplayNameDraft, setUserDisplayNameDraft] = useState('');
   const [loading, setLoading] = useState(false);
 
   // Sticky Restart-Required Banner
@@ -601,6 +616,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       brave_api_key: '',
       remote_passphrase: '',
     });
+    setUserDisplayNameDraft(String(s.general?.user_display_name ?? s.user_display_name ?? ''));
     setDirtyHighImpact(false);
   }, []);
 
@@ -668,23 +684,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return map;
   }, [normalizedQuery]);
 
-  // Auto-expand Advanced accordions when search matches their keywords
+  // Auto-expand Advanced accordions and jump to best-matching tab when searching
   useEffect(() => {
     if (!normalizedQuery) return;
     setAdvancedOpen((prev) => {
       const next = { ...prev };
-      let firstMatchedTab: SettingsTabId | null = null;
+      let bestTab: SettingsTabId | null = null;
+      let bestScore = 0;
       for (const tab of SETTINGS_TABS) {
         const info = tabMatchCounts[tab.id];
-        if (info.total > 0 && !firstMatchedTab) {
-          firstMatchedTab = tab.id;
+        if (info.total > bestScore) {
+          bestScore = info.total;
+          bestTab = tab.id;
         }
         if (info.advanced > 0) {
           next[tab.id] = ['advanced'];
         }
       }
-      if (firstMatchedTab && tabMatchCounts[activeTab].total === 0) {
-        setActiveTab(firstMatchedTab);
+      if (bestTab && tabMatchCounts[activeTab].total === 0) {
+        setActiveTab(bestTab);
       }
       return next;
     });
@@ -1691,6 +1709,72 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               </button>
                             ))}
                           </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] p-3 space-y-2">
+                          <label
+                            htmlFor="settings-user-display-name"
+                            className="block text-xs font-medium text-[var(--text-primary)]"
+                          >
+                            Your Name (for personalized greetings)
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              id="settings-user-display-name"
+                              data-testid="settings-user-display-name-input"
+                              type="text"
+                              maxLength={80}
+                              value={userDisplayNameDraft}
+                              placeholder="e.g. Mohammad"
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                setUserDisplayNameDraft(next);
+                                onUserDisplayNameChanged?.(next);
+                                scheduleAutoSave({ general: { user_display_name: next.trim() } });
+                              }}
+                              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg text-xs bg-[var(--bg-l2)] border border-[var(--border-subtle)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-fill)]"
+                            />
+                            {userDisplayNameDraft.trim() && (
+                              <button
+                                type="button"
+                                aria-label="Clear display name"
+                                onClick={() => {
+                                  setUserDisplayNameDraft('');
+                                  onUserDisplayNameChanged?.('');
+                                  scheduleAutoSave({ general: { user_display_name: '' } });
+                                }}
+                                className="px-2 py-1.5 rounded-lg text-xs border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[var(--text-muted)]">
+                            Automatically synced if you share your name in chat; edit or clear anytime.
+                          </p>
+                        </div>
+
+                        <div
+                          data-testid="settings-general-memory-shortcut"
+                          className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] p-3 flex flex-col justify-between gap-2"
+                        >
+                          <div className="space-y-1">
+                            <div className="text-xs font-medium text-[var(--text-primary)]">
+                              Memory &amp; Personal Intelligence
+                            </div>
+                            <p className="text-[11px] text-[var(--text-muted)]">
+                              Control Cross-Chat Memory capture, style suggestions, and workspace privacy.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('privacy')}
+                            className="self-start px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-primary)] hover:border-[var(--accent-fill)] transition-colors"
+                          >
+                            Manage Memory Settings
+                          </button>
                         </div>
                       </div>
 

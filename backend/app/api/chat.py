@@ -762,6 +762,9 @@ async def chat_stream_endpoint(
                             _persist_tool_progress_snapshot()
                         _publish(event_name, event_data)
 
+                if not structured_web_sources and outcome.captured_web_sources:
+                    structured_web_sources = list(outcome.captured_web_sources)
+
                 if structured_web_sources:
                     if outcome.final_text and is_raw_pseudo_tool_reply(outcome.final_text):
                         outcome.final_text = synthesize_fallback_web_answer(
@@ -905,7 +908,7 @@ async def chat_stream_endpoint(
                 },
             )
 
-        # Schedule non-blocking background Personal Intelligence extraction (user turn only)
+        # Schedule Personal Intelligence extraction (user turn only) and emit `memory_captured` SSE
         if not is_incognito and not outcome.stopped and message_text.strip():
             prior_asst_text = ""
             for prev_m in reversed(prior_history):
@@ -929,22 +932,38 @@ async def chat_stream_endpoint(
                         or cap.get("pending_directives")
                         or cap.get("active_directives")
                     )
-                    if has_captures and user_message_id is not None:
-                        updated_user_meta = dict(user_metadata)
-                        updated_user_meta["captured_memories"] = {
+                    if has_captures:
+                        captured_payload = {
                             "captured_facts": cap.get("captured_facts") or [],
                             "pending_directives": cap.get("pending_directives") or [],
                             "active_directives": cap.get("active_directives") or [],
                         }
-                        update_message(
-                            user_message_id,
-                            message_text,
-                            metadata=updated_user_meta,
+                        if user_message_id is not None:
+                            updated_user_meta = dict(user_metadata)
+                            updated_user_meta["captured_memories"] = captured_payload
+                            update_message(
+                                user_message_id,
+                                message_text,
+                                metadata=updated_user_meta,
+                            )
+                        _publish(
+                            "memory_captured",
+                            {
+                                "conversation_id": conv_id,
+                                "user_message_id": user_message_id,
+                                **captured_payload,
+                            },
                         )
                 except Exception:
                     logger.debug("Background personal memory extraction failed.", exc_info=True)
 
-            asyncio.create_task(_bg_extract_memory())
+            extract_task = asyncio.create_task(_bg_extract_memory())
+            try:
+                await asyncio.wait_for(asyncio.shield(extract_task), timeout=2.5)
+            except asyncio.TimeoutError:
+                pass
+            except Exception:
+                pass
 
         done_payload: dict[str, Any] = {
             "conversation_id": conv_id,

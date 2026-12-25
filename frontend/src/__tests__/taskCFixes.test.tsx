@@ -81,9 +81,9 @@ describe('Task C UI & Functional Fixes', () => {
     expect(workspaceEl.compareDocumentPosition(notebooksEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(notebooksEl.compareDocumentPosition(chatsBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // Max 3 notebooks rendered inline even though 5 exist
+    // Max 2 latest notebooks rendered inline between + New notebook and All notebooks
     const inlineList = screen.getByTestId('sidebar-notebooks-inline-list');
-    expect(inlineList.querySelectorAll('button')).toHaveLength(3);
+    expect(inlineList.querySelectorAll('button')).toHaveLength(2);
 
     // + New notebook row fires onCreateNotebook
     fireEvent.click(screen.getByTestId('sidebar-new-notebook-btn'));

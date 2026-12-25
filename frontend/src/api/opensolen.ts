@@ -507,6 +507,7 @@ export interface StreamCallbacks {
     summary: string;
   }) => void;
   onMemoryApplied?: (data: { memories: AppliedMemoryItem[]; token_estimate?: number }) => void;
+  onMemoryCaptured?: (data: CapturedMemoriesSummary & { conversation_id?: string; user_message_id?: number | null }) => void;
   onSources?: (data: { sources: RagSourceCitation[]; web_sources?: WebSourceCitation[] }) => void;
   onMeta?: (data: {
     routed_via?: string | null;
@@ -1478,6 +1479,20 @@ async function consumeSSE(
         memories: Array.isArray(parsed.memories) ? (parsed.memories as AppliedMemoryItem[]) : [],
         token_estimate: typeof parsed.token_estimate === 'number' ? parsed.token_estimate : undefined,
       });
+    } else if (eventName === 'memory_captured') {
+      callbacks.onMemoryCaptured?.({
+        conversation_id: typeof parsed.conversation_id === 'string' ? parsed.conversation_id : undefined,
+        user_message_id: typeof parsed.user_message_id === 'number' ? parsed.user_message_id : null,
+        captured_facts: Array.isArray(parsed.captured_facts)
+          ? (parsed.captured_facts as CapturedMemoriesSummary['captured_facts'])
+          : [],
+        pending_directives: Array.isArray(parsed.pending_directives)
+          ? (parsed.pending_directives as CapturedMemoriesSummary['pending_directives'])
+          : [],
+        active_directives: Array.isArray(parsed.active_directives)
+          ? (parsed.active_directives as CapturedMemoriesSummary['active_directives'])
+          : [],
+      });
     } else if (eventName === 'tool_approval_required' || eventName === 'approval_required') {
       callbacks.onToolApprovalRequired?.({
         approval_id: String(parsed.approval_id || ''),
@@ -2216,11 +2231,13 @@ export interface MaskedSecretStatus {
 
 export interface SettingsPayload {
   schema_version?: number;
+  user_display_name?: string;
   general: {
     theme: 'dark' | 'light' | 'system' | string;
     palette?: 'atelier-clay' | 'doomsday-parchment' | string;
     density: 'comfortable' | 'compact' | string;
     language: 'auto' | 'ltr' | 'rtl' | string;
+    user_display_name?: string;
     simplify_chat_controls?: boolean;
     developer_mode?: boolean;
     workspace_dir: string;

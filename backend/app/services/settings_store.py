@@ -190,6 +190,7 @@ def default_settings_payload() -> dict[str, Any]:
             "theme": "system",
             "density": "comfortable",
             "language": "auto",
+            "user_display_name": "",
             "workspace_dir": ws_str,
             "recent_workspace_folders": [ws_str],
             "onboarding_completed": False,
@@ -362,9 +363,20 @@ class SettingsStore:
 
     def get_settings(self) -> dict[str, Any]:
         data = self.load_raw()
+        data["user_display_name"] = str((data.get("general") or {}).get("user_display_name") or "").strip()
         data["secrets"] = self.get_masked_secrets()
         data["router_sync"] = get_router_active_platforms()
         return data
+
+    def set_user_display_name(self, name: str) -> str:
+        """Synchronously persist `general.user_display_name` into settings.json."""
+        cleaned = " ".join(re.sub(r"[\x00-\x1f\x7f]", "", str(name or "")).split()).strip()[:80]
+        with self._lock:
+            current = self.load_raw()
+            current.setdefault("general", {})["user_display_name"] = cleaned
+            encoded = json.dumps(current, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            atomic_write_bytes(self.path, encoded, apply_dacl=False)
+        return cleaned
 
     def _apply_live_runtime_settings(self, data: dict[str, Any]) -> None:
         """Apply runtime-safe settings immediately to the active `settings` singleton."""
@@ -491,6 +503,17 @@ class SettingsStore:
 
         # 2. Merge & validate non-secret preferences into settings.json
         non_secret_patch = _strip_secret_keys_from_dict(patch)
+        # Support top-level `user_display_name` alias as well as nested `general.user_display_name`
+        if "user_display_name" in non_secret_patch:
+            name_alias = non_secret_patch.pop("user_display_name")
+            general_patch = dict(non_secret_patch.get("general") or {}) if isinstance(non_secret_patch.get("general"), dict) else {}
+            general_patch["user_display_name"] = name_alias
+            non_secret_patch["general"] = general_patch
+        if isinstance(non_secret_patch.get("general"), dict) and "user_display_name" in non_secret_patch["general"]:
+            raw_name = non_secret_patch["general"].get("user_display_name")
+            cleaned_name = " ".join(re.sub(r"[\x00-\x1f\x7f]", "", str(raw_name or "")).split()).strip()[:80]
+            non_secret_patch["general"]["user_display_name"] = cleaned_name
+
         # Support top-level `workspace_dir` alias as well as nested `general.workspace_dir`
         workspace_dir_requested = False
         if "workspace_dir" in non_secret_patch:

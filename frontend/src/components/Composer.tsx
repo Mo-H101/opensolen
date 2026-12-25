@@ -301,12 +301,14 @@ export const Composer: React.FC<ComposerProps> = ({
     ? 'Agent'
     : assistants.find((a) => a.id === selectedAssistant && CORE_MODE_IDS.has(a.id))?.name || 'Auto';
 
+  const showAgentChip = agentMode && composerMode !== 'task';
+
   const showBadges =
     attachedSourceIds.length > 0 ||
     searchAllDocs ||
     webSearch ||
     deepThink ||
-    agentMode ||
+    showAgentChip ||
     deepResearch ||
     escalate ||
     incognito ||
@@ -469,8 +471,9 @@ export const Composer: React.FC<ComposerProps> = ({
                 </div>
               )}
 
-              {agentMode && (
+              {showAgentChip && (
                 <div
+                  data-testid="composer-agent-chip"
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
                     isDark
                       ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'

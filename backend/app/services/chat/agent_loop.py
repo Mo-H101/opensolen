@@ -207,6 +207,7 @@ class AgentLoopOutcome:
     resume_available: bool = False
     accumulated_reasoning: str = ""
     model_switches: list[dict[str, Any]] = field(default_factory=list)
+    captured_web_sources: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _normalize_plan_steps(raw_steps: Any) -> list[dict[str, str]]:
@@ -578,6 +579,8 @@ def _could_be_pseudo_tool_prefix(text: str) -> bool:
         or low.startswith("```")
         or low.startswith("web_search")
         or "web_search".startswith(low)
+        or low.startswith("search(")
+        or "search(".startswith(low)
     )
 
 
@@ -677,6 +680,10 @@ async def run_agentic_stream(
         int(settings.agent_max_rounds if agent_mode else settings.mcp_tool_max_rounds),
     )
 
+    pseudo_search_executed = False
+    active_web_sources: list[dict[str, Any]] = list(web_search_sources or [])
+    active_web_query = web_search_query or ""
+
     for round_idx in range(1, max_rounds + 1):
         if cancel_event.is_set() or await _is_disconnected(request):
             outcome.stopped = True
@@ -685,7 +692,7 @@ async def run_agentic_stream(
         outcome.rounds = round_idx
         round_text_parts: list[str] = []
         buffered_pseudo_parts: list[str] = []
-        holding_pseudo_buffer = bool(web_search_sources)
+        holding_pseudo_buffer = True
         tool_call_acc: dict[int, dict[str, Any]] = {}
         finish_reason: Optional[str] = None
 
@@ -890,20 +897,67 @@ async def run_agentic_stream(
         tool_calls = _finalize_tool_calls(tool_call_acc)
 
         if not tool_calls:
-            if web_search_sources:
-                from app.services.research import (
-                    is_raw_pseudo_tool_reply,
-                    synthesize_fallback_web_answer,
-                )
+            from app.services.research import (
+                build_fast_web_search_context,
+                extract_pseudo_tool_query,
+                format_web_sources_payload,
+                is_raw_pseudo_tool_reply,
+                run_fast_web_search,
+                synthesize_fallback_web_answer,
+            )
 
-                if is_raw_pseudo_tool_reply(round_text):
-                    synthesized = synthesize_fallback_web_answer(
-                        web_search_query or "",
-                        web_search_sources,
+            if is_raw_pseudo_tool_reply(round_text):
+                extracted_q = extract_pseudo_tool_query(round_text) or active_web_query
+                if not active_web_sources and not pseudo_search_executed and extracted_q:
+                    pseudo_search_executed = True
+                    yield (
+                        "status",
+                        {
+                            "stage": "web_search",
+                            "message": "Searching the web…",
+                            "auto_web_search": True,
+                        },
                     )
-                    outcome.final_text = synthesized
-                    yield ("delta", {"content": synthesized})
-                    return
+                    try:
+                        fetched_sources, _ws_warn = await run_fast_web_search(
+                            extracted_q,
+                            cancel_event=cancel_event,
+                        )
+                        formatted_sources = format_web_sources_payload(fetched_sources, used=True)
+                        active_web_sources = formatted_sources
+                        active_web_query = extracted_q
+                        outcome.captured_web_sources = formatted_sources
+                        yield (
+                            "status",
+                            {
+                                "stage": "web_search_done",
+                                "message": "Searched the web",
+                                "auto_web_search": True,
+                                "source_count": len(formatted_sources),
+                            },
+                        )
+                        if formatted_sources:
+                            yield (
+                                "sources",
+                                {
+                                    "sources": [],
+                                    "web_sources": formatted_sources,
+                                },
+                            )
+                        ws_ctx = build_fast_web_search_context(extracted_q, fetched_sources)
+                        working_messages.append({"role": "system", "content": ws_ctx})
+                        buffered_pseudo_parts.clear()
+                        continue
+                    except Exception:
+                        logger.warning("Auto-intercepted pseudo-tool web search failed.", exc_info=True)
+
+                synthesized = synthesize_fallback_web_answer(
+                    extracted_q or active_web_query or "",
+                    active_web_sources,
+                )
+                outcome.final_text = synthesized
+                yield ("delta", {"content": synthesized})
+                return
             if buffered_pseudo_parts:
                 yield ("delta", {"content": "".join(buffered_pseudo_parts)})
                 buffered_pseudo_parts.clear()

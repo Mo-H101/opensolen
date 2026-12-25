@@ -181,6 +181,43 @@ function saveStoredRecentFolders(folders: string[]): void {
   }
 }
 
+export function getTimeOfDayGreeting(hour: number = new Date().getHours()): 'morning' | 'afternoon' | 'evening' {
+  if (hour < 12) return 'morning';
+  if (hour < 18) return 'afternoon';
+  return 'evening';
+}
+
+export function buildNewChatGreeting(
+  composerMode: 'chat' | 'task',
+  userDisplayName: string,
+  greetingIndex: number = 0,
+  hour?: number
+): string {
+  const cleanName = (userDisplayName || '').trim();
+  if (composerMode === 'task') {
+    return cleanName ? `What can I tackle for you, ${cleanName}?` : 'What can I tackle for you?';
+  }
+  const idx = Math.abs(Math.floor(greetingIndex));
+  if (cleanName) {
+    const timeOfDay = getTimeOfDayGreeting(hour);
+    const namedPool = [
+      `What can I help you with, ${cleanName}?`,
+      `Good ${timeOfDay}, ${cleanName}.`,
+      `Where should we start, ${cleanName}?`,
+      `What's on your mind, ${cleanName}?`,
+      `Ready when you are, ${cleanName}.`,
+    ];
+    return namedPool[idx % namedPool.length];
+  }
+  const anonymousPool = [
+    'What can I help you with?',
+    'Where should we start?',
+    "What's on your mind today?",
+    'Ready when you are.',
+  ];
+  return anonymousPool[idx % anonymousPool.length];
+}
+
 export default function App() {
   const {
     theme,
@@ -293,6 +330,8 @@ export default function App() {
   const [showDashboard, setShowDashboard] = useState(false);
   const [loadingMoreMessages, setLoadingMoreMessages] = useState(false);
   const [workspaceDir, setWorkspaceDir] = useState<string>('');
+  const [userDisplayName, setUserDisplayName] = useState<string>('');
+  const [greetingIndex, setGreetingIndex] = useState<number>(0);
   const [recentWorkspaceFolders, setRecentWorkspaceFolders] = useState<string[]>(() =>
     loadStoredRecentFolders()
   );
@@ -595,6 +634,7 @@ export default function App() {
     setMemoryStatus,
     onResearchReportReady: handleResearchReportReady,
     onBrowserState: handleBrowserStateUpdate,
+    onUserDisplayNameDetected: setUserDisplayName,
     showToast,
   });
 
@@ -832,6 +872,10 @@ export default function App() {
       getSettings()
         .then((cfg) => {
           if (cancelled || !cfg?.general) return;
+          const liveName = String(
+            cfg.general.user_display_name ?? cfg.user_display_name ?? ''
+          ).trim();
+          setUserDisplayName(liveName);
           const liveDir = (cfg.general.workspace_dir || '').trim();
           const backendRecent = Array.isArray(cfg.general.recent_workspace_folders)
             ? cfg.general.recent_workspace_folders
@@ -1256,6 +1300,7 @@ export default function App() {
     setActiveLiveBrowser(null);
     setShowDashboard(false);
     setActiveConvId(null);
+    setGreetingIndex((prev) => prev + 1);
     setInput(getDraftForConversation(null));
     setAttachedSourceIds([]);
     setPendingImages([]);
@@ -2531,12 +2576,13 @@ export default function App() {
                     />
                     <OpenSolenLogo size={38} variant="color" idPrefix="empty-canvas" className="relative" />
                   </div>
-                  <h1 className="text-[26px] sm:text-[30px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+                  <h1
+                    data-testid="new-chat-greeting"
+                    className="text-[26px] sm:text-[30px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]"
+                  >
                     {currentNotebook
                       ? currentNotebook.name
-                      : composerMode === 'task'
-                      ? 'What can I tackle for you?'
-                      : 'What can I help you with?'}
+                      : buildNewChatGreeting(composerMode, userDisplayName, greetingIndex)}
                   </h1>
                   {currentNotebook?.description && (
                     <p className="text-sm text-[var(--text-secondary)] max-w-md">
@@ -3097,6 +3143,7 @@ export default function App() {
               setTerminalStatus(st);
               if (!st.recovery_required) setDismissedTerminalRecovery(false);
             }}
+            onUserDisplayNameChanged={(nextName) => setUserDisplayName(nextName.trim())}
             onWorkspaceDirChanged={(nextDir, nextRecent) => {
               if (nextDir) setWorkspaceDir(nextDir);
               setRecentWorkspaceFolders((prev) => {

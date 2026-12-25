@@ -76,6 +76,7 @@ interface UseChatStreamOptions {
   setMemoryStatus: React.Dispatch<React.SetStateAction<MemoryStatus | null>>;
   onResearchReportReady?: (report: ResearchReport) => void;
   onBrowserState?: (state: BrowserLiveState) => void;
+  onUserDisplayNameDetected?: (name: string) => void;
   showToast: (msg: string) => void;
 }
 
@@ -105,6 +106,7 @@ export function useChatStream({
   setMemoryStatus,
   onResearchReportReady,
   onBrowserState,
+  onUserDisplayNameDetected,
   showToast,
 }: UseChatStreamOptions) {
   const [isGenerating, setIsGenerating] = useState(false);
@@ -356,6 +358,43 @@ export function useChatStream({
                     : c
                 )
               );
+            },
+            onMemoryCaptured: ({ user_message_id, captured_facts, pending_directives, active_directives }) => {
+              const hasItems =
+                (captured_facts?.length || 0) > 0 ||
+                (pending_directives?.length || 0) > 0 ||
+                (active_directives?.length || 0) > 0;
+              if (!hasItems) return;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === userMsgId || (user_message_id != null && m.dbId === user_message_id)
+                            ? {
+                                ...m,
+                                capturedMemories: {
+                                  captured_facts: captured_facts || [],
+                                  pending_directives: pending_directives || [],
+                                  active_directives: active_directives || [],
+                                },
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              const nameFact = (captured_facts || []).find(
+                (f) => f.entity_key === 'user.name' || f.entity_key === 'user_name'
+              );
+              if (nameFact?.statement && onUserDisplayNameDetected) {
+                const match = nameFact.statement.match(/name is\s+([^.,!?;:]+)/i);
+                if (match?.[1]?.trim()) {
+                  onUserDisplayNameDetected(match[1].trim());
+                }
+              }
             },
             onNewThreadCreated: ({ conversation_id, title, assistant, notebook_id }) => {
               if (!conversation_id) return;

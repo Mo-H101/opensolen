@@ -45,7 +45,12 @@ _EXPLICIT_WEB_SEARCH_RE = re.compile(
 
 # Live / real-time / freshness signals
 _LIVE_FRESHNESS_RE = re.compile(
-    r"\b(?:weather\s+(?:in|for|today|tomorrow|forecast|right\s+now)|"
+    r"\b(?:weather\s+(?:in|for|today|tomorrow|forecast|right\s+now|report|update|outlook|conditions?|and\b)|"
+    r"weather\s*\+|"
+    r"(?:give\s+me|what'?s|what\s+is|how'?s|how\s+is|check|get|show|tell\s+me)\s+(?:the\s+)?(?:[a-zA-Z0-9.\-']+\s+){0,4}weather\b|"
+    r"(?:nyc|new\s+york(?:\s+city)?|la|los\s+angeles|sf|san\s+francisco|london|tokyo|paris|berlin|chicago|seattle|boston|miami|austin|toronto|tehran)\s+(?:current\s+|live\s+|today'?s\s+)?weather\b|"
+    r"\d+\s*-?\s*day\s+(?:weather\s+)?forecast|"
+    r"(?:current|today'?s|tomorrow'?s|live|local|weekly|weekend|hourly)\s+(?:weather|forecast)|"
     r"temperature\s+in|forecast\s+(?:in|for)|"
     r"(?:bitcoin|btc|ethereum|eth|solana|sol|crypto|stock|share|gold|oil|usd|eur)\s+(?:price|value|rate)|"
     r"(?:price|stock|market\s+cap|exchange\s+rate)\s+(?:of\s+\w+\s+)?(?:today|right\s+now|now|currently)|"
@@ -117,6 +122,21 @@ _META_STOPWORDS: frozenset[str] = frozenset(
 )
 
 
+# Short retry/typo follow-ups that MUST resolve back to the prior substantive user question
+_RETRY_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:"
+    r"try\s+aga(?:in)?|"
+    r"retry(?:\s+(?:that|it|this|the\s+search|searching|please))?|"
+    r"again|"
+    r"redo(?:\s+(?:that|it|this))?|"
+    r"do\s+(?:it|that|this)\s+again|"
+    r"search\s+again|"
+    r"run\s+(?:it|that|this)\s+again|"
+    r"one\s+more\s+time"
+    r")[\s!?.~,]*$",
+    re.IGNORECASE,
+)
+
 # Short contextual follow-ups that inherit live/weather search intent from the preceding turn
 _CONTEXTUAL_FOLLOWUP_RE = re.compile(
     r"^\s*(?:please\s+)?(?:"
@@ -132,9 +152,14 @@ _CONTEXTUAL_FOLLOWUP_RE = re.compile(
 )
 
 _LIVE_ASSISTANT_HINT_RE = re.compile(
-    r"(?:open-meteo\.com|live\s+weather|current\s+weather\s+in|\b\d+(?:\.\d+)?\s*°\s*[FC]\b)",
+    r"(?:open-meteo\.com|live\s+weather|current\s+weather\s+in|\b\d+(?:\.\d+)?\s*°\s*[FC]\b|<\s*(?:web_search|search)\b)",
     re.IGNORECASE,
 )
+
+
+def is_retry_followup(prompt: str) -> bool:
+    """Return True when the user wrote a short retry/redo prompt like 'try again' or 'try aga'."""
+    return bool(_RETRY_FOLLOWUP_RE.match((prompt or "").strip()))
 
 
 def _recent_turn_was_live_web(recent_messages: list[dict[str, Any]] | None) -> bool:
@@ -146,7 +171,7 @@ def _recent_turn_was_live_web(recent_messages: list[dict[str, Any]] | None) -> b
         role = str(msg.get("role") or "").lower()
         txt = _extract_text(msg.get("content")).strip()
         if role == "user":
-            if not txt:
+            if not txt or _RETRY_FOLLOWUP_RE.match(txt):
                 continue
             checked_user += 1
             if _EXPLICIT_WEB_SEARCH_RE.search(txt) or _LIVE_FRESHNESS_RE.search(txt):
@@ -172,7 +197,7 @@ def needs_auto_web_search(
     """
     Fast, deterministic heuristic deciding whether a default-mode prompt needs
     automatic web search for live/current information (including short contextual
-    follow-ups immediately after a weather or live-web turn).
+    or retry follow-ups immediately after a weather or live-web turn).
     """
     text = (prompt or "").strip()
     if not text or len(text) < 4:
@@ -180,6 +205,10 @@ def needs_auto_web_search(
 
     if _CASUAL_GREETING_RE.match(text):
         return False
+
+    # Short retry/typo follow-ups ("try again", "try aga", "retry", "redo") inherit live search intent
+    if _RETRY_FOLLOWUP_RE.match(text):
+        return _recent_turn_was_live_web(recent_messages)
 
     # Explicit search/URL requests always qualify
     if _EXPLICIT_WEB_SEARCH_RE.search(text):
@@ -231,19 +260,21 @@ def build_contextual_search_query(
 ) -> str:
     """
     Build a clean, topic-focused web search query.
-    When the user writes a meta-follow-up like "try a web search it doesn't really
-    need playwright" or a short contextual follow-up like "tell me more about it" /
-    "more details", automatically derive the actual subject from preceding turns.
+    When the user writes a retry/typo follow-up ("try again", "try aga", "retry"),
+    a meta-follow-up ("try a web search it doesn't really need playwright"), or a
+    short contextual follow-up ("tell me more about it" / "more details"),
+    automatically derive the actual subject from preceding turns.
     """
     raw = " ".join((prompt or "").split()).strip()
     if not raw:
         return ""
 
-    is_contextual_followup = bool(_CONTEXTUAL_FOLLOWUP_RE.match(raw))
+    is_retry = bool(_RETRY_FOLLOWUP_RE.match(raw))
+    is_contextual_followup = bool(_CONTEXTUAL_FOLLOWUP_RE.match(raw)) or is_retry
     is_meta_followup = bool(_META_SEARCH_FOLLOWUP_RE.search(raw)) or is_contextual_followup
     own_keywords = _extract_substantive_keywords(raw)
 
-    # If the user already specified a concrete multi-word topic (not just meta/contextual follow-up words),
+    # If the user already specified a concrete multi-word topic (not just meta/contextual/retry follow-up words),
     # clean conversational prefixes/contractions and return it.
     if not is_meta_followup or (not is_contextual_followup and len(own_keywords) >= 2):
         cleaned = re.sub(
@@ -258,9 +289,9 @@ def build_contextual_search_query(
         ).strip(" ?!.,;:")
         return (cleaned or raw)[:200]
 
-    # Meta or contextual follow-up without an explicit topic -> prefer the most recent
+    # Meta, retry, or contextual follow-up without an explicit topic -> prefer the most recent
     # substantive user message first, preserving weather/live phrasing intact so
-    # Open-Meteo location extraction still matches (e.g. "weather in NYC").
+    # Open-Meteo location extraction still matches (e.g. "NYC weather + 3-day forecast").
     if recent_messages:
         for msg in reversed(recent_messages):
             if str(msg.get("role") or "").lower() != "user":
@@ -268,7 +299,7 @@ def build_contextual_search_query(
             txt = " ".join(_extract_text(msg.get("content")).split()).strip()
             if not txt:
                 continue
-            if _CONTEXTUAL_FOLLOWUP_RE.match(txt):
+            if _RETRY_FOLLOWUP_RE.match(txt) or _CONTEXTUAL_FOLLOWUP_RE.match(txt):
                 continue
             if _META_SEARCH_FOLLOWUP_RE.search(txt) and len(_extract_substantive_keywords(txt)) < 2:
                 continue
@@ -276,6 +307,8 @@ def build_contextual_search_query(
                 return txt.strip(" ?!.,;:")[:200]
             kws = _extract_substantive_keywords(txt)
             if kws:
+                if is_retry:
+                    return txt.strip(" ?!.,;:")[:200]
                 topic = " ".join(kws[:6])
                 return f"{topic} trends 2026" if len(kws) <= 2 else topic[:200]
 

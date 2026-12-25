@@ -719,10 +719,50 @@ def _is_dictionary_noise_result(item: dict[str, Any], query: str) -> bool:
     return False
 
 
+_WEATHER_ENTERTAINMENT_NOISE_DOMAINS: frozenset[str] = frozenset(
+    {
+        "youtube.com",
+        "youtu.be",
+        "genius.com",
+        "azlyrics.com",
+        "metrolyrics.com",
+        "spotify.com",
+        "open.spotify.com",
+        "music.apple.com",
+        "soundcloud.com",
+    }
+)
+_WIKI_MEDIA_NOISE_RE = re.compile(
+    r"(?:\((?:song|album|film|movie|single|ep|band|tv\s+series)\)|\blyrics\b|\bsingle\s+by\b|\bsong\s+by\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_weather_entertainment_noise(result: dict[str, Any], query: str) -> bool:
+    if not _WEATHER_INTENT_RE.search(query or ""):
+        return False
+    url = str(result.get("url") or "").strip().lower()
+    domain = str(result.get("domain") or _extract_domain(url)).strip().lower()
+    if domain in _WEATHER_ENTERTAINMENT_NOISE_DOMAINS or any(
+        domain.endswith("." + d) for d in _WEATHER_ENTERTAINMENT_NOISE_DOMAINS
+    ):
+        return True
+    title = str(result.get("title") or "")
+    snippet = str(result.get("snippet") or "")
+    if "wikipedia.org" in domain and _WIKI_MEDIA_NOISE_RE.search(f"{title} {snippet}"):
+        return True
+    return False
+
+
 def _filter_search_noise(results: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
     if not results:
         return []
-    return [r for r in results if not _is_dictionary_noise_result(r, query)]
+    return [
+        r
+        for r in results
+        if not _is_dictionary_noise_result(r, query)
+        and not _is_weather_entertainment_noise(r, query)
+    ]
 
 
 async def direct_python_web_search(
@@ -988,7 +1028,13 @@ _WEATHER_LOCATION_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _WEATHER_TRAILING_NOISE_RE = re.compile(
-    r"\b(?:today|tonight|tomorrow|right now|now|currently|current|this week|this weekend|for the next|over the next|next\s+\d+|next\s+few|next|please|like|weather|forecast|temperature)\b.*$",
+    r"\b(?:today|tonight|tomorrow|right now|now|currently|current|this week|this weekend|for the next|over the next|next\s+\d+|next\s+few|next|\d+\s*-?\s*days?|please|like|weather|forecast|temperature)\b.*$",
+    re.IGNORECASE,
+)
+_WEATHER_LEADING_REQUEST_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
+    r"(?:give\s+me|tell\s+me|show\s+me|get\s+me|check|get|show|find|what(?:'s|\s+is)|how(?:'s|\s+is))\s+"
+    r"(?:the\s+)?(?:current\s+|live\s+|today'?s\s+)?",
     re.IGNORECASE,
 )
 
@@ -1140,22 +1186,27 @@ def _extract_weather_location(query: str) -> Optional[str]:
     text = (query or "").strip()
     if not text or not _WEATHER_INTENT_RE.search(text):
         return None
-    cleaned = re.sub(r"[?!,;:]+", " ", text).strip()
+    cleaned = re.sub(r"[?!,;:+&]+", " ", text).strip()
+    cleaned = " ".join(cleaned.split())
 
     for match in _WEATHER_LOCATION_IN_RE.finditer(cleaned):
         candidate = _normalize_weather_location_candidate(match.group(1))
         if candidate:
             return candidate
 
-    prefix = _WEATHER_LOCATION_PREFIX_RE.search(cleaned)
-    if prefix:
-        raw_prefix = prefix.group(1)
-        prefix_words = [w.lower() for w in raw_prefix.split() if w.strip()]
-        # Guard against prose prefixes like 'try a web search on this weather'
-        if not any(w in {"try", "check", "get", "show", "tell", "give", "search", "web", "find", "look"} for w in prefix_words):
-            candidate = _normalize_weather_location_candidate(raw_prefix)
-            if candidate:
-                return candidate
+    stripped_leading = _WEATHER_LEADING_REQUEST_RE.sub("", cleaned).strip()
+    for variant in (stripped_leading, cleaned):
+        if not variant:
+            continue
+        prefix = _WEATHER_LOCATION_PREFIX_RE.search(variant)
+        if prefix:
+            raw_prefix = prefix.group(1)
+            prefix_words = [w.lower() for w in raw_prefix.split() if w.strip()]
+            # Guard against prose prefixes like 'try a web search on this weather'
+            if not any(w in {"try", "check", "get", "show", "tell", "give", "search", "web", "find", "look"} for w in prefix_words):
+                candidate = _normalize_weather_location_candidate(raw_prefix)
+                if candidate:
+                    return candidate
 
     return None
 
@@ -1529,11 +1580,57 @@ _RAW_PSEUDO_TOOL_RE = re.compile(
 
 
 def is_raw_pseudo_tool_reply(text: str) -> bool:
-    """Return True when a model reply consists ONLY of a raw pseudo-tool string such as `<web_search("...")>`."""
+    """Return True when a model reply consists ONLY of a raw pseudo-tool string such as `<web_search("...")>` or `<web_search query="...">`."""
     cleaned = (text or "").strip()
     if not cleaned:
         return False
     return bool(_RAW_PSEUDO_TOOL_RE.match(cleaned))
+
+
+_PSEUDO_ATTR_QUERY_RE = re.compile(
+    r"\b(?:query|q|search_query|term)\s*=\s*(?:\"([^\"]+)\"|'([^']+)')",
+    re.IGNORECASE,
+)
+_PSEUDO_TAG_BODY_RE = re.compile(
+    r"<\s*(?:web_search|search|call:web_search)\b[^>]*>([\s\S]*?)</\s*(?:web_search|search|call:web_search)\s*>",
+    re.IGNORECASE,
+)
+_PSEUDO_FUNC_ARG_RE = re.compile(
+    r"(?:web_search|web_search__search|search)\s*\(\s*(?:(?:query|q)\s*=\s*)?(?:\"([^\"]+)\"|'([^']+)')",
+    re.IGNORECASE,
+)
+
+
+def extract_pseudo_tool_query(text: str) -> Optional[str]:
+    """Extract the embedded search query from a raw pseudo-tool reply, or return None."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    attr_m = _PSEUDO_ATTR_QUERY_RE.search(cleaned)
+    if attr_m:
+        val = (attr_m.group(1) or attr_m.group(2) or "").strip()
+        if val:
+            return val
+    func_m = _PSEUDO_FUNC_ARG_RE.search(cleaned)
+    if func_m:
+        val = (func_m.group(1) or func_m.group(2) or "").strip()
+        if val:
+            return val
+    body_m = _PSEUDO_TAG_BODY_RE.search(cleaned)
+    if body_m:
+        body = body_m.group(1).strip()
+        if body:
+            if body.startswith("{"):
+                try:
+                    obj = json.loads(body)
+                    if isinstance(obj, dict):
+                        q = obj.get("query") or obj.get("q") or (obj.get("arguments") or {}).get("query")
+                        if isinstance(q, str) and q.strip():
+                            return q.strip()
+                except Exception:
+                    pass
+            return body.strip("\"' ")
+    return None
 
 
 def synthesize_fallback_web_answer(

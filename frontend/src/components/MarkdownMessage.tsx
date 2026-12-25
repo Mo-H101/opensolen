@@ -17,6 +17,7 @@ import {
 import { showAppToast } from './ui/Toast';
 import { extractProseTextFromNode, resolveBlockDir } from '../utils/bidi';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { handleExternalLinkClick } from '../utils/externalLinks';
 import {
   getExtensionForLanguage,
   highlightCodeWithShiki,
@@ -30,6 +31,53 @@ interface MarkdownMessageProps {
   isStreaming?: boolean;
   onPreviewArtifact?: (artifact: ArtifactPayload) => void;
   hasAttachedImages?: boolean;
+}
+
+export function slugifyHeading(text: string): string {
+  return (
+    (text || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'section'
+  );
+}
+
+/**
+ * Deterministic Mermaid sanitizer that repairs common LLM syntax slips
+ * before passing diagram code to `mermaid.render()`.
+ */
+export function sanitizeMermaidCode(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .split('\n')
+    .map((line) => {
+      let out = line;
+      // 1. Sequence diagram arrow typos like `A-->>[label]() B` or `A-->>[label] B` -> `A-->>B: label`
+      out = out.replace(
+        /([A-Za-z0-9_.-]+)\s*(-->>|->>|-->|->)\s*\[([^\]\n]+)\]\s*(?:\(\))?\s+([A-Za-z0-9_.-]+)(?!\s*\[)/g,
+        (_m, src: string, arrow: string, label: string, dst: string) => {
+          const cleanLabel = label.trim();
+          if (arrow === '-->>' || arrow === '->>') {
+            return `${src}${arrow}${dst}: ${cleanLabel}`;
+          }
+          return `${src} ${arrow}|${cleanLabel}| ${dst}`;
+        }
+      );
+      // 2. Flowchart edge-label typo `-->[label] Node` -> `-->|label| Node`
+      out = out.replace(
+        /(-->|---|==>|-.->|->)\s*\[([^\]\n]+)\]\s*/g,
+        (_m, arrow: string, label: string) => `${arrow}|${label.trim()}| `
+      );
+      // 3. Sequence arrow dangling `-->>[label]()` without target -> `-->>`
+      out = out.replace(/(-->>|->>)\[[^\]\n]*\]\(\)/g, '$1');
+      // 4. Unquoted parentheses inside flowchart square-bracket node labels `id[Foo (Bar)]` -> `id["Foo (Bar)"]`
+      out = out.replace(
+        /(\b[A-Za-z0-9_]+)\[([^"\]\n]*[()][^"\]\n]*)\]/g,
+        (_m, nodeId: string, label: string) => `${nodeId}["${label.replace(/"/g, "'").trim()}"]`
+      );
+      return out;
+    })
+    .join('\n');
 }
 
 function resolveArtifactLanguage(rawLang: string): ArtifactLanguage | null {
@@ -408,6 +456,15 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
     return normalizeMathDelimiters(completed);
   }, [content, isStreaming]);
 
+  // Per-render deterministic slug counter so duplicate headings match ResearchReportPane TOC IDs
+  const headingSlugCounts = new Map<string, number>();
+  const nextHeadingId = (text: string): string => {
+    const base = slugifyHeading(text);
+    const count = (headingSlugCounts.get(base) || 0) + 1;
+    headingSlugCounts.set(base, count);
+    return count === 1 ? base : `${base}-${count}`;
+  };
+
   return (
     <div
       dir="auto"
@@ -450,6 +507,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
                   href={externalImg.url}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={(e) => handleExternalLinkClick(e, externalImg.url)}
                   data-testid="external-image-chip"
                   title={externalImg.url}
                   aria-label={`Open external image on ${externalImg.hostname}: ${externalImg.url}`}
@@ -490,22 +548,30 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
               {children}
             </h1>
           ),
-          h2: ({ children }) => (
-            <h2
-              dir={resolveBlockDir(extractProseTextFromNode(children))}
-              className="text-lg font-semibold tracking-tight pt-2 text-[var(--text-primary)]"
-            >
-              {children}
-            </h2>
-          ),
-          h3: ({ children }) => (
-            <h3
-              dir={resolveBlockDir(extractProseTextFromNode(children))}
-              className="text-base font-semibold tracking-tight pt-1.5 text-[var(--text-primary)]"
-            >
-              {children}
-            </h3>
-          ),
+          h2: ({ children }) => {
+            const headingText = extractProseTextFromNode(children);
+            return (
+              <h2
+                id={nextHeadingId(headingText)}
+                dir={resolveBlockDir(headingText)}
+                className="scroll-mt-4 text-lg font-semibold tracking-tight pt-2 text-[var(--text-primary)]"
+              >
+                {children}
+              </h2>
+            );
+          },
+          h3: ({ children }) => {
+            const headingText = extractProseTextFromNode(children);
+            return (
+              <h3
+                id={nextHeadingId(headingText)}
+                dir={resolveBlockDir(headingText)}
+                className="scroll-mt-4 text-base font-semibold tracking-tight pt-1.5 text-[var(--text-primary)]"
+              >
+                {children}
+              </h3>
+            );
+          },
           h4: ({ children }) => (
             <h4
               dir={resolveBlockDir(extractProseTextFromNode(children))}
@@ -569,6 +635,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
                 href={safeHref}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => handleExternalLinkClick(e, safeHref)}
                 className="underline underline-offset-2 text-[var(--accent-text)] hover:text-[var(--text-primary)] transition-colors"
               >
                 {children}

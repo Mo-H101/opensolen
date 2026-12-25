@@ -120,6 +120,8 @@ fn capabilities_bind_strictly_to_main_with_least_privilege() {
             "allow-set-desktop-active-work",
             "allow-export-pdf-from-html",
             "allow-get-update-capabilities",
+            "allow-open-external-url",
+            "allow-open-exported-file",
         ] {
             assert!(
                 perms.contains(&required_perm),
@@ -199,6 +201,8 @@ fn build_rs_registers_app_manifest_commands_for_tauri_acl() {
         "set_desktop_active_work",
         "export_pdf_from_html",
         "get_update_capabilities",
+        "open_external_url",
+        "open_exported_file",
     ] {
         let quoted = format!("\"{cmd}\"");
         assert!(
@@ -448,6 +452,46 @@ fn nsis_english_lang_file_defines_create_desktop_and_delete_app_data() {
         raw.contains("LangString deleteAppData ${LANG_ENGLISH}"),
         "English.nsh must define deleteAppData for the opt-in uninstall checkbox"
     );
+}
+
+#[test]
+fn open_external_url_allows_http_https_and_rejects_unsafe_schemes() {
+    assert!(crate::validate_external_url("https://example.com/docs").is_ok());
+    assert!(crate::validate_external_url("http://example.com/path?a=1").is_ok());
+    assert!(crate::validate_external_url("file:///C:/Windows/win.ini").is_err());
+    assert!(crate::validate_external_url("javascript:alert(1)").is_err());
+    assert!(crate::validate_external_url("cmd:calc.exe").is_err());
+    assert!(crate::validate_external_url("").is_err());
+    assert!(crate::validate_main_window_caller("main", "open_external_url").is_ok());
+    assert!(crate::validate_main_window_caller("popup", "open_external_url").is_err());
+}
+
+#[test]
+fn open_exported_file_rejects_unlisted_paths_and_allows_registered_pdf() {
+    let allowlist = crate::ExportedFileAllowlist::new();
+    let temp_dir = std::env::temp_dir();
+    let test_pdf = temp_dir.join(format!("opensolen-test-export-{}.pdf", std::process::id()));
+    fs::write(&test_pdf, b"%PDF-1.4\n%test\n").expect("write temp test pdf");
+
+    // Must reject before registration
+    let rejected = allowlist.validate_exported_file(&test_pdf.to_string_lossy());
+    assert!(rejected.is_err(), "Unregistered file path must be rejected");
+
+    // Must allow after registration
+    allowlist
+        .register_exported_file(&test_pdf)
+        .expect("register temp test pdf");
+    let accepted = allowlist.validate_exported_file(&test_pdf.to_string_lossy());
+    assert!(accepted.is_ok(), "Registered exported PDF must be allowed");
+
+    // Must reject non-exported extensions even if file exists
+    let test_exe = temp_dir.join(format!("opensolen-test-export-{}.exe", std::process::id()));
+    fs::write(&test_exe, b"MZ").expect("write temp exe");
+    assert!(allowlist.register_exported_file(&test_exe).is_err());
+    assert!(allowlist.validate_exported_file(&test_exe.to_string_lossy()).is_err());
+
+    let _ = fs::remove_file(&test_pdf);
+    let _ = fs::remove_file(&test_exe);
 }
 
 #[test]

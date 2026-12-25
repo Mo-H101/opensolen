@@ -406,6 +406,12 @@ def build_sanitized_env() -> dict[str, str]:
             if any(sub in upper for sub in _SECRET_KEY_SUBSTRINGS):
                 continue
             env[key] = val
+    # Prepend active Python's directory on Windows so child scripts never hit the Microsoft Store python3 stub
+    if os.name == "nt" and sys.executable:
+        py_dir = str(Path(sys.executable).resolve().parent)
+        current_path = env.get("PATH", "")
+        if py_dir and py_dir.lower() not in current_path.lower():
+            env["PATH"] = f"{py_dir};{current_path}" if current_path else py_dir
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     return env
@@ -472,7 +478,11 @@ def _validate_executable_name(executable: str) -> str:
         )
 
     allowed = get_allowed_binaries()
-    if lower not in allowed and base_lower not in allowed:
+    if (
+        lower not in allowed
+        and base_lower not in allowed
+        and not (base_lower == "python3" and "python" in allowed)
+    ):
         raise TerminalPolicyError(
             f"Executable '{clean}' is not in TERMINAL_ALLOWED_BINARIES."
         )
@@ -485,11 +495,14 @@ def _resolve_executable_path(executable: str) -> str:
     lower = clean.lower()
     base_lower = lower[:-4] if lower.endswith(".exe") else lower
 
-    # Prefer the active Python interpreter for python/python3 so venv & CI match
+    # Always resolve python/python3 in Local mode to sys.executable so Windows
+    # never hits the broken Microsoft Store WindowsApps python3 stub.
     if base_lower in ("python", "python3"):
         return sys.executable
 
     found = shutil.which(clean)
+    if found and os.name == "nt" and "windowsapps\\python" in found.lower():
+        return sys.executable
     if not found:
         raise TerminalPolicyError(f"Executable '{clean}' was not found on PATH.")
     return found

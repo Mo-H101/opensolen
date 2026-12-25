@@ -20,9 +20,10 @@ import {
   WebSourceCitation,
   exportResearchReport,
 } from '../api/opensolen';
-import { exportHtmlToDesktopPdf } from '../api/desktopIpc';
+import { exportHtmlToDesktopPdf, openDesktopExportedFile } from '../api/desktopIpc';
 import { copyTextToClipboard } from '../utils/clipboard';
-import { MarkdownMessage } from './MarkdownMessage';
+import { handleExternalLinkClick } from '../utils/externalLinks';
+import { MarkdownMessage, slugifyHeading } from './MarkdownMessage';
 import {
   extractDomainLabel,
   getDomainMonogramClass,
@@ -43,14 +44,6 @@ interface ResearchReportPaneProps {
   }) => Promise<void>;
 }
 
-function slugifyHeading(text: string): string {
-  return (
-    text
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'section'
-  );
-}
 
 function triggerBrowserFileDownload(content: string, filename: string, mimeType: string): void {
   const blob = new Blob([content], { type: mimeType });
@@ -129,7 +122,12 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
     setTocOpen(false);
     const container = bodyRef.current;
     if (!container) return;
-    const target = container.querySelector<HTMLElement>(`#${CSS.escape(headingId)}`);
+    const safeSelector = `#${typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(headingId) : headingId.replace(/[^a-zA-Z0-9_-]/g, '\\$&')}`;
+    const target =
+      container.querySelector<HTMLElement>(safeSelector) ||
+      Array.from(container.querySelectorAll<HTMLElement>('h2, h3')).find(
+        (el) => el.id === headingId || slugifyHeading(el.textContent || '') === headingId
+      );
     if (target && typeof target.scrollIntoView === 'function') {
       target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
@@ -163,7 +161,20 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
         });
         const res = await exportHtmlToDesktopPdf(content, filename);
         setTransientDownloaded('Downloaded');
-        showAppToast(res.message || `Downloaded ${filename}`);
+        if (res.exported && res.path) {
+          const exportedPath = res.path;
+          showAppToast('PDF exported', {
+            timeout: 8000,
+            action: {
+              label: 'Open',
+              onClick: () => {
+                void openDesktopExportedFile(exportedPath);
+              },
+            },
+          });
+        } else {
+          showAppToast(res.message || `Downloaded ${filename}`);
+        }
       } else {
         const { content, filename, contentType } = await exportResearchReport({
           title: report.title,
@@ -222,6 +233,7 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
           href={safeUrl}
           target="_blank"
           rel="noopener noreferrer"
+          onClick={(e) => handleExternalLinkClick(e, safeUrl)}
           className="group/row flex items-start gap-2.5 p-2 rounded-xl border border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-l3)] transition-colors text-start"
         >
           <span

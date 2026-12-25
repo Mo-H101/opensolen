@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, ExternalLink, FileText, Globe } from 'lucide-react';
 import { RagSourceCitation, WebSourceCitation } from '../api/opensolen';
+import { handleExternalLinkClick } from '../utils/externalLinks';
 
 interface SourceCitationsPillsProps {
   sources?: RagSourceCitation[];
@@ -192,6 +193,7 @@ export const SourceCitationsPills: React.FC<SourceCitationsPillsProps> = ({
                       href={src.url}
                       target="_blank"
                       rel="noopener noreferrer"
+                      onClick={(e) => handleExternalLinkClick(e, src.url)}
                       className="group/src flex items-start gap-2.5 p-2 rounded-xl border border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-l3)] transition-colors text-start"
                     >
                       <span

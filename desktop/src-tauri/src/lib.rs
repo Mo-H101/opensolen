@@ -12,9 +12,11 @@ mod security_tests;
 mod services;
 mod updater;
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tauri::image::Image;
@@ -121,6 +123,136 @@ pub fn validate_window_theme_caller(window_label: &str) -> Result<(), String> {
     }
 }
 
+/// Validates that a privileged desktop opener command is invoked ONLY by the `main` window.
+pub fn validate_main_window_caller(window_label: &str, command_name: &str) -> Result<(), String> {
+    if window_label == "main" {
+        Ok(())
+    } else {
+        Err(format!(
+            "Forbidden: {command_name} denied for window '{window_label}'"
+        ))
+    }
+}
+
+/// Validates that an external URL strictly uses `http://` or `https://` with a non-empty host.
+/// Rejects `file://`, `javascript:`, `cmd:`, `data:`, and malformed URLs.
+pub fn validate_external_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("External URL cannot be empty.".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| "Invalid external URL.".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "Blocked unsupported URL scheme '{scheme}': only http:// and https:// are allowed."
+        ));
+    }
+    if parsed.host_str().map(str::trim).filter(|h| !h.is_empty()).is_none() {
+        return Err("External URL must include a valid host.".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+/// Session-scoped in-memory allowlist of canonicalized exported files (.pdf, .md, .txt).
+#[derive(Default)]
+pub struct ExportedFileAllowlist {
+    paths: Mutex<HashSet<PathBuf>>,
+}
+
+impl ExportedFileAllowlist {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_allowed_export_extension(path: &Path) -> bool {
+        matches!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref(),
+            Some("pdf" | "md" | "txt")
+        )
+    }
+
+    pub fn register_exported_file(&self, path: &Path) -> Result<PathBuf, String> {
+        if !Self::is_allowed_export_extension(path) {
+            return Err("Only .pdf, .md, and .txt exported files can be registered.".to_string());
+        }
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|e| format!("Failed to canonicalize exported file: {e}"))?;
+        if !canonical.is_file() {
+            return Err("Exported path is not a regular file.".to_string());
+        }
+        if let Ok(mut guard) = self.paths.lock() {
+            guard.insert(canonical.clone());
+        }
+        Ok(canonical)
+    }
+
+    pub fn validate_exported_file(&self, raw_path: &str) -> Result<PathBuf, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("Exported file path cannot be empty.".to_string());
+        }
+        let candidate = Path::new(trimmed);
+        if !Self::is_allowed_export_extension(candidate) {
+            return Err("Forbidden: only .pdf, .md, and .txt exported files may be opened.".to_string());
+        }
+        let canonical = std::fs::canonicalize(candidate)
+            .map_err(|_| "Exported file does not exist or cannot be accessed.".to_string())?;
+        if !canonical.is_file() {
+            return Err("Exported path is not a regular file.".to_string());
+        }
+        let allowed = self
+            .paths
+            .lock()
+            .map(|guard| guard.contains(&canonical))
+            .unwrap_or(false);
+        if !allowed {
+            return Err("Forbidden: file path is not in the current session's exported files allowlist.".to_string());
+        }
+        Ok(canonical)
+    }
+}
+
+/// Safely opens a validated URL or allowlisted file path using the OS default handler
+/// via Win32 `ShellExecuteW` (never `cmd /C start`).
+fn open_with_os_default(target: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide_verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let wide_target: Vec<u16> = OsStr::new(target).encode_wide().chain(Some(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                wide_verb.as_ptr(),
+                wide_target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if rc <= 32 {
+            return Err(format!("OS failed to open target (ShellExecuteW code {rc})."));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open target: {e}"))
+    }
+}
+
 /// Applies Tauri window theme and native Win32 DWM immersive dark/light titlebar.
 fn apply_native_titlebar_theme(window: &tauri::WebviewWindow, dark: bool) {
     let tauri_theme = if dark {
@@ -195,17 +327,8 @@ fn toggle_main_window(app: &AppHandle) {
 }
 
 fn open_in_default_browser(url: &str) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(services::CREATE_NO_WINDOW)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+    if let Ok(validated) = validate_external_url(url) {
+        let _ = open_with_os_default(&validated);
     }
 }
 
@@ -439,6 +562,7 @@ async fn export_pdf_from_html(
     window: tauri::WebviewWindow,
     app: AppHandle,
     supervisor: State<'_, Arc<ServiceSupervisor>>,
+    allowlist: State<'_, Arc<ExportedFileAllowlist>>,
     html: String,
     suggested_filename: String,
     output_path: Option<String>,
@@ -455,7 +579,26 @@ async fn export_pdf_from_html(
         a4_paper.unwrap_or(true),
     )
     .await?;
+    let _ = allowlist.register_exported_file(&saved);
     Ok(saved.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn open_external_url(window: tauri::WebviewWindow, url: String) -> Result<(), String> {
+    validate_main_window_caller(window.label(), "open_external_url")?;
+    let validated = validate_external_url(&url)?;
+    open_with_os_default(&validated)
+}
+
+#[tauri::command]
+fn open_exported_file(
+    window: tauri::WebviewWindow,
+    allowlist: State<'_, Arc<ExportedFileAllowlist>>,
+    path: String,
+) -> Result<(), String> {
+    validate_main_window_caller(window.label(), "open_exported_file")?;
+    let canonical = allowlist.validate_exported_file(&path)?;
+    open_with_os_default(&canonical.to_string_lossy())
 }
 
 #[tauri::command]
@@ -725,12 +868,14 @@ pub fn run() {
 
     let supervisor = Arc::new(ServiceSupervisor::new(opensolen_root.clone()));
     let power_manager = Arc::new(PowerManager::new(opensolen_root.clone()));
+    let exported_allowlist = Arc::new(ExportedFileAllowlist::new());
     let supervisor_for_setup = Arc::clone(&supervisor);
     let supervisor_for_exit = Arc::clone(&supervisor);
 
     let app = tauri::Builder::default()
         .manage(Arc::clone(&supervisor))
         .manage(Arc::clone(&power_manager))
+        .manage(Arc::clone(&exported_allowlist))
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             reveal_main_window(app);
         }))
@@ -748,7 +893,9 @@ pub fn run() {
             set_window_theme,
             set_desktop_active_work,
             export_pdf_from_html,
-            get_update_capabilities
+            get_update_capabilities,
+            open_external_url,
+            open_exported_file
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

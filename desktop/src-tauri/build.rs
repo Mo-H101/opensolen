@@ -15,6 +15,8 @@ fn main() {
                 "set_desktop_active_work",
                 "export_pdf_from_html",
                 "get_update_capabilities",
+                "open_external_url",
+                "open_exported_file",
             ]),
         ),
     )

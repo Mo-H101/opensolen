@@ -1,4 +1,4 @@
-import React, { useId, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { BRAND } from '../config/brand';
 import {
   BookMarked,
@@ -140,6 +140,25 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   const headingId = useId();
   const [lightboxImage, setLightboxImage] = useState<ImageAttachment | null>(null);
   const [failedImageIds, setFailedImageIds] = useState<Record<string, boolean>>({});
+
+  const closeLightbox = () => {
+    setLightboxImage(null);
+    if (typeof document !== 'undefined') {
+      document.body.classList.remove('overflow-hidden', 'backdrop-blur-sm');
+    }
+  };
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeLightbox();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [lightboxImage]);
   const [showSaveNbPicker, setShowSaveNbPicker] = useState(false);
   const [newNotebookName, setNewNotebookName] = useState('');
   const [savingToNotebook, setSavingToNotebook] = useState(false);
@@ -236,13 +255,20 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
       }`}
     >
       {isUser ? (
-        <div className="ms-auto max-w-[82%] flex flex-col items-end">
+        <div
+          className={
+            editingMsgId === msg.id
+              ? 'w-full max-w-[min(640px,85%)] ms-auto flex flex-col items-end'
+              : 'ms-auto max-w-[82%] flex flex-col items-end'
+          }
+        >
           <h2 id={headingId} className="sr-only">
             You
           </h2>
           {editingMsgId === msg.id ? (
             <div
-              className={`w-full rounded-2xl border p-3 space-y-2.5 ${
+              data-testid="edit-message-container"
+              className={`w-full max-w-[min(640px,85%)] ms-auto rounded-2xl border p-3 space-y-2.5 ${
                 isDark
                   ? 'bg-[#16161D] border-indigo-500/40'
                   : 'bg-white border-indigo-300 shadow-sm'
@@ -251,7 +277,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               <textarea
                 dir="auto"
                 aria-label="Edit message"
-                rows={3}
+                rows={4}
                 value={editingMsgDraft}
                 onChange={(e) => onEditingDraftChange(e.target.value)}
                 onKeyDown={(e) => {
@@ -263,7 +289,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     onCancelEdit();
                   }
                 }}
-                className={`w-full resize-y bg-transparent text-[14px] leading-relaxed outline-none ${
+                className={`min-h-[96px] w-full resize-y bg-transparent text-[14px] leading-relaxed outline-none ${
                   isDark ? 'text-zinc-100' : 'text-slate-900'
                 }`}
               />
@@ -904,22 +930,28 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
         </div>
       )}
 
-      {/* Image Lightbox Modal (Base UI Dialog) */}
-      <DialogRoot
-        open={Boolean(lightboxImage)}
-        onOpenChange={(open) => {
-          if (!open) setLightboxImage(null);
-        }}
-      >
-        <DialogPortal>
-          <DialogBackdrop className="bg-black/80" />
-          {lightboxImage && (
+      {/* Image Lightbox Modal (unmounts backdrop & blur overlay immediately on close) */}
+      {lightboxImage && (
+        <DialogRoot
+          open={true}
+          onOpenChange={(open) => {
+            if (!open) closeLightbox();
+          }}
+        >
+          <DialogPortal>
+            <DialogBackdrop
+              data-testid="image-lightbox-backdrop"
+              onClick={closeLightbox}
+              className="bg-black/80"
+            />
             <DialogPopup
+              data-testid="image-lightbox-modal"
               aria-label={lightboxImage.filename}
               className="max-w-[90vw] max-h-[90vh] w-auto border-0 bg-transparent shadow-none p-2 flex flex-col items-center"
             >
               <div className="w-full flex justify-end mb-2">
                 <DialogClose
+                  onClick={closeLightbox}
                   className="p-1.5 rounded-lg bg-[var(--bg-l3)] text-[var(--text-primary)] hover:bg-[var(--bg-l2)] border border-[var(--border-subtle)] transition-colors"
                   aria-label="Close image preview"
                 >
@@ -935,9 +967,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 {lightboxImage.filename}
               </div>
             </DialogPopup>
-          )}
-        </DialogPortal>
-      </DialogRoot>
+          </DialogPortal>
+        </DialogRoot>
+      )}
     </article>
   );
 };

@@ -337,6 +337,40 @@ export async function exportHtmlToDesktopPdf(
   };
 }
 
+/**
+ * Open a validated external `http://` or `https://` URL in the OS default browser
+ * via Tauri's `open_external_url` command. Returns `true` if handled natively.
+ */
+export async function openDesktopExternalUrl(url: string): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    return false;
+  }
+  try {
+    await invoke<void>('open_external_url', { url });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Open a session-exported `.pdf`, `.md`, or `.txt` file in the OS default viewer
+ * via Tauri's `open_exported_file` command. Returns `true` if handled natively.
+ */
+export async function openDesktopExportedFile(path: string): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke || !path.trim()) {
+    return false;
+  }
+  try {
+    await invoke<void>('open_exported_file', { path });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Test-only reset helper for Vitest isolation. */
 export function resetDesktopBootstrapForTests(): void {
   _bootstrapState = null;

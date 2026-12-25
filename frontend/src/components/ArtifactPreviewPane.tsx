@@ -16,6 +16,7 @@ import {
 import { copyTextToClipboard } from '../utils/clipboard';
 import { showAppToast } from './ui/Toast';
 import { sanitizeMermaidSvg } from '../utils/sanitizeSvg';
+import { sanitizeMermaidCode } from './MarkdownMessage';
 
 const ZOOM_MIN = 0.25;
 const ZOOM_MAX = 4.0;
@@ -192,14 +193,18 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
     return () => window.cancelAnimationFrame(rafId);
   }, [artifact.code, artifact.language, isZoomablePreview, mermaidSvg, computeFitScale]);
 
-  // Native non-passive wheel listener for smooth trackpad pinch-zoom (ctrlKey) & two-finger pan
+  // Native non-passive capture-phase wheel listener for smooth Windows Precision Touchpad
+  // pinch-zoom (ctrlKey) & two-finger pan without triggering WebView2 page zoom.
   useEffect(() => {
     const viewport = diagramViewportRef.current;
     if (!viewport || !isZoomablePreview) return;
 
     const handleWheel = (e: WheelEvent) => {
-      e.preventDefault();
+      if (e.cancelable) {
+        e.preventDefault();
+      }
       if (e.ctrlKey || e.metaKey) {
+        e.stopPropagation();
         const rect = viewport.getBoundingClientRect();
         const cx = e.clientX - (rect.left + rect.width / 2);
         const cy = e.clientY - (rect.top + rect.height / 2);
@@ -223,8 +228,8 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
       }
     };
 
-    viewport.addEventListener('wheel', handleWheel, { passive: false });
-    return () => viewport.removeEventListener('wheel', handleWheel);
+    viewport.addEventListener('wheel', handleWheel, { passive: false, capture: true });
+    return () => viewport.removeEventListener('wheel', handleWheel, { capture: true });
   }, [isZoomablePreview]);
 
   // Click-and-drag panning listeners
@@ -352,7 +357,8 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
         };
         mermaid.initialize(mermaidConfig as Parameters<typeof mermaid.initialize>[0]);
         const renderId = `opensolen-mermaid-${uniqueId}-${Date.now()}`;
-        const result = await mermaid.render(renderId, artifact.code);
+        const sanitizedCode = sanitizeMermaidCode(artifact.code);
+        const result = await mermaid.render(renderId, sanitizedCode);
         const cleanSvg = sanitizeMermaidSvg(result.svg || '');
         if (!cancelled) {
           setMermaidSvg(cleanSvg);
@@ -755,7 +761,7 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
                 };
                 setIsPanning(true);
               }}
-              className={`relative flex-1 min-h-0 overflow-hidden select-none flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
+              className={`relative flex-1 min-h-0 overflow-hidden select-none touch-none flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
                 isPanning ? 'cursor-grabbing' : 'cursor-grab'
               } ${isDark ? 'bg-[#0B0B0F]' : 'bg-white'}`}
             >
@@ -777,6 +783,20 @@ export const ArtifactPreviewPane: React.FC<ArtifactPreviewPaneProps> = ({
                       <span>Invalid Mermaid Syntax</span>
                     </div>
                     <p className="leading-relaxed opacity-90 break-words">{mermaidError}</p>
+                    <details
+                      data-testid="mermaid-raw-source-details"
+                      className="rounded-lg border border-current/15 bg-black/15 p-2"
+                    >
+                      <summary className="cursor-pointer font-medium select-none">
+                        Show raw Mermaid source
+                      </summary>
+                      <pre
+                        dir="ltr"
+                        className="mt-2 max-h-40 overflow-auto text-[11px] leading-relaxed font-mono whitespace-pre-wrap break-words"
+                      >
+                        <code>{artifact.code}</code>
+                      </pre>
+                    </details>
                     <button
                       type="button"
                       onClick={() => setActiveTab('code')}

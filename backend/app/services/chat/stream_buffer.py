@@ -32,7 +32,7 @@ class ActiveStreamSession:
 class ActiveStreamRegistry:
     """Lightweight in-memory buffer + pub/sub registry for active SSE streams."""
 
-    def __init__(self, *, max_events_per_stream: int = 4000, default_cleanup_delay: float = 15.0):
+    def __init__(self, *, max_events_per_stream: int = 4000, default_cleanup_delay: float = 60.0):
         self._sessions: dict[str, ActiveStreamSession] = {}
         self._max_events_per_stream = max_events_per_stream
         self._default_cleanup_delay = default_cleanup_delay

@@ -565,13 +565,14 @@ export default function App() {
           });
           setActiveStreamIds(liveStreamIds);
 
-          // Restore active conversation from URL (?chat=<id>) or localStorage on refresh
+          // Restore active conversation from URL (?chat=<id>) or sessionStorage on Ctrl+R refresh.
+          // sessionStorage starts empty on fresh app launch so OpenSolen always opens on New Chat.
           let persistedId: string | null = null;
           try {
+            window.localStorage.removeItem('opensolen.active_conversation_id');
             const urlParams = new URLSearchParams(window.location.search);
             persistedId =
               urlParams.get('chat') ||
-              window.localStorage.getItem('opensolen.active_conversation_id') ||
               window.sessionStorage.getItem('opensolen.active_conversation_id');
           } catch {
             persistedId = null;
@@ -871,13 +872,15 @@ export default function App() {
     }
   }, [hasOpenOverlay, pendingApproval]);
 
-  // Persist activeConvId to localStorage and URL (?chat=<id>) for refresh resilience.
+  // Persist activeConvId to sessionStorage and URL (?chat=<id>) for Ctrl+R refresh resilience
+  // while ensuring a fresh app launch always starts on a clean New Chat screen.
   // Guarded by hasRestoredInitialConvRef so initial mount (activeConvId === null)
   // NEVER wipes the saved conversation ID before loadInitial() restores it.
   useEffect(() => {
     try {
       if (activeConvId && !activeConvId.startsWith('temp-')) {
-        window.localStorage.setItem('opensolen.active_conversation_id', activeConvId);
+        window.sessionStorage.setItem('opensolen.active_conversation_id', activeConvId);
+        window.localStorage.removeItem('opensolen.active_conversation_id');
         const url = new URL(window.location.href);
         if (url.searchParams.get('chat') !== activeConvId) {
           url.searchParams.set('chat', activeConvId);

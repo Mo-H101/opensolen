@@ -507,9 +507,41 @@ async def chat_stream_endpoint(
         assistant_msg_id: Optional[int] = None
         meta_emitted = False
         linked_assistant_images: list[dict[str, Any]] = []
+        executed_tool_calls: list[dict[str, Any]] = []
 
         def _publish(event_name: str, payload: dict[str, Any]) -> None:
             active_stream_registry.publish(conv_id, event_name, payload)
+
+        def _persist_tool_progress_snapshot() -> None:
+            nonlocal assistant_msg_id
+            if not executed_tool_calls or get_conversation(conv_id) is None:
+                return
+            snap_meta: dict[str, Any] = {
+                "tool_calls": list(executed_tool_calls),
+                "in_progress": True,
+            }
+            if structured_web_sources:
+                snap_meta["web_sources"] = structured_web_sources
+                snap_meta["sources"] = structured_web_sources
+            try:
+                if assistant_msg_id is None:
+                    assistant_msg_id = add_message(
+                        conv_id,
+                        body.assistant,
+                        "assistant",
+                        outcome.final_text or "",
+                        routed_via=outcome.routed_via,
+                        metadata=snap_meta,
+                    )
+                else:
+                    update_message(
+                        assistant_msg_id,
+                        outcome.final_text or "",
+                        routed_via=outcome.routed_via,
+                        metadata=snap_meta,
+                    )
+            except Exception:
+                pass
 
         try:
             _publish(
@@ -652,6 +684,37 @@ async def chat_stream_endpoint(
                         }
                         _publish("meta", enriched)
                     else:
+                        if event_name == "tool_start":
+                            tc_id = str(event_data.get("id") or f"tool-{len(executed_tool_calls) + 1}")
+                            executed_tool_calls.append(
+                                {
+                                    "id": tc_id,
+                                    "name": str(event_data.get("name") or "tool"),
+                                    "arguments": event_data.get("arguments") if isinstance(event_data.get("arguments"), dict) else {},
+                                    "status": "running",
+                                }
+                            )
+                            _persist_tool_progress_snapshot()
+                        elif event_name == "tool_result":
+                            tc_id = str(event_data.get("id") or "")
+                            matched = next((t for t in executed_tool_calls if t.get("id") == tc_id), None)
+                            status_val = "done" if event_data.get("ok", True) else "error"
+                            if matched is not None:
+                                matched["status"] = status_val
+                                matched["summary"] = str(event_data.get("summary") or event_data.get("result_preview") or "")[:240]
+                                matched["ok"] = bool(event_data.get("ok", True))
+                            else:
+                                executed_tool_calls.append(
+                                    {
+                                        "id": tc_id or f"tool-{len(executed_tool_calls) + 1}",
+                                        "name": str(event_data.get("name") or "tool"),
+                                        "arguments": {},
+                                        "status": status_val,
+                                        "summary": str(event_data.get("summary") or event_data.get("result_preview") or "")[:240],
+                                        "ok": bool(event_data.get("ok", True)),
+                                    }
+                                )
+                            _persist_tool_progress_snapshot()
                         _publish(event_name, event_data)
 
                 if structured_web_sources:
@@ -718,19 +781,37 @@ async def chat_stream_endpoint(
             if structured_web_sources:
                 msg_metadata["web_sources"] = structured_web_sources
                 msg_metadata["sources"] = structured_web_sources
+            if executed_tool_calls:
+                msg_metadata["tool_calls"] = list(executed_tool_calls)
             if generated_research_plan is not None:
                 msg_metadata["research_plan"] = generated_research_plan
                 msg_metadata["status"] = "awaiting_approval"
 
-            if (outcome.final_text or outcome.captured_images or outcome.incomplete or generated_research_plan) and get_conversation(conv_id) is not None:
-                assistant_msg_id = add_message(
-                    conv_id,
-                    body.assistant,
-                    "assistant",
-                    outcome.final_text,
-                    routed_via=outcome.routed_via,
-                    metadata=msg_metadata or None,
-                )
+            should_save_assistant = bool(
+                outcome.final_text
+                or outcome.captured_images
+                or outcome.incomplete
+                or generated_research_plan
+                or executed_tool_calls
+            )
+            if should_save_assistant and get_conversation(conv_id) is not None:
+                if assistant_msg_id is not None:
+                    update_message(
+                        assistant_msg_id,
+                        outcome.final_text,
+                        routed_via=outcome.routed_via,
+                        metadata=msg_metadata or None,
+                        clear_metadata=not bool(msg_metadata),
+                    )
+                else:
+                    assistant_msg_id = add_message(
+                        conv_id,
+                        body.assistant,
+                        "assistant",
+                        outcome.final_text,
+                        routed_via=outcome.routed_via,
+                        metadata=msg_metadata or None,
+                    )
                 if outcome.captured_images:
                     linked_assistant_images = await asyncio.to_thread(
                         link_message_images,

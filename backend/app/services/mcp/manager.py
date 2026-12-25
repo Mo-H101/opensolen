@@ -677,6 +677,101 @@ def _format_connection_error(
 
 IMAGE_CAPTURED_PLACEHOLDER = "[Image captured and displayed inline to the user in chat]"
 
+_SCREENSHOT_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|/)?[^\s\"'`<>|*?\n]+?\.(?:png|jpe?g|webp)",
+    re.IGNORECASE,
+)
+_SCREENSHOT_EXT_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+_MAX_SCREENSHOT_DISK_BYTES = 15 * 1024 * 1024
+
+
+def _extract_saved_screenshot_images(
+    output_text: str,
+    raw_name: str,
+    safe_args: Optional[dict[str, Any]] = None,
+    extra_search_dirs: Optional[list[Path]] = None,
+) -> list[dict[str, str]]:
+    """
+    When `playwright__browser_take_screenshot` writes a `.png`/`.jpg`/`.webp` file
+    to disk and returns its path/filename in text (without inline base64 ImageContent),
+    safely read that verified screenshot file into base64 image blocks so OpenSolen
+    persists it into `/api/files/{id}/content` and renders it reliably in chat.
+    """
+    if not (raw_name or "").lower().endswith("take_screenshot"):
+        return []
+
+    import base64
+    import tempfile
+
+    candidates: list[str] = []
+    if isinstance(safe_args, dict):
+        arg_fn = str(safe_args.get("filename") or "").strip()
+        if arg_fn:
+            candidates.append(arg_fn)
+    for match in _SCREENSHOT_PATH_RE.finditer(output_text or ""):
+        tok = match.group(0).strip(".,;:()[]{}'\"")
+        if tok:
+            candidates.append(tok)
+
+    if not candidates:
+        return []
+
+    search_dirs: list[Path] = [
+        settings.workspace_path,
+        settings.app_data_path,
+        Path(tempfile.gettempdir()),
+        Path.cwd(),
+    ]
+    if extra_search_dirs:
+        search_dirs.extend(extra_search_dirs)
+
+    extracted: list[dict[str, str]] = []
+    seen_resolved: set[Path] = set()
+    for raw_cand in candidates:
+        p = Path(raw_cand)
+        probe_paths: list[Path] = []
+        if p.is_absolute():
+            probe_paths.append(p)
+        else:
+            for base_dir in search_dirs:
+                probe_paths.append(base_dir / p)
+                if p.name != raw_cand:
+                    probe_paths.append(base_dir / p.name)
+
+        for probe in probe_paths:
+            try:
+                resolved = probe.resolve(strict=True)
+            except OSError:
+                continue
+            if resolved in seen_resolved or not resolved.is_file():
+                continue
+            ext = resolved.suffix.lower()
+            mime = _SCREENSHOT_EXT_MIME.get(ext)
+            if not mime:
+                continue
+            try:
+                size = resolved.stat().st_size
+                if size <= 0 or size > _MAX_SCREENSHOT_DISK_BYTES:
+                    continue
+                raw_bytes = resolved.read_bytes()
+            except OSError:
+                continue
+            seen_resolved.add(resolved)
+            extracted.append(
+                {
+                    "data": base64.b64encode(raw_bytes).decode("ascii"),
+                    "mime_type": mime,
+                }
+            )
+            break
+
+    return extracted
+
 
 def _extract_image_block(block: Any) -> Optional[dict[str, str]]:
     """Extract raw base64 data & MIME type if an MCP content block is an ImageContent."""
@@ -1690,6 +1785,15 @@ class MCPManager:
                 timeout=60.0,
             )
             output, ok, images = _parse_tool_result(result)
+            if ok and not images and (raw_name or "").lower().endswith("take_screenshot"):
+                disk_images = await asyncio.to_thread(
+                    _extract_saved_screenshot_images,
+                    output,
+                    raw_name,
+                    safe_args,
+                )
+                if disk_images:
+                    images = disk_images
             if not ok:
                 logger.warning(
                     "MCP tool '%s__%s' returned error (args=%s): %s",

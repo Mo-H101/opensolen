@@ -102,7 +102,10 @@ def test_strip_redundant_sources_and_format_payload():
 def test_two_phase_plan_approve_execute_and_exports(monkeypatch: pytest.MonkeyPatch):
     client = TestClient(app)
 
+    captured_achat_payloads: list[dict] = []
+
     async def fake_achat(payload: dict):
+        captured_achat_payloads.append(payload)
         sys_msg = (payload.get("messages") or [{}])[0].get("content", "")
         if "Deep Research planner" in sys_msg:
             return (
@@ -219,9 +222,10 @@ def test_two_phase_plan_approve_execute_and_exports(monkeypatch: pytest.MonkeyPa
     assert "<untrusted_web_sources>" not in sse_body
     assert metadata_ip not in sse_body
 
-    # Synthesis MUST NOT attach tools
-    assert len(captured_stream_payloads) == 1
-    assert "tools" not in captured_stream_payloads[0]
+    # Multi-section synthesis MUST NOT attach tools on any LLM call
+    all_synth_payloads = captured_stream_payloads + captured_achat_payloads
+    assert len(all_synth_payloads) >= 2
+    assert all("tools" not in p for p in all_synth_payloads)
 
     # Stream was tracked in ActiveStreamRegistry
     assert active_stream_registry.get_session(conv_id) is not None

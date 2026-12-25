@@ -290,6 +290,22 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
         : undefined;
       const researchPlan = (m.research_plan ?? (meta.research_plan as ResearchPlan | undefined) ?? null) as ResearchPlan | null;
       const researchReport = (m.research_report ?? (meta.research_report as ResearchReport | undefined) ?? null) as ResearchReport | null;
+      const metaToolCalls: ToolActivityItem[] = Array.isArray(meta.tool_calls)
+        ? (meta.tool_calls as Array<Record<string, unknown>>).map((tc, tcIdx) => ({
+            id: String(tc.id || `tool-meta-${m.id}-${tcIdx}`),
+            name: String(tc.name || 'tool'),
+            arguments:
+              tc.arguments && typeof tc.arguments === 'object'
+                ? (tc.arguments as Record<string, unknown>)
+                : {},
+            status:
+              tc.status === 'running' || tc.status === 'error' || tc.status === 'done'
+                ? tc.status
+                : 'done',
+            summary: typeof tc.summary === 'string' ? tc.summary : undefined,
+          }))
+        : [];
+      const hydratedTools = pendingTools.length > 0 ? pendingTools : metaToolCalls;
       result.push({
         id: `db-${m.id}`,
         dbId: m.id,
@@ -303,7 +319,7 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
         reasoning: parsed.reasoning,
         routedVia: m.routed_via || null,
         planSteps: pendingPlanSteps.length > 0 ? pendingPlanSteps : undefined,
-        toolActivities: pendingTools.length > 0 ? pendingTools : undefined,
+        toolActivities: hydratedTools.length > 0 ? hydratedTools : undefined,
         webSources: webSources && webSources.length > 0 ? webSources : undefined,
         researchPlan,
         researchReport,

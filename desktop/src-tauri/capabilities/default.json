@@ -25,6 +25,8 @@
     "allow-set-window-theme",
     "allow-set-desktop-active-work",
     "allow-export-pdf-from-html",
-    "allow-get-update-capabilities"
+    "allow-get-update-capabilities",
+    "allow-open-external-url",
+    "allow-open-exported-file"
   ]
 }

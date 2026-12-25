@@ -65,5 +65,6 @@ reference/
 # Stray PowerShell module analysis cache files
 **/Microsoft/Windows/PowerShell/ModuleAnalysisCache
 
-# Local internal context doc
+# Local internal planning & context docs
 *_CONTEXT.md
+FUTURE_PLANS.md

@@ -68,3 +68,7 @@ reference/
 # Local internal planning & context docs
 *_CONTEXT.md
 FUTURE_PLANS.md
+
+# QA live test evidence runs
+qa/evidence/
+

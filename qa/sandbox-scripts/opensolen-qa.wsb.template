@@ -1,0 +1,25 @@
+<Configuration>
+  <VGpu>Disable</VGpu>
+  <Networking>Disable</Networking>
+  <MemoryInMB>8192</MemoryInMB>
+  <MappedFolders>
+    <MappedFolder>
+      <HostFolder>{{HOST_DIST_DIR}}</HostFolder>
+      <SandboxFolder>C:\qa-dist</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+    <MappedFolder>
+      <HostFolder>{{HOST_SCRIPTS_DIR}}</HostFolder>
+      <SandboxFolder>C:\qa-scripts</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+    <MappedFolder>
+      <HostFolder>{{HOST_OUTPUT_DIR}}</HostFolder>
+      <SandboxFolder>C:\qa-output</SandboxFolder>
+      <ReadOnly>false</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\qa-scripts\verify-clean-machine.ps1 -DistDir C:\qa-dist -OutputDir C:\qa-output</Command>
+  </LogonCommand>
+</Configuration>

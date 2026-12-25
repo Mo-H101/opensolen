@@ -329,17 +329,69 @@ class FreeLLMAPIClient:
         self.set_cached_model_ids([m["id"] for m in models])
         return models
 
+    @staticmethod
+    def resolve_direct_local_target(model_id: str) -> Optional[tuple[str, str, str]]:
+        """
+        Resolve `lmstudio/<id>` or `ollama/<id>` to a direct loopback OpenAI-compatible
+        endpoint, bypassing Model Router for 100% offline local inference.
+        Returns `(completions_url, upstream_model_id, routed_via)` or `None`.
+        """
+        raw = str(model_id or "").strip()
+        lower = raw.lower()
+        if lower.startswith("lmstudio/"):
+            upstream = raw[len("lmstudio/"):].strip()
+            if upstream:
+                return (
+                    "http://127.0.0.1:1234/v1/chat/completions",
+                    upstream,
+                    "lmstudio-local",
+                )
+        if lower.startswith("ollama/"):
+            upstream = raw[len("ollama/"):].strip()
+            if upstream:
+                return (
+                    "http://127.0.0.1:11434/v1/chat/completions",
+                    upstream,
+                    "ollama-local",
+                )
+        return None
+
     async def achat_messages(
         self,
         payload: dict[str, Any],
     ) -> tuple[dict[str, Any], Optional[str]]:
         """
-        Send a non-streaming OpenAI chat-completions payload to FreeLLMAPI.
+        Send a non-streaming OpenAI chat-completions payload to FreeLLMAPI
+        (or directly to local LM Studio / Ollama for `lmstudio/*` and `ollama/*`).
         Returns (response_json, routed_via).
         """
-        url = f"{settings.normalized_freellmapi_base_url}/chat/completions"
         request_payload = dict(payload)
         request_payload["stream"] = False
+        local_target = self.resolve_direct_local_target(str(request_payload.get("model") or ""))
+
+        if local_target is not None:
+            url, upstream_model, local_routed_via = local_target
+            request_payload["model"] = upstream_model
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer local",
+            }
+            try:
+                client = await self._get_client()
+                response = await client.post(url, headers=headers, json=request_payload)
+            except httpx.TimeoutException as exc:
+                raise FreeLLMAPITimeout("Local model server request timed out.") from exc
+            except httpx.HTTPError as exc:
+                raise FreeLLMAPIHTTPError(0, str(exc)) from exc
+
+            if response.status_code >= 400:
+                raise FreeLLMAPIHTTPError(
+                    response.status_code,
+                    self._safe_error(response.status_code, response.text),
+                )
+            return response.json(), local_routed_via
+
+        url = f"{settings.normalized_freellmapi_base_url}/chat/completions"
 
         try:
             client = await self._get_client()
@@ -397,7 +449,8 @@ class FreeLLMAPIClient:
         payload: dict[str, Any],
     ) -> AsyncIterator[dict[str, Any]]:
         """
-        Stream an OpenAI chat-completions payload from FreeLLMAPI.
+        Stream an OpenAI chat-completions payload from FreeLLMAPI
+        (or directly from local LM Studio / Ollama for `lmstudio/*` and `ollama/*`).
 
         Yields structured dicts:
         - {"type": "meta", "routed_via": str} (when X-Routed-Via header is present)
@@ -405,9 +458,17 @@ class FreeLLMAPIClient:
         - {"type": "usage", "usage": dict}
         - {"type": "error", "error": str}
         """
-        url = f"{settings.normalized_freellmapi_base_url}/chat/completions"
         request_payload = dict(payload)
         request_payload["stream"] = True
+        local_target = self.resolve_direct_local_target(str(request_payload.get("model") or ""))
+        if local_target is not None:
+            url, upstream_model, local_routed_via = local_target
+            request_payload["model"] = upstream_model
+            is_direct_local = True
+        else:
+            url = f"{settings.normalized_freellmapi_base_url}/chat/completions"
+            local_routed_via = None
+            is_direct_local = False
 
         first_byte_timeout = max(5.0, float(self._first_token_timeout_seconds))
         stream_timeout = httpx.Timeout(
@@ -419,20 +480,26 @@ class FreeLLMAPIClient:
 
         try:
             client = await self._get_client()
-            for attempt in range(2):
+            max_attempts = 1 if is_direct_local else 2
+            for attempt in range(max_attempts):
                 retry_after_sync = False
+                req_headers = (
+                    {"Content-Type": "application/json", "Authorization": "Bearer local"}
+                    if is_direct_local
+                    else self._headers(include_content_type=True)
+                )
                 async with client.stream(
                     "POST",
                     url,
-                    headers=self._headers(include_content_type=True),
+                    headers=req_headers,
                     json=request_payload,
                     timeout=stream_timeout,
                 ) as response:
                     if response.status_code >= 400:
                         err_body = await _stream_error_text_async(response)
-                        if attempt == 0 and response.status_code == 401 and self._read_local_router_unified_key(force_refresh=True):
+                        if not is_direct_local and attempt == 0 and response.status_code == 401 and self._read_local_router_unified_key(force_refresh=True):
                             retry_after_sync = True
-                        elif attempt == 0 and response.status_code == 503:
+                        elif not is_direct_local and attempt == 0 and response.status_code == 503:
                             err_code, _ = self._parse_router_error_payload(err_body)
                             if err_code == "no_providers_configured":
                                 from app.services.llm.router_key_sync import sync_vault_keys_to_router
@@ -441,7 +508,8 @@ class FreeLLMAPIClient:
                                 if sync_res.get("synced") and sync_res.get("synced_platforms"):
                                     retry_after_sync = True
                         elif (
-                            attempt == 0
+                            not is_direct_local
+                            and attempt == 0
                             and str(request_payload.get("model") or "").strip().lower() != "auto"
                             and self._is_stale_model_error(response.status_code, err_body)
                         ):
@@ -454,7 +522,7 @@ class FreeLLMAPIClient:
                                 self._safe_error(response.status_code, err_body),
                             )
                     else:
-                        routed_via = response.headers.get("x-routed-via")
+                        routed_via = response.headers.get("x-routed-via") or local_routed_via
                         if routed_via:
                             yield {"type": "meta", "routed_via": routed_via.strip()}
 

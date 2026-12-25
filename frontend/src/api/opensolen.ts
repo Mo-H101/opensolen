@@ -10,6 +10,10 @@ export { initDesktopBootstrap } from './desktopIpc';
 export interface ModelItem {
   id: string;
   owned_by: string;
+  name?: string;
+  provider?: string;
+  provider_label?: string;
+  loaded?: boolean;
 }
 
 export interface ModelsResponse {
@@ -740,8 +744,8 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function fetchModels(): Promise<ModelsResponse> {
-  const res = await apiFetch('/api/models');
+export async function fetchModels(refresh = false): Promise<ModelsResponse> {
+  const res = await apiFetch(refresh ? '/api/models?refresh=true' : '/api/models');
   return parseJsonResponse<ModelsResponse>(res);
 }
 

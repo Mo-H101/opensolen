@@ -173,6 +173,20 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   const [showSaveNbPicker, setShowSaveNbPicker] = useState(false);
   const [newNotebookName, setNewNotebookName] = useState('');
   const [savingToNotebook, setSavingToNotebook] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  useEffect(() => {
+    if (!isLastStreaming) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setElapsedSeconds(0);
+    const timerId = window.setInterval(() => {
+      setElapsedSeconds(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(timerId);
+  }, [isLastStreaming, msg.id]);
 
   const branchCount = msg.branchCount ?? 1;
   const branchIndex = msg.branchIndex ?? 1;
@@ -700,6 +714,12 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     ? 'Reasoning deeply…'
                     : 'Thinking…'}
                 </span>
+                <span
+                  data-testid="turn-elapsed-timer"
+                  className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]"
+                >
+                  {elapsedSeconds}s
+                </span>
               </div>
             ) : (
               <div className="text-[var(--text-primary)] text-[var(--prose-font-size,15px)] leading-[1.68]">
@@ -723,6 +743,12 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)] shrink-0"
                     />
                     <span>{msg.statusLabel || 'Generating…'}</span>
+                    <span
+                      data-testid="turn-elapsed-timer"
+                      className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]"
+                    >
+                      {elapsedSeconds}s
+                    </span>
                   </div>
                 )}
                 {msg.modelSwitched && !isLastStreaming && (

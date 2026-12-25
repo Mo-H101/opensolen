@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   CornerDownLeft,
+  ExternalLink,
   Eye,
   EyeOff,
   Globe,
@@ -33,6 +35,28 @@ import {
   setEmbeddedBrowserVisible,
 } from '../api/desktopIpc';
 import { showAppToast } from './ui/Toast';
+import { openExternalUrl } from '../utils/externalLinks';
+
+/**
+ * Normalize user-entered URL bar text:
+ * - Full `http://`/`https://` URLs and `about:blank` are kept as-is.
+ * - Domain-like inputs (e.g. `amazon.com`, `localhost:3000`) get `https://` prepended.
+ * - Plain words without a dot (e.g. `facebook`) become a DuckDuckGo search.
+ */
+export function normalizeBrowserUrlInput(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed) || trimmed.toLowerCase() === 'about:blank') {
+    return trimmed;
+  }
+  if (/^localhost(?::\d+)?(\/|$)/i.test(trimmed)) {
+    return `http://${trimmed}`;
+  }
+  if (/^[^\s]+\.[^\s]+$/.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return `https://duckduckgo.com/?q=${encodeURIComponent(trimmed)}`;
+}
 
 export interface LiveBrowserPaneProps {
   conversationId: string;
@@ -80,6 +104,8 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
   const [submitOnSend, setSubmitOnSend] = useState<boolean>(true);
   const [ripple, setRipple] = useState<ClickRipple | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [nativeError, setNativeError] = useState<string | null>(null);
+  const [nativeRetryNonce, setNativeRetryNonce] = useState<number>(0);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const nativeViewportRef = useRef<HTMLDivElement | null>(null);
@@ -121,8 +147,8 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
       return {
         left: Math.max(0, Math.round(rect.left)),
         top: Math.max(0, Math.round(rect.top)),
-        width: Math.max(1, Math.round(rect.width || 640)),
-        height: Math.max(1, Math.round(rect.height || 480)),
+        width: Math.max(320, Math.round(rect.width || 640)),
+        height: Math.max(240, Math.round(rect.height || 480)),
       };
     };
 
@@ -132,32 +158,48 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
       void setEmbeddedBrowserBounds(r.left, r.top, r.width, r.height).catch(() => {});
     };
 
-    const initialUrl = initialState?.url || 'about:blank';
+    const initialUrl = initialState?.url || 'https://duckduckgo.com';
     const r0 = getViewportRect();
-    void openEmbeddedBrowser(initialUrl, r0.left, r0.top, r0.width, r0.height)
-      .then((info) => {
+    setNativeError(null);
+    setErrorBanner(null);
+
+    void (async () => {
+      try {
+        const info = await openEmbeddedBrowser(initialUrl, r0.left, r0.top, r0.width, r0.height);
         if (cancelled) return;
+        if (!info) {
+          const msg = 'Embedded WebView2 browser could not be initialized.';
+          console.error('[LiveBrowserPane]', msg);
+          setNativeError(msg);
+          setErrorBanner(msg);
+          return;
+        }
         if (overlayObscuredRef.current) {
-          void setEmbeddedBrowserVisible(false).catch(() => {});
+          await setEmbeddedBrowserVisible(false).catch(() => {});
         }
-        if (info?.cdpUrl && registeredCdpUrlRef.current !== info.cdpUrl) {
+        if (info.cdpUrl && registeredCdpUrlRef.current !== info.cdpUrl) {
           registeredCdpUrlRef.current = info.cdpUrl;
-          void registerBrowserCdp(info.cdpUrl).catch((err) => {
+          try {
+            await registerBrowserCdp(info.cdpUrl);
+          } catch (err) {
+            const msg =
+              err instanceof Error ? err.message : 'Failed to attach Playwright to embedded browser';
+            console.error('[LiveBrowserPane] registerBrowserCdp failed:', err);
             if (!cancelled) {
-              setErrorBanner(
-                err instanceof Error ? err.message : 'Failed to attach Playwright to embedded browser'
-              );
+              setErrorBanner(msg);
             }
-          });
+          }
         }
-      })
-      .catch((err) => {
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Failed to open native embedded browser';
+        console.error('[LiveBrowserPane] openEmbeddedBrowser failed:', err);
         if (!cancelled) {
-          setErrorBanner(
-            err instanceof Error ? err.message : 'Failed to open native embedded browser'
-          );
+          setNativeError(msg);
+          setErrorBanner(msg);
         }
-      });
+      }
+    })();
 
     void listenEmbeddedBrowserNavigated((payload) => {
       if (cancelled) return;
@@ -199,8 +241,8 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
       unlistenNav?.();
       void closeEmbeddedBrowser().catch(() => {});
     };
-    // Intentionally mount/unmount per conversationId in native desktop mode
-  }, [isNativeDesktop, conversationId]);
+    // Intentionally mount/unmount per conversationId or explicit retry in native desktop mode
+  }, [isNativeDesktop, conversationId, nativeRetryNonce]);
 
   // Hide/show native child webview whenever an HTML overlay modal/drawer/menu is open
   useEffect(() => {
@@ -351,9 +393,8 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
   const handleUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!isUserControl && !isNativeDesktop) return;
-    const trimmed = urlInput.trim();
-    if (!trimmed) return;
-    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const normalized = normalizeBrowserUrlInput(urlInput);
+    if (!normalized) return;
     setUrlInput(normalized);
     void runInput({ action: 'navigate', url: normalized });
   };
@@ -555,7 +596,53 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
           data-testid="native-browser-viewport-host"
           aria-label="Embedded live browser viewport"
           className="relative flex-1 min-h-0 bg-[var(--bg-l0)]"
-        />
+        >
+          {nativeError && (
+            <div
+              data-testid="live-browser-error-diagnostic"
+              role="alert"
+              className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 p-6 text-center bg-[var(--bg-l0)]"
+            >
+              <AlertTriangle className="w-7 h-7 text-[var(--danger)]" aria-hidden="true" />
+              <div className="space-y-1 max-w-sm">
+                <p className="text-sm font-semibold text-[var(--text-primary)]">
+                  Embedded browser unavailable
+                </p>
+                <p className="text-xs text-[var(--text-secondary)] break-words">
+                  {nativeError}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  data-testid="live-browser-retry-btn"
+                  onClick={() => {
+                    registeredCdpUrlRef.current = null;
+                    setNativeRetryNonce((n) => n + 1);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 transition-all"
+                >
+                  <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="live-browser-system-fallback-btn"
+                  onClick={() => {
+                    const fallbackTarget =
+                      normalizeBrowserUrlInput(urlInput || state?.url || '') ||
+                      'https://duckduckgo.com';
+                    void openExternalUrl(fallbackTarget);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border-interactive)] bg-[var(--bg-l2)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Open in system browser</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       ) : (
         <>
           <div className="flex-1 min-h-0 overflow-auto opensolen-scrollbar bg-[var(--bg-l0)] p-3 flex items-center justify-center">

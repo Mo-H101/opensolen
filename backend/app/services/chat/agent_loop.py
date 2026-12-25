@@ -823,11 +823,16 @@ async def run_agentic_stream(
                     active_model = next_candidate
                     handoff_count += 1
                     reason_code = "rate_limit" if is_rate_limit else "provider_error"
+                    total_attempts = max(2, min(len(candidates), max_handoffs_per_turn + 1))
+                    step_num = min(handoff_count + 1, total_attempts)
+                    status_msg = f"Switching to fallback model ({step_num}/{total_attempts})…"
                     switch_info = {
                         "from_model": from_model,
                         "to_model": active_model,
                         "reason": reason_code,
-                        "message": "Model limit reached — switching to another model to continue…",
+                        "attempt": step_num,
+                        "max_attempts": total_attempts,
+                        "message": status_msg,
                     }
                     outcome.model_switches.append(switch_info)
                     yield ("model_switch", switch_info)
@@ -835,7 +840,10 @@ async def run_agentic_stream(
                         "status",
                         {
                             "stage": "model_switch",
-                            "message": "Switching model to continue…",
+                            "message": status_msg,
+                            "attempt": step_num,
+                            "max_attempts": total_attempts,
+                            "to_model": active_model,
                         },
                     )
                     if "".join(round_text_parts).strip():
@@ -1765,6 +1773,18 @@ async def run_agentic_stream(
                     "name": tool_name,
                     "content": model_tool_content,
                 }
+            )
+
+        # Emit explicit post-tool synthesis status so the user sees live progress
+        if tool_calls:
+            last_raw_name = str(tool_calls[-1].get("function", {}).get("name") or "tool")
+            short_tool = last_raw_name.split("__", 1)[-1].replace("_", " ").strip().title() or "Tool"
+            yield (
+                "status",
+                {
+                    "stage": "tool_synthesis",
+                    "message": f"Generating answer after {short_tool}…",
+                },
             )
 
         # Re-compact if tool outputs pushed the working context over budget

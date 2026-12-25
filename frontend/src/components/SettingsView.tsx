@@ -380,6 +380,7 @@ export interface SettingsViewProps {
   models: ModelItem[];
   selectedModelId: string;
   onSelectModel: (modelId: string) => void;
+  onModelsRefresh?: () => Promise<void> | void;
   toolServers: ToolServerInfo[];
   onToggleToolServer?: (serverId: string, enabled: boolean) => Promise<void>;
   onReconnectToolServer?: (serverId: string) => Promise<void>;
@@ -413,6 +414,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   models,
   selectedModelId,
   onSelectModel,
+  onModelsRefresh,
   toolServers,
   onToggleToolServer,
   onReconnectToolServer,
@@ -550,6 +552,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [ossLicensesLoading, setOssLicensesLoading] = useState(false);
   const [ossEcosystemFilter, setOssEcosystemFilter] = useState<'all' | 'runtime' | 'python' | 'node' | 'rust'>('all');
   const [showAllOssLicenses, setShowAllOssLicenses] = useState(false);
+
+  // Auto-probe local Ollama / LM Studio status when Tab 2 (AI Models) opens
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'models' || localProbes !== null) return;
+    let cancelled = false;
+    void getOnboardingProbes()
+      .then((res) => {
+        if (!cancelled) setLocalProbes(res);
+      })
+      .catch(() => {
+        // Non-fatal: user can click Rescan manually
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeTab, localProbes]);
 
   // Lazy-load generated open-source licenses.json only when Tab 8 is opened
   useEffect(() => {
@@ -1228,6 +1246,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const res = await getOnboardingProbes();
       setLocalProbes(res);
+      await onModelsRefresh?.();
       const count =
         (res.probes?.ollama?.models?.length || 0) +
         (res.probes?.lmstudio?.models?.length || 0);
@@ -2258,26 +2277,63 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <span>Rescan</span>
                           </button>
                         </div>
-                        {localProbes && (
-                          <div className="text-[11px] text-[var(--text-secondary)] flex flex-wrap gap-2">
-                            <span>
-                              Ollama:{' '}
-                              <strong className="text-[var(--text-primary)]">
-                                {localProbes.probes.ollama.available
-                                  ? `${localProbes.probes.ollama.models.length} models`
-                                  : 'Offline'}
-                              </strong>
-                            </span>
-                            <span>
-                              LM Studio:{' '}
-                              <strong className="text-[var(--text-primary)]">
-                                {localProbes.probes.lmstudio.available
-                                  ? `${localProbes.probes.lmstudio.models.length} models`
-                                  : 'Offline'}
-                              </strong>
-                            </span>
+                        <div className="space-y-2 pt-1" data-testid="local-providers-status-rows">
+                          {/* LM Studio (:1234) */}
+                          <div
+                            data-testid="local-provider-row-lmstudio"
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-2 space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-medium text-[var(--text-primary)]">
+                                LM Studio <span className="text-[var(--text-muted)]">(:1234)</span>
+                              </span>
+                              {localProbes?.probes?.lmstudio?.available ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                                  Online · {localProbes.probes.lmstudio.models.length} model{localProbes.probes.lmstudio.models.length === 1 ? '' : 's'}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-[var(--bg-l3)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
+                                  Server stopped on :1234
+                                </span>
+                              )}
+                            </div>
+                            {localProbes?.probes?.lmstudio?.available && localProbes.probes.lmstudio.models.length > 0 ? (
+                              <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                                {localProbes.probes.lmstudio.models.join(', ')}
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-[var(--text-muted)]">
+                                In LM Studio &rarr; Developer tab, toggle Local Server ON.
+                              </div>
+                            )}
                           </div>
-                        )}
+
+                          {/* Ollama (:11434) */}
+                          <div
+                            data-testid="local-provider-row-ollama"
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-2 space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-medium text-[var(--text-primary)]">
+                                Ollama <span className="text-[var(--text-muted)]">(:11434)</span>
+                              </span>
+                              {localProbes?.probes?.ollama?.available ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                                  Online · {localProbes.probes.ollama.models.length} model{localProbes.probes.ollama.models.length === 1 ? '' : 's'}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-[var(--bg-l3)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
+                                  Not detected on :11434
+                                </span>
+                              )}
+                            </div>
+                            {localProbes?.probes?.ollama?.available && localProbes.probes.ollama.models.length > 0 && (
+                              <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                                {localProbes.probes.ollama.models.join(', ')}
+                              </div>
+                            )}
+                          </div>
+                        </div>
                       </div>
 
                       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] p-3.5 space-y-2.5">

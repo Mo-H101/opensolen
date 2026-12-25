@@ -705,7 +705,7 @@ fn get_update_capabilities(window: tauri::WebviewWindow) -> Result<UpdateCapabil
 }
 
 #[tauri::command]
-fn open_embedded_browser(
+async fn open_embedded_browser(
     window: tauri::WebviewWindow,
     app: AppHandle,
     supervisor: State<'_, Arc<ServiceSupervisor>>,
@@ -717,7 +717,7 @@ fn open_embedded_browser(
     height: f64,
 ) -> Result<live_browser::EmbeddedBrowserInfo, String> {
     live_browser::validate_embedded_browser_caller(window.label(), "open_embedded_browser")?;
-    live_browser::open_or_update_embedded_browser(
+    let info = live_browser::open_or_update_embedded_browser(
         &window,
         &app,
         &supervisor.opensolen_root(),
@@ -727,7 +727,24 @@ fn open_embedded_browser(
         y,
         width,
         height,
-    )
+    )?;
+    // Confirm the WebView2 CDP endpoint is listening (up to 4s) before returning
+    // so Playwright MCP reconnects directly to the live embedded page.
+    let cdp_port = info.cdp_port;
+    let cdp_ready = tauri::async_runtime::spawn_blocking(move || {
+        live_browser::wait_for_cdp_endpoint_ready(cdp_port, Duration::from_secs(4))
+    })
+    .await
+    .unwrap_or(false);
+    if !cdp_ready {
+        append_desktop_log(
+            &supervisor.opensolen_root(),
+            &format!(
+                "WARN: Embedded browser CDP endpoint http://127.0.0.1:{cdp_port}/json/version did not respond within 4s."
+            ),
+        );
+    }
+    Ok(info)
 }
 
 #[tauri::command]

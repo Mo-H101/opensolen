@@ -62,15 +62,22 @@ function getTauriInvoke(): (<T>(cmd: string, args?: Record<string, unknown>) => 
 }
 
 export function isTauriDesktopRuntime(): boolean {
-  return getTauriInvoke() !== null;
+  if (typeof window === 'undefined') {
+    return false;
+  }
+  return (
+    getTauriInvoke() !== null ||
+    '__TAURI_INTERNALS__' in window ||
+    '__TAURI__' in window
+  );
 }
 
 export function isTauriDesktop(): boolean {
   return isTauriDesktopRuntime();
 }
 
-async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Promise<void> {
-  if (_exchangeDone) return;
+async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Promise<boolean> {
+  if (_exchangeDone) return true;
   const base = state.apiBaseUrl.replace(/\/+$/, '');
   const exchangeUrl = base ? `${base}/api/auth/desktop-exchange` : '/api/auth/desktop-exchange';
   try {
@@ -83,15 +90,17 @@ async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Pro
     });
     if (res.ok) {
       _exchangeDone = true;
-    } else {
-      console.warn(
-        `[OpenSolen Desktop] desktop-exchange returned HTTP ${res.status}; falling back to IPC header auth.`
-      );
+      return true;
     }
+    console.warn(
+      `[OpenSolen Desktop] desktop-exchange returned HTTP ${res.status}; falling back to IPC header auth.`
+    );
+    return false;
   } catch (err) {
     // Non-fatal: subsequent API requests still carry the module-private IPC header
     const detail = err instanceof Error ? err.message : String(err);
     console.warn(`[OpenSolen Desktop] desktop-exchange request failed: ${detail}`);
+    return false;
   }
 }
 
@@ -102,6 +111,9 @@ async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Pro
  */
 export async function initDesktopBootstrap(): Promise<boolean> {
   if (_bootstrapState) {
+    if (!_exchangeDone) {
+      await performDesktopCookieExchange(_bootstrapState);
+    }
     return true;
   }
   if (_bootstrapPromise) {
@@ -148,6 +160,18 @@ export async function initDesktopBootstrap(): Promise<boolean> {
 
   const result = await _bootstrapPromise;
   return result !== null;
+}
+
+/**
+ * Force a fresh desktop IPC bootstrap + cookie exchange (e.g. after Tray
+ * Restart Services invalidates the previous backend's session cookie/token).
+ */
+export async function reinitDesktopBootstrap(): Promise<boolean> {
+  _bootstrapState = null;
+  _bootstrapPromise = null;
+  _exchangeDone = false;
+  const ok = await initDesktopBootstrap();
+  return ok && _exchangeDone;
 }
 
 export function getDesktopApiBaseUrl(): string | null {

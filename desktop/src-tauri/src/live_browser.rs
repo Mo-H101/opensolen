@@ -10,15 +10,19 @@
 //!   so Playwright MCP can attach via `--cdp-endpoint` while the user interacts
 //!   directly with the same live browser.
 
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::webview::{PageLoadEvent, WebviewBuilder};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewUrl};
 
 pub const LIVE_BROWSER_LABEL: &str = "live-browser";
 pub const EVENT_BROWSER_NAVIGATED: &str = "opensolen-browser-navigated";
+pub const MIN_BROWSER_WIDTH: f64 = 320.0;
+pub const MIN_BROWSER_HEIGHT: f64 = 240.0;
 
 /// Connection metadata for the active embedded child WebView2 browser.
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
@@ -192,22 +196,94 @@ fn allocate_loopback_cdp_port() -> Result<u16, String> {
     Ok(port)
 }
 
-fn sanitize_bounds(x: f64, y: f64, width: f64, height: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+pub fn sanitize_bounds(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let sx = if x.is_finite() { x.max(0.0) } else { 0.0 };
     let sy = if y.is_finite() { y.max(0.0) } else { 0.0 };
-    let sw = if width.is_finite() { width.max(1.0) } else { 1.0 };
-    let sh = if height.is_finite() { height.max(1.0) } else { 1.0 };
+    let sw = if width.is_finite() {
+        width.max(MIN_BROWSER_WIDTH)
+    } else {
+        MIN_BROWSER_WIDTH
+    };
+    let sh = if height.is_finite() {
+        height.max(MIN_BROWSER_HEIGHT)
+    } else {
+        MIN_BROWSER_HEIGHT
+    };
     (LogicalPosition::new(sx, sy), LogicalSize::new(sw, sh))
 }
 
-fn resolve_browser_profile_dir(app: &AppHandle, fallback_root: &std::path::Path) -> PathBuf {
+fn make_logical_rect(pos: LogicalPosition<f64>, size: LogicalSize<f64>) -> Rect {
+    Rect {
+        position: pos.into(),
+        size: size.into(),
+    }
+}
+
+/// Probes `http://127.0.0.1:<port>/json/version` once to check if WebView2's CDP server is listening.
+pub fn is_cdp_endpoint_ready(port: u16) -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let timeout = Duration::from_millis(250);
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+        }
+        _ => false,
+    }
+}
+
+/// Polls `http://127.0.0.1:<port>/json/version` until ready or `timeout` elapses.
+pub fn wait_for_cdp_endpoint_ready(port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if is_cdp_endpoint_ready(port) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(Duration::from_millis(120).min(remaining));
+    }
+}
+
+fn resolve_browser_profile_dir(app: &AppHandle, fallback_root: &std::path::Path) -> Result<PathBuf, String> {
     let base = app
         .path()
         .app_data_dir()
         .unwrap_or_else(|_| fallback_root.join("data"));
     let profile_dir = base.join("browser-profile");
-    let _ = std::fs::create_dir_all(&profile_dir);
-    profile_dir
+    if let Err(primary_err) = std::fs::create_dir_all(&profile_dir) {
+        let fallback_dir = fallback_root.join("data").join("browser-profile");
+        std::fs::create_dir_all(&fallback_dir).map_err(|fallback_err| {
+            format!(
+                "Failed to create browser profile directory '{}' ({primary_err}) and fallback '{}' ({fallback_err}).",
+                profile_dir.display(),
+                fallback_dir.display()
+            )
+        })?;
+        return Ok(fallback_dir);
+    }
+    Ok(profile_dir)
 }
 
 fn emit_browser_navigated(app: &AppHandle, payload: &BrowserNavigatedPayload) {
@@ -232,11 +308,11 @@ pub fn open_or_update_embedded_browser(
         validate_embedded_browser_url(raw_url)?
     };
     let (pos, size) = sanitize_bounds(x, y, width, height);
+    let rect = make_logical_rect(pos, size);
     let cdp_port = state.get_or_alloc_cdp_port()?;
 
     if let Some(existing) = app.get_webview(LIVE_BROWSER_LABEL) {
-        let _ = existing.set_position(pos);
-        let _ = existing.set_size(size);
+        let _ = existing.set_bounds(rect);
         let _ = existing.show();
         if !raw_url.trim().is_empty() {
             let should_nav = existing
@@ -256,7 +332,7 @@ pub fn open_or_update_embedded_browser(
         });
     }
 
-    let profile_dir = resolve_browser_profile_dir(app, fallback_root);
+    let profile_dir = resolve_browser_profile_dir(app, fallback_root)?;
     let cdp_args = format!(
         "--remote-debugging-port={cdp_port} --remote-debugging-address=127.0.0.1"
     );
@@ -297,9 +373,13 @@ pub fn open_or_update_embedded_browser(
         .get_window(window.label())
         .ok_or_else(|| "Main window unavailable for embedded live-browser.".to_string())?;
 
-    parent_window
+    let child_wv = parent_window
         .add_child(builder, pos, size)
         .map_err(|e| format!("Failed to create embedded live-browser child webview: {e}"))?;
+
+    // Explicitly apply bounds and show after creation so WebView2 never starts hidden or 0x0.
+    let _ = child_wv.set_bounds(rect);
+    let _ = child_wv.show();
 
     state.record_opened(cdp_port, target_url.to_string());
     Ok(EmbeddedBrowserInfo {
@@ -318,10 +398,8 @@ pub fn update_embedded_browser_bounds(
 ) -> Result<(), String> {
     if let Some(wv) = app.get_webview(LIVE_BROWSER_LABEL) {
         let (pos, size) = sanitize_bounds(x, y, width, height);
-        wv.set_position(pos)
-            .map_err(|e| format!("Failed to position embedded browser: {e}"))?;
-        wv.set_size(size)
-            .map_err(|e| format!("Failed to resize embedded browser: {e}"))?;
+        wv.set_bounds(make_logical_rect(pos, size))
+            .map_err(|e| format!("Failed to update embedded browser bounds: {e}"))?;
     }
     Ok(())
 }

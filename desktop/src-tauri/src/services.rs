@@ -1103,6 +1103,19 @@ impl ServiceSupervisor {
         }
     }
 
+    /// Rotates ephemeral `ipc_token` and `router_token` cleanly so `get_desktop_bootstrap`
+    /// always serves the fresh credentials belonging to the newly started backend instance.
+    pub fn rotate_ephemeral_tokens(&self) -> (String, String) {
+        let mut guard = self.inner.lock().unwrap();
+        if let Ok(tok) = generate_ephemeral_token() {
+            guard.ipc_token = tok;
+        }
+        if let Ok(rtok) = generate_ephemeral_token() {
+            guard.router_token = rtok;
+        }
+        (guard.ipc_token.clone(), guard.router_token.clone())
+    }
+
     fn prepare_startup_specs(&self) -> Vec<ServiceSpec> {
         self.shutdown_requested.store(false, Ordering::SeqCst);
         self.shutdown_completed.store(false, Ordering::SeqCst);
@@ -1118,20 +1131,14 @@ impl ServiceSupervisor {
             ),
         );
 
-        let router_token = {
+        {
             let mut guard = self.inner.lock().unwrap();
             guard.last_error = None;
             if guard.job.is_none() {
                 guard.job = JobObject::new().ok();
             }
-            if let Ok(tok) = generate_ephemeral_token() {
-                guard.ipc_token = tok;
-            }
-            if let Ok(rtok) = generate_ephemeral_token() {
-                guard.router_token = rtok;
-            }
-            guard.router_token.clone()
-        };
+        }
+        let (_ipc_token, router_token) = self.rotate_ephemeral_tokens();
 
         build_service_specs_with_router_token(&root, Some(&router_token))
     }

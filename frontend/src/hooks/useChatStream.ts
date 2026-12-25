@@ -695,7 +695,7 @@ export function useChatStream({
                                 ...m,
                                 modelSwitched: true,
                                 modelSwitchMessage: message || 'Switched model to continue',
-                                statusLabel: 'Switching model to continue…',
+                                statusLabel: message || 'Switching model to continue…',
                               }
                             : m
                         ),
@@ -1588,7 +1588,7 @@ export function useChatStream({
                                 ...m,
                                 modelSwitched: true,
                                 modelSwitchMessage: message || 'Switched model to continue',
-                                statusLabel: 'Switching model to continue…',
+                                statusLabel: message || 'Switching model to continue…',
                               }
                             : m
                         ),
@@ -1840,7 +1840,7 @@ export function useChatStream({
                                 ...m,
                                 modelSwitched: true,
                                 modelSwitchMessage: message || 'Switched model to continue',
-                                statusLabel: 'Switching model to continue…',
+                                statusLabel: message || 'Switching model to continue…',
                               }
                             : m
                         ),

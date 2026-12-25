@@ -586,3 +586,51 @@ fn embedded_browser_validates_schemes_nav_actions_and_main_window_only() {
     assert_eq!(validate_nav_action("reload").as_deref(), Ok("reload"));
     assert!(validate_nav_action("eval").is_err());
 }
+
+#[test]
+fn embedded_browser_clamps_non_zero_minimum_bounds() {
+    use crate::live_browser::{sanitize_bounds, MIN_BROWSER_HEIGHT, MIN_BROWSER_WIDTH};
+
+    let (pos0, size0) = sanitize_bounds(0.0, 0.0, 0.0, 0.0);
+    assert_eq!(pos0.x, 0.0);
+    assert_eq!(pos0.y, 0.0);
+    assert_eq!(size0.width, MIN_BROWSER_WIDTH);
+    assert_eq!(size0.height, MIN_BROWSER_HEIGHT);
+
+    let (pos_neg, size_neg) = sanitize_bounds(-25.0, f64::NAN, -10.0, f64::INFINITY);
+    assert_eq!(pos_neg.x, 0.0);
+    assert_eq!(pos_neg.y, 0.0);
+    assert_eq!(size_neg.width, MIN_BROWSER_WIDTH);
+    assert_eq!(size_neg.height, MIN_BROWSER_HEIGHT);
+
+    let (pos_ok, size_ok) = sanitize_bounds(420.0, 96.0, 780.0, 640.0);
+    assert_eq!(pos_ok.x, 420.0);
+    assert_eq!(pos_ok.y, 96.0);
+    assert_eq!(size_ok.width, 780.0);
+    assert_eq!(size_ok.height, 640.0);
+}
+
+#[test]
+fn restart_services_rotates_ipc_token_cleanly_for_desktop_bootstrap() {
+    let temp_root = std::env::temp_dir().join(format!(
+        "opensolen-restart-token-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&temp_root);
+    let supervisor = crate::services::ServiceSupervisor::new(temp_root.clone());
+
+    let before = supervisor.desktop_bootstrap();
+    assert_eq!(before.ipc_token.len(), 43);
+
+    let (rotated_ipc, rotated_router) = supervisor.rotate_ephemeral_tokens();
+    assert_eq!(rotated_ipc.len(), 43);
+    assert_eq!(rotated_router.len(), 43);
+    assert_ne!(rotated_ipc, before.ipc_token);
+    assert_ne!(rotated_ipc, rotated_router);
+
+    let after = supervisor.desktop_bootstrap();
+    assert_eq!(after.ipc_token, rotated_ipc);
+    assert_ne!(after.ipc_token, before.ipc_token);
+
+    let _ = fs::remove_dir_all(&temp_root);
+}

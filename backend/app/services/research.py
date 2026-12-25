@@ -671,6 +671,27 @@ _DICTIONARY_NOISE_HOSTS: frozenset[str] = frozenset(
 )
 
 
+_LEADING_CONVERSATIONAL_FILLER_RE = re.compile(
+    r"^(?:(?:please|hey|hi)\s+)?"
+    r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?"
+    r"(?:give\s+me\s+the|give\s+me|tell\s+me\s+the|tell\s+me|show\s+me\s+the|show\s+me|find\s+me\s+the|find\s+me|find|look\s+up\s+the|look\s+up)\s+",
+    re.IGNORECASE,
+)
+_WEATHER_WHAT_IS_LEAD_RE = re.compile(
+    r"^what\s+is\s+the\s+(?=.*\b(?:weather|forecast|temperature|rain|snow|humidity)\b)",
+    re.IGNORECASE,
+)
+_EXTRA_NOISE_HOSTS: frozenset[str] = frozenset(
+    {
+        "merriam-webster.com",
+        "dictionary.com",
+        "thesaurus.com",
+        "vocabulary.com",
+        "givevolunteers.org",
+    }
+)
+
+
 def _sanitize_search_query(query: str) -> str:
     """
     Normalize a conversational prompt into a clean multi-word web search query
@@ -686,6 +707,13 @@ def _sanitize_search_query(query: str) -> str:
     raw = re.sub(r"\bit's\b", "it is", raw, flags=re.IGNORECASE)
     raw = re.sub(r"\bdoesn't\b", "does not", raw, flags=re.IGNORECASE)
     raw = re.sub(r"\bdon't\b", "do not", raw, flags=re.IGNORECASE)
+    stripped = _LEADING_CONVERSATIONAL_FILLER_RE.sub("", raw).strip()
+    if stripped:
+        raw = stripped
+    stripped_weather = _WEATHER_WHAT_IS_LEAD_RE.sub("", raw).strip()
+    if stripped_weather:
+        raw = stripped_weather
+    raw = re.sub(r"\s*\+\s*", " ", raw)
     raw = raw.strip(" ?!\"'`")
     return " ".join(raw.split())[:240]
 
@@ -693,14 +721,23 @@ def _sanitize_search_query(query: str) -> str:
 def _is_dictionary_noise_result(item: dict[str, Any], query: str) -> bool:
     """
     Reject generic single-word dictionary/wikiHow noise (e.g. Merriam-Webster /dictionary/how,
-    Cambridge /dictionary/english/try, wikiHow Main-Page) unless the user explicitly asked
-    for a word definition.
+    Cambridge /dictionary/english/try, wikiHow Main-Page) and unrelated NGO hits
+    (e.g. givevolunteers.org) unless the user explicitly asked for a word definition.
     """
     if _DEFINE_INTENT_RE.search(query or ""):
         return False
     url = str(item.get("url") or "").strip().lower()
     domain = str(item.get("domain") or _extract_domain(url)).strip().lower()
     title = str(item.get("title") or "").strip().lower()
+
+    if domain in _EXTRA_NOISE_HOSTS or any(
+        domain.endswith("." + h) for h in _EXTRA_NOISE_HOSTS
+    ):
+        if domain == "givevolunteers.org" or domain.endswith(".givevolunteers.org"):
+            if "volunteer" not in (query or "").lower():
+                return True
+        else:
+            return True
 
     if domain in _DICTIONARY_NOISE_HOSTS or any(
         domain.endswith("." + h) for h in _DICTIONARY_NOISE_HOSTS
@@ -1259,6 +1296,10 @@ def _filter_mismatched_weather_results(
     filtered: list[dict[str, Any]] = []
     for item in results:
         domain = str(item.get("domain") or _extract_domain(str(item.get("url") or ""))).strip().lower()
+        if domain in _EXTRA_NOISE_HOSTS or any(
+            domain.endswith("." + h) for h in _EXTRA_NOISE_HOSTS
+        ):
+            continue
         is_portal = domain in _GENERIC_WEATHER_PORTAL_HOSTS or any(
             domain.endswith("." + h) for h in _GENERIC_WEATHER_PORTAL_HOSTS
         )

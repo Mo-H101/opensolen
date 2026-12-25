@@ -82,6 +82,7 @@ import {
   isTauriDesktop,
   isTauriDesktopRuntime,
   pickDesktopWorkspaceFolder,
+  reinitDesktopBootstrap,
   setEmbeddedBrowserVisible,
   syncDesktopActiveWork,
 } from './api/desktopIpc';
@@ -233,7 +234,9 @@ export default function App() {
   // v1.6 Auth Gate state
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
+  const [reconnectingDesktop, setReconnectingDesktop] = useState(false);
   const [authRevision, setAuthRevision] = useState(0);
+  const desktopReauthInFlightRef = useRef<Promise<boolean> | null>(null);
 
   // Core navigation & layout state
   const [conversations, setConversations] = useState<UIConversation[]>([]);
@@ -646,20 +649,72 @@ export default function App() {
   }, []);
 
   // Check authentication status on mount & listen for 401 session expiry.
-  // Keep calm loading state rendered until initDesktopBootstrap() resolves so desktop never flashes AuthLockScreen.
+  // In Tauri desktop mode, automatically re-run the silent desktop IPC handshake
+  // with backoff (up to 10s) on unauthenticated responses (e.g. after Tray Restart Services)
+  // instead of flashing the remote AuthLockScreen.
   useEffect(() => {
     let cancelled = false;
+
+    const attemptDesktopAutoReauth = async (): Promise<boolean> => {
+      if (!isTauriDesktop()) return false;
+      if (desktopReauthInFlightRef.current) {
+        return desktopReauthInFlightRef.current;
+      }
+      const run = (async () => {
+        if (!cancelled) setReconnectingDesktop(true);
+        const deadline = Date.now() + 10_000;
+        let delayMs = 250;
+        while (!cancelled && Date.now() < deadline) {
+          try {
+            await reinitDesktopBootstrap();
+            const status = await fetchAuthStatus();
+            if (status.authenticated || !status.auth_enabled) {
+              if (!cancelled) {
+                setAuthStatus(status);
+                setAuthChecked(true);
+                setReconnectingDesktop(false);
+                setAuthRevision((r) => r + 1);
+              }
+              return true;
+            }
+          } catch {
+            // Backend may still be booting right after Restart Services
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await new Promise((resolve) => window.setTimeout(resolve, Math.min(delayMs, remaining)));
+          delayMs = Math.min(delayMs + 250, 1000);
+        }
+        if (!cancelled) setReconnectingDesktop(false);
+        return false;
+      })();
+      desktopReauthInFlightRef.current = run;
+      try {
+        return await run;
+      } finally {
+        desktopReauthInFlightRef.current = null;
+      }
+    };
+
     const checkAuth = async () => {
       try {
         if (isTauriDesktopRuntime()) {
           await initDesktopBootstrap();
         }
         const status = await fetchAuthStatus();
+        if (isTauriDesktop() && status.auth_enabled && !status.authenticated) {
+          const recovered = await attemptDesktopAutoReauth();
+          if (recovered || cancelled) return;
+        }
         if (!cancelled) {
           setAuthStatus(status);
           setAuthChecked(true);
         }
       } catch {
+        if (isTauriDesktop()) {
+          const recovered = await attemptDesktopAutoReauth();
+          if (recovered || cancelled) return;
+        }
         if (!cancelled) {
           setAuthStatus({
             auth_enabled: false,
@@ -673,6 +728,19 @@ export default function App() {
     void checkAuth();
 
     const unsubscribe = onAuthUnauthorized(() => {
+      if (isTauriDesktop()) {
+        void attemptDesktopAutoReauth().then((recovered) => {
+          if (!recovered && !cancelled) {
+            setMobileDrawerOpen(false);
+            setAuthStatus({
+              auth_enabled: true,
+              authenticated: false,
+              localhost_bypass: false,
+            });
+          }
+        });
+        return;
+      }
       setMobileDrawerOpen(false);
       setAuthStatus({
         auth_enabled: true,
@@ -686,7 +754,9 @@ export default function App() {
     };
   }, []);
 
-  const isLocked = Boolean(authChecked && authStatus?.auth_enabled && !authStatus.authenticated);
+  const isLocked = Boolean(
+    authChecked && !reconnectingDesktop && authStatus?.auth_enabled && !authStatus.authenticated
+  );
 
   const handleAuthUnlocked = useCallback(() => {
     setAuthStatus({
@@ -714,28 +784,31 @@ export default function App() {
     });
   }, []);
 
+  const refreshModels = useCallback(async (refresh = false) => {
+    try {
+      const modelResp = await fetchModels(refresh);
+      setModels(
+        modelResp.models.length > 0
+          ? modelResp.models
+          : [{ id: 'auto', owned_by: 'Model Router' }]
+      );
+      setSelectedModelId((prev) => {
+        if (prev && prev !== 'auto') return prev;
+        return modelResp.default || 'auto';
+      });
+      setRouterOnline(modelResp.online);
+    } catch {
+      setRouterOnline(false);
+    }
+  }, []);
+
   // Load initial data once authenticated
   useEffect(() => {
     if (!authChecked || isLocked) return;
     let cancelled = false;
     const loadInitial = async () => {
-      try {
-        const modelResp = await fetchModels();
-        if (!cancelled) {
-          setModels(
-            modelResp.models.length > 0
-              ? modelResp.models
-              : [{ id: 'auto', owned_by: 'Model Router' }]
-          );
-          setSelectedModelId((prev) => {
-            if (prev && prev !== 'auto') return prev;
-            return modelResp.default || 'auto';
-          });
-          setRouterOnline(modelResp.online);
-        }
-      } catch {
-        if (!cancelled) setRouterOnline(false);
-      }
+      await refreshModels(false);
+      if (cancelled) return;
 
       try {
         const [list, liveStreamIds] = await Promise.all([
@@ -2307,14 +2380,20 @@ export default function App() {
     onStopGenerating: () => void handleStopGenerating(),
   });
 
-  if (!authChecked) {
+  if (!authChecked || reconnectingDesktop) {
     return (
       <div
-        className={`h-dvh w-full flex items-center justify-center font-sans ${
+        data-testid={reconnectingDesktop ? 'desktop-reconnecting-screen' : 'auth-boot-screen'}
+        className={`h-dvh w-full flex flex-col items-center justify-center gap-3 font-sans ${
           isDark ? 'bg-[#09090B] text-zinc-100' : 'bg-[#FAF9F7] text-slate-900'
         }`}
       >
         <OpenSolenLogo size={40} variant="color" isThinking idPrefix="auth-boot" />
+        {reconnectingDesktop && (
+          <p className="text-xs font-medium text-[var(--text-secondary)]">
+            Reconnecting to OpenSolen services…
+          </p>
+        )}
       </div>
     );
   }
@@ -2486,6 +2565,23 @@ export default function App() {
           onExtractMemory={() => setMemoryExtractModalOpen(true)}
           onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           onNewChat={handleNewChat}
+          onOpenBrowser={() => {
+            setActiveArtifact(null);
+            setActiveResearchReport(null);
+            setActiveLiveBrowser((prev) =>
+              prev || {
+                conversation_id: activeConversation?.id || 'desktop-live',
+                active: true,
+                url: 'https://duckduckgo.com',
+                title: 'Live Browser',
+                viewport_width: 1280,
+                viewport_height: 720,
+                control_mode: 'user',
+                status_text: '',
+                updated_at: new Date().toISOString(),
+              }
+            );
+          }}
           ttsVoice={ttsVoice}
           ttsRate={ttsRate}
           ttsVoices={ttsVoices}
@@ -3131,6 +3227,7 @@ export default function App() {
             models={models}
             selectedModelId={selectedModelId}
             onSelectModel={handleSelectModel}
+            onModelsRefresh={() => refreshModels(true)}
             toolServers={toolServers}
             onToggleToolServer={handleToggleToolServer}
             onReconnectToolServer={handleReconnectToolServer}

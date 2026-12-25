@@ -9,6 +9,7 @@ import {
   FileCode2,
   FileText,
   Flame,
+  Globe,
   Menu,
   MoreHorizontal,
   Plus,
@@ -70,6 +71,7 @@ interface ChatHeaderProps {
   onExtractMemory?: () => void;
   onOpenCommandPalette: () => void;
   onNewChat: () => void;
+  onOpenBrowser?: () => void;
   ttsVoice?: string;
   ttsRate?: number;
   ttsVoices?: TTSVoiceOption[];
@@ -83,12 +85,44 @@ interface ChatHeaderProps {
 
 const TTS_SPEED_PRESETS = [0.85, 1.0, 1.15, 1.25, 1.5];
 
-function formatProviderLabel(ownedBy?: string): string {
+function isLmStudioModel(model: ModelItem): boolean {
+  return (
+    (model.provider || '').toLowerCase() === 'lmstudio' ||
+    model.id.toLowerCase().startsWith('lmstudio/')
+  );
+}
+
+function isOllamaModel(model: ModelItem): boolean {
+  return (
+    (model.provider || '').toLowerCase() === 'ollama' ||
+    model.id.toLowerCase().startsWith('ollama/')
+  );
+}
+
+function getModelDisplayName(model: ModelItem): string {
+  if (model.id === 'auto') return 'Auto Router (mode-aware)';
+  if (model.name && model.name.trim()) return model.name.trim();
+  return model.id.replace(/^(lmstudio|ollama)\//i, '');
+}
+
+function formatProviderLabel(ownedBy?: string, model?: ModelItem): string {
+  if (model) {
+    if (model.provider_label && model.provider_label.trim()) return model.provider_label.trim();
+    if (isLmStudioModel(model)) return 'LM Studio (Local)';
+    if (isOllamaModel(model)) return 'Ollama (Local)';
+  }
   const raw = (ownedBy || '').trim();
   if (!raw || raw.toLowerCase() === 'freellmapi') {
     return 'Model Router';
   }
   return raw;
+}
+
+function getModelGroupLabel(model: ModelItem): string {
+  if (model.id === 'auto') return 'Auto Routing';
+  if (isLmStudioModel(model)) return 'LOCAL — LM STUDIO';
+  if (isOllamaModel(model)) return 'LOCAL — OLLAMA';
+  return formatProviderLabel(model.owned_by, model);
 }
 
 interface ModelGroup {
@@ -113,6 +147,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   onExtractMemory,
   onOpenCommandPalette,
   onNewChat,
+  onOpenBrowser,
   ttsVoice = 'auto',
   ttsRate = 1.0,
   ttsVoices = DEFAULT_TTS_VOICES,
@@ -127,8 +162,16 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const [modelSearchQuery, setModelSearchQuery] = useState('');
   const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
 
+  const selectedModelItem = useMemo(
+    () => models.find((m) => m.id === selectedModelId) || null,
+    [models, selectedModelId]
+  );
   const selectedModelDisplay =
-    selectedModelId === 'auto' ? 'Auto Router' : selectedModelId;
+    selectedModelId === 'auto'
+      ? 'Auto Router'
+      : selectedModelItem
+      ? getModelDisplayName(selectedModelItem)
+      : selectedModelId.replace(/^(lmstudio|ollama)\//i, '');
 
   const hasSavedMessages = Boolean(
     activeConversation &&
@@ -140,10 +183,14 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     const q = modelSearchQuery.trim().toLowerCase();
     if (!q) return models;
     return models.filter((m) => {
-      const providerLabel = formatProviderLabel(m.owned_by).toLowerCase();
+      const providerLabel = formatProviderLabel(m.owned_by, m).toLowerCase();
+      const displayName = getModelDisplayName(m).toLowerCase();
+      const groupLabel = getModelGroupLabel(m).toLowerCase();
       return (
         m.id.toLowerCase().includes(q) ||
+        displayName.includes(q) ||
         providerLabel.includes(q) ||
+        groupLabel.includes(q) ||
         (m.id === 'auto' && 'auto model router'.includes(q))
       );
     });
@@ -152,7 +199,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const groupedModels = useMemo<ModelGroup[]>(() => {
     const groups = new Map<string, ModelItem[]>();
     for (const model of filteredModels) {
-      const key = model.id === 'auto' ? 'Auto Routing' : formatProviderLabel(model.owned_by);
+      const key = getModelGroupLabel(model);
       const existing = groups.get(key);
       if (existing) {
         existing.push(model);
@@ -160,10 +207,20 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         groups.set(key, [model]);
       }
     }
-    return Array.from(groups.entries()).map(([provider, items]) => ({
-      provider,
-      items,
-    }));
+    const priorityOrder = ['Auto Routing', 'LOCAL — LM STUDIO', 'LOCAL — OLLAMA'];
+    return Array.from(groups.entries())
+      .sort(([a], [b]) => {
+        const ia = priorityOrder.indexOf(a);
+        const ib = priorityOrder.indexOf(b);
+        if (ia !== -1 || ib !== -1) {
+          return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+        }
+        return 0;
+      })
+      .map(([provider, items]) => ({
+        provider,
+        items,
+      }));
   }, [filteredModels]);
 
   return (
@@ -264,16 +321,23 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                                 <div className="flex-1 min-w-0">
                                   <div className="flex items-center justify-between gap-2">
                                     <span className="text-sm font-medium truncate text-[var(--text-primary)]">
-                                      {isAuto ? 'Auto Router (mode-aware)' : model.id}
+                                      {getModelDisplayName(model)}
                                     </span>
-                                    <ComboboxItemIndicator>
-                                      <Check className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
-                                    </ComboboxItemIndicator>
+                                    <span className="inline-flex items-center gap-1.5 shrink-0">
+                                      {model.loaded && (
+                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                                          Loaded
+                                        </span>
+                                      )}
+                                      <ComboboxItemIndicator>
+                                        <Check className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                                      </ComboboxItemIndicator>
+                                    </span>
                                   </div>
                                   <p className="text-xs mt-0.5 leading-snug truncate text-[var(--text-secondary)]">
                                     {isAuto
                                       ? 'Mode-aware routing across Model Router providers'
-                                      : `Provider: ${formatProviderLabel(model.owned_by)}`}
+                                      : `Provider: ${formatProviderLabel(model.owned_by, model)}`}
                                   </p>
                                 </div>
                               </ComboboxItem>
@@ -337,6 +401,20 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--warning)]" />
             <span className="hidden sm:inline">Router Offline</span>
           </span>
+        )}
+
+        {onOpenBrowser && (
+          <button
+            type="button"
+            data-testid="header-open-browser-btn"
+            onClick={onOpenBrowser}
+            title="Open live embedded browser"
+            aria-label="Open Browser"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)]"
+          >
+            <Globe className="w-3.5 h-3.5 text-[var(--accent-text)]" aria-hidden="true" />
+            <span className="hidden lg:inline">Open Browser</span>
+          </button>
         )}
 
         {/* Voice & Speed Popover (Base UI Popover) */}

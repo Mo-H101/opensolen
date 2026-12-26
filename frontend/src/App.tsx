@@ -950,6 +950,41 @@ export default function App() {
     }
   }, []);
 
+  const handleModelsRefresh = useCallback(() => refreshModels(true), [refreshModels]);
+
+  const handleTerminalStatusChange = useCallback((st: TerminalIsolationStatus) => {
+    setTerminalStatus(st);
+    if (!st.recovery_required) setDismissedTerminalRecovery(false);
+  }, []);
+
+  // Subscribe to out-of-band /api/events SSE stream for async title_updated notifications
+  useEffect(() => {
+    if (!authChecked || isLocked || reconnectingDesktop || desktopReconnectFailed) return;
+    if (typeof EventSource === 'undefined') return;
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource('/api/events');
+      es.addEventListener('title_updated', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data || '{}');
+          const cid = typeof data?.conversation_id === 'string' ? data.conversation_id : '';
+          const nextTitle = typeof data?.title === 'string' ? data.title.trim() : '';
+          if (!cid || !nextTitle) return;
+          setConversations((prev) =>
+            prev.map((c) => (c.id === cid ? { ...c, title: nextTitle } : c))
+          );
+        } catch {
+          // ignore malformed SSE payload
+        }
+      });
+    } catch {
+      // Non-fatal in test/offline environments
+    }
+    return () => {
+      es?.close();
+    };
+  }, [authChecked, isLocked, reconnectingDesktop, desktopReconnectFailed]);
+
   // Load initial data once authenticated
   useEffect(() => {
     if (!authChecked || isLocked || reconnectingDesktop || desktopReconnectFailed) return;
@@ -3336,6 +3371,7 @@ export default function App() {
               if (res.default_model) {
                 setSelectedModelId(res.default_model);
               }
+              void refreshModels(true);
               if (selectedPackIds.length > 0) {
                 listPacks()
                   .then((p) => setPacks(p.packs || []))
@@ -3377,7 +3413,7 @@ export default function App() {
             models={models}
             selectedModelId={selectedModelId}
             onSelectModel={handleSelectModel}
-            onModelsRefresh={() => refreshModels(true)}
+            onModelsRefresh={handleModelsRefresh}
             toolServers={toolServers}
             onToggleToolServer={handleToggleToolServer}
             onReconnectToolServer={handleReconnectToolServer}
@@ -3386,10 +3422,7 @@ export default function App() {
             onSetTTSRate={setTTSRate}
             onPersonasChanged={setPersonas}
             onPacksChanged={setPacks}
-            onTerminalStatusChange={(st) => {
-              setTerminalStatus(st);
-              if (!st.recovery_required) setDismissedTerminalRecovery(false);
-            }}
+            onTerminalStatusChange={handleTerminalStatusChange}
             onUserDisplayNameChanged={(nextName) => setUserDisplayName(nextName.trim())}
             onWorkspaceDirChanged={(nextDir, nextRecent) => {
               if (nextDir) setWorkspaceDir(nextDir);

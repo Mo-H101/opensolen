@@ -37,23 +37,38 @@ from app.brand import get_brand
 from app.core.config import settings
 from app.core.ipc import desktop_cookie_name, ipc_state
 
-try:
-    from argon2 import PasswordHasher, Type as Argon2Type
-    from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+_ARGON2_LOAD_LOCK = threading.Lock()
+_ARGON2_LOADED = False
+_ARGON2_HASHER = None
+_ARGON2_ERRORS: tuple[type[BaseException], ...] = (ValueError,)
 
-    _ARGON2_HASHER: PasswordHasher | None = PasswordHasher(
-        time_cost=3,
-        memory_cost=65536,
-        parallelism=1,
-        hash_len=32,
-        salt_len=16,
-        type=Argon2Type.ID,
-    )
-except Exception:  # pragma: no cover - fallback only if argon2-cffi unavailable
-    _ARGON2_HASHER = None
-    InvalidHashError = ValueError  # type: ignore[assignment,misc]
-    VerificationError = ValueError  # type: ignore[assignment,misc]
-    VerifyMismatchError = ValueError  # type: ignore[assignment,misc]
+
+def _get_argon2_hasher():
+    """Lazily import and construct Argon2id PasswordHasher on first use (saves ~280ms at boot)."""
+    global _ARGON2_LOADED, _ARGON2_HASHER, _ARGON2_ERRORS
+    if _ARGON2_LOADED:
+        return _ARGON2_HASHER
+    with _ARGON2_LOAD_LOCK:
+        if _ARGON2_LOADED:
+            return _ARGON2_HASHER
+        try:
+            from argon2 import PasswordHasher, Type as Argon2Type
+            from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+
+            _ARGON2_HASHER = PasswordHasher(
+                time_cost=3,
+                memory_cost=65536,
+                parallelism=1,
+                hash_len=32,
+                salt_len=16,
+                type=Argon2Type.ID,
+            )
+            _ARGON2_ERRORS = (VerifyMismatchError, VerificationError, InvalidHashError)
+        except Exception:  # pragma: no cover - fallback only if argon2-cffi unavailable
+            _ARGON2_HASHER = None
+            _ARGON2_ERRORS = (ValueError,)
+        _ARGON2_LOADED = True
+        return _ARGON2_HASHER
 
 SESSION_COOKIE_NAME = "opensolen_session"
 HTTPS_SESSION_COOKIE_NAME = "__Host-opensolen_session"
@@ -109,8 +124,9 @@ def hash_passphrase(passphrase: str) -> str:
     """Hash a remote access passphrase using Argon2id (t=3, m=65536, p=1, 16B salt)."""
     if not passphrase:
         raise ValueError("Passphrase must be non-empty.")
-    if _ARGON2_HASHER is not None:
-        return _ARGON2_HASHER.hash(passphrase)
+    hasher = _get_argon2_hasher()
+    if hasher is not None:
+        return hasher.hash(passphrase)
     # Fallback: hashlib.scrypt (N=2^14, r=8, p=1)
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
@@ -123,11 +139,12 @@ def verify_passphrase_hash(stored_hash: str, candidate: str) -> bool:
     if not cleaned or not candidate:
         return False
     if cleaned.startswith("$argon2"):
-        if _ARGON2_HASHER is None:
+        hasher = _get_argon2_hasher()
+        if hasher is None:
             return False
         try:
-            return bool(_ARGON2_HASHER.verify(cleaned, candidate))
-        except (VerifyMismatchError, VerificationError, InvalidHashError):
+            return bool(hasher.verify(cleaned, candidate))
+        except _ARGON2_ERRORS:
             return False
         except Exception:
             return False
@@ -171,17 +188,41 @@ async def verify_passphrase_hash_async(stored_hash: str, candidate: str) -> bool
 # ---------------------------------------------------------------------------
 
 
+def _read_vault_auth_secret(*keys: str) -> str:
+    """Safely read a remote-auth secret from the encrypted DPAPI secrets.vault."""
+    try:
+        from app.core.vault import get_vault
+
+        vault = get_vault()
+        if not vault.exists():
+            return ""
+        for key in keys:
+            val = (vault.get(key) or "").strip()
+            if val:
+                return val
+    except Exception:
+        return ""
+    return ""
+
+
 def get_configured_passphrase_hash() -> str:
-    return (getattr(settings, "opensolen_access_passphrase_hash", "") or "").strip()
+    """Return the configured Argon2id/scrypt passphrase hash from env/settings OR DPAPI vault."""
+    env_or_live = (getattr(settings, "opensolen_access_passphrase_hash", "") or "").strip()
+    if env_or_live:
+        return env_or_live
+    return _read_vault_auth_secret("OPENSOLEN_ACCESS_PASSPHRASE_HASH", "auth_passphrase_hash")
 
 
 def get_configured_token() -> str:
-    """Return the configured legacy access token (stripped)."""
-    return (settings.opensolen_access_token or "").strip()
+    """Return the configured legacy access token from env/settings OR DPAPI vault."""
+    env_or_live = (settings.opensolen_access_token or "").strip()
+    if env_or_live:
+        return env_or_live
+    return _read_vault_auth_secret("OPENSOLEN_ACCESS_TOKEN")
 
 
 def is_remote_auth_configured() -> bool:
-    """Return True when either an Argon2id passphrase hash or legacy OPENSOLEN_ACCESS_TOKEN is set."""
+    """Return True when an Argon2id passphrase hash or access token exists in env OR DPAPI vault."""
     return bool(get_configured_passphrase_hash() or get_configured_token())
 
 

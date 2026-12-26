@@ -834,6 +834,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           Array.from(new Set([...prev, ...res.restart_reasons]))
         );
       }
+      if (Object.keys(secrets).length > 0 || patch.models) {
+        await onModelsRefresh?.();
+      }
       onToast?.('Settings saved cleanly.');
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to save settings.');
@@ -923,6 +926,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         ...prev,
         [field]: { ok: !validation.policy_blocked, message: statusMsg },
       }));
+      await onModelsRefresh?.();
       onToast?.(`${label}: ${statusMsg}`);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : `Failed to save ${label} key.`;
@@ -943,6 +947,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setSettingsData(res.settings);
       setHighImpactDraft((prev) => ({ ...prev, [field]: '' }));
       setProviderKeyFeedback((prev) => ({ ...prev, [field]: null }));
+      await onModelsRefresh?.();
       onToast?.(`${label} key removed from vault and Model Router.`);
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : `Failed to remove ${label} key.`);
@@ -966,16 +971,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   }, []);
 
+  const onTerminalStatusChangeRef = useRef(onTerminalStatusChange);
+  onTerminalStatusChangeRef.current = onTerminalStatusChange;
+
   useEffect(() => {
     if (!isOpen) return;
     if (activeTab === 'privacy') {
       void refreshRemoteInfo();
-    } else if (activeTab === 'connectors' && onTerminalStatusChange) {
-      fetchTerminalStatus(true)
-        .then((st) => onTerminalStatusChange(st))
-        .catch(() => {});
+      return;
     }
-  }, [isOpen, activeTab, refreshRemoteInfo, onTerminalStatusChange]);
+    if (activeTab === 'connectors' && onTerminalStatusChangeRef.current) {
+      let cancelled = false;
+      fetchTerminalStatus(false)
+        .then((st) => {
+          if (!cancelled) onTerminalStatusChangeRef.current?.(st);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [isOpen, activeTab, refreshRemoteInfo]);
 
   const handleTerminalIsolationChange = async (nextMode: string) => {
     setSettingsData((prev) =>
@@ -1199,6 +1215,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         setBulkImportText('');
         setBulkPreview(null);
         setBulkImportOpen(false);
+        await onModelsRefresh?.();
       } else {
         setBulkPreview(res);
       }
@@ -1232,6 +1249,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const res = await patchSettings(patch);
       setSettingsData(res.settings);
       syncDraftFromSettings(res.settings);
+      await onModelsRefresh?.();
       onToast?.(
         moveToProvider && misplacedBaseUrlKey
           ? `Moved key to ${misplacedBaseUrlKey.label} and cleared invalid Custom Base URL.`

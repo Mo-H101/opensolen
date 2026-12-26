@@ -7,10 +7,6 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
-
 from app.services.tasks.repository import (
     get_task,
     list_enabled_scheduled_tasks,
@@ -66,6 +62,8 @@ def validate_schedule(
         raise ValueError(
             "Cron schedule_expr must be a standard 5-field cron expression (e.g. '0 8 * * *')."
         )
+    from apscheduler.triggers.cron import CronTrigger
+
     try:
         CronTrigger.from_crontab(expr)
     except ValueError as exc:
@@ -77,8 +75,12 @@ def validate_schedule(
 def build_trigger(schedule_type: str, schedule_expr: Optional[str]):
     stype, expr = validate_schedule(schedule_type, schedule_expr)
     if stype == "interval" and expr is not None:
+        from apscheduler.triggers.interval import IntervalTrigger
+
         return IntervalTrigger(minutes=int(expr))
     if stype == "cron" and expr is not None:
+        from apscheduler.triggers.cron import CronTrigger
+
         return CronTrigger.from_crontab(expr)
     return None
 
@@ -91,7 +93,7 @@ class TaskScheduler:
     """Manages APScheduler AsyncIOScheduler jobs synced with SQLite `tasks`."""
 
     def __init__(self) -> None:
-        self._scheduler: Optional[AsyncIOScheduler] = None
+        self._scheduler: Any = None
 
     @property
     def running(self) -> bool:
@@ -116,6 +118,8 @@ class TaskScheduler:
     def startup(self) -> None:
         mark_interrupted_runs_on_startup()
         if self._scheduler is None:
+            from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
             self._scheduler = AsyncIOScheduler(
                 job_defaults={
                     "coalesce": True,

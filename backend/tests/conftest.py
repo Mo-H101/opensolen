@@ -29,6 +29,8 @@ def isolated_opensolen_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir(parents=True, exist_ok=True)
 
+    monkeypatch.setattr(settings, "opensolen_data_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "opensolen_vault_path", str(tmp_path / "secrets.vault"))
     monkeypatch.setattr(settings, "opensolen_db_path", str(db_file))
     monkeypatch.setattr(settings, "opensolen_memories_dir", str(memory_dir))
     monkeypatch.setattr(settings, "memories_dir", str(memory_dir))

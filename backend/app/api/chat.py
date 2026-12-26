@@ -40,6 +40,7 @@ from app.services.chat.smart_intent import (
     needs_live_browser,
 )
 from app.services.auth import active_remote_streams
+from app.services.chat.post_turn_worker import post_turn_worker
 from app.services.chat.stop_generation_service import stop_generation
 from app.services.chat.stream_buffer import active_stream_registry
 from app.services.chat.title_generator import generate_title
@@ -888,31 +889,6 @@ async def chat_stream_endpoint(
                         resolved_notebook_id,
                     )
 
-        # Auto-title whenever the conversation is still untitled after a reply
-        if (is_new_chat or _needs_auto_title(get_conversation(conv_id))) and not outcome.stopped:
-            try:
-                title_seed = _extract_first_user_seed(conv_id, fallback=effective_message_text)
-                attached_names = [
-                    str(f.get("filename") or "").strip()
-                    for f in attached_files_payload
-                    if f.get("filename")
-                ]
-                try:
-                    title = await generate_title(
-                        title_seed,
-                        model=selected_model,
-                        assistant_reply=outcome.final_text,
-                        attached_filenames=attached_names or None,
-                    )
-                except TypeError:
-                    title = await generate_title(title_seed, model=selected_model)
-                update_title(conv_id, title)
-                title_payload = {"conversation_id": conv_id, "title": title}
-                _publish("conversation_title", title_payload)
-                _publish("title", title_payload)
-            except Exception:
-                pass
-
         if outcome.incomplete:
             _publish(
                 "partial_saved",
@@ -925,62 +901,39 @@ async def chat_stream_endpoint(
                 },
             )
 
-        # Schedule Personal Intelligence extraction (user turn only) and emit `memory_captured` SSE
+        # Dispatch post-answer title generation & memory extraction strictly out-of-band
+        # so the SSE stream emits `done` and closes in < 250ms after the final token.
+        if (is_new_chat or _needs_auto_title(get_conversation(conv_id))) and not outcome.stopped:
+            title_seed = _extract_first_user_seed(conv_id, fallback=effective_message_text)
+            attached_names = [
+                str(f.get("filename") or "").strip()
+                for f in attached_files_payload
+                if f.get("filename")
+            ]
+            post_turn_worker.enqueue_title(
+                conversation_id=conv_id,
+                title_seed=title_seed,
+                model=selected_model,
+                assistant_reply=outcome.final_text,
+                attached_filenames=attached_names or None,
+                title_fn=generate_title,
+            )
+
         if not is_incognito and not outcome.stopped and message_text.strip():
             prior_asst_text = ""
             for prev_m in reversed(prior_history):
                 if prev_m.get("role") == "assistant":
                     prior_asst_text = str(prev_m.get("content") or "")
                     break
-
-            async def _bg_extract_memory() -> None:
-                try:
-                    from app.services.personal_intelligence import extract_and_consolidate_turn
-
-                    cap = await extract_and_consolidate_turn(
-                        user_message=message_text,
-                        prior_assistant=prior_asst_text,
-                        conversation_id=conv_id,
-                        workspace_id=str(settings.workspace_path),
-                        incognito=is_incognito,
-                    )
-                    has_captures = bool(
-                        cap.get("captured_facts")
-                        or cap.get("pending_directives")
-                        or cap.get("active_directives")
-                    )
-                    if has_captures:
-                        captured_payload = {
-                            "captured_facts": cap.get("captured_facts") or [],
-                            "pending_directives": cap.get("pending_directives") or [],
-                            "active_directives": cap.get("active_directives") or [],
-                        }
-                        if user_message_id is not None:
-                            updated_user_meta = dict(user_metadata)
-                            updated_user_meta["captured_memories"] = captured_payload
-                            update_message(
-                                user_message_id,
-                                message_text,
-                                metadata=updated_user_meta,
-                            )
-                        _publish(
-                            "memory_captured",
-                            {
-                                "conversation_id": conv_id,
-                                "user_message_id": user_message_id,
-                                **captured_payload,
-                            },
-                        )
-                except Exception:
-                    logger.debug("Background personal memory extraction failed.", exc_info=True)
-
-            extract_task = asyncio.create_task(_bg_extract_memory())
-            try:
-                await asyncio.wait_for(asyncio.shield(extract_task), timeout=2.5)
-            except asyncio.TimeoutError:
-                pass
-            except Exception:
-                pass
+            post_turn_worker.enqueue_memory_extraction(
+                conversation_id=conv_id,
+                user_message_id=user_message_id,
+                user_message=message_text,
+                prior_assistant=prior_asst_text,
+                user_metadata=user_metadata,
+                workspace_id=str(settings.workspace_path),
+                incognito=is_incognito,
+            )
 
         done_payload: dict[str, Any] = {
             "conversation_id": conv_id,
@@ -1490,17 +1443,16 @@ async def chat_regenerate_endpoint(
                         conv_row.get("notebook_id"),
                     )
 
-        # Auto-title if this conversation is still untitled after regeneration
+        # Dispatch async auto-title out-of-band if conversation is still untitled
         if (outcome.final_text or outcome.captured_images) and not outcome.stopped and _needs_auto_title(get_conversation(conv_id)):
-            try:
-                title_seed = _extract_first_user_seed(conv_id)
-                title = await generate_title(title_seed, model=selected_model)
-                update_title(conv_id, title)
-                title_payload = {"conversation_id": conv_id, "title": title}
-                _publish("conversation_title", title_payload)
-                _publish("title", title_payload)
-            except Exception:
-                pass
+            title_seed = _extract_first_user_seed(conv_id)
+            post_turn_worker.enqueue_title(
+                conversation_id=conv_id,
+                title_seed=title_seed,
+                model=selected_model,
+                assistant_reply=outcome.final_text,
+                title_fn=generate_title,
+            )
 
         if outcome.incomplete:
             _publish(
@@ -1733,17 +1685,16 @@ async def chat_edit_endpoint(
                         conv_row.get("notebook_id"),
                     )
 
-        # Auto-title if this conversation is still untitled after editing a message
+        # Dispatch async auto-title out-of-band if conversation is still untitled
         if (outcome.final_text or outcome.captured_images) and not outcome.stopped and _needs_auto_title(get_conversation(conv_id)):
-            try:
-                title_seed = _extract_first_user_seed(conv_id, fallback=body.content)
-                title = await generate_title(title_seed, model=selected_model)
-                update_title(conv_id, title)
-                title_payload = {"conversation_id": conv_id, "title": title}
-                _publish("conversation_title", title_payload)
-                _publish("title", title_payload)
-            except Exception:
-                pass
+            title_seed = _extract_first_user_seed(conv_id, fallback=body.content)
+            post_turn_worker.enqueue_title(
+                conversation_id=conv_id,
+                title_seed=title_seed,
+                model=selected_model,
+                assistant_reply=outcome.final_text,
+                title_fn=generate_title,
+            )
 
         if outcome.incomplete:
             _publish(

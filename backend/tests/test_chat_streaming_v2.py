@@ -121,18 +121,28 @@ def test_out_of_band_sse_metadata_events(monkeypatch):
 
     assert "new_thread_created" in event_names
     assert "memory_updated" in event_names
-    assert "conversation_title" in event_names
     assert "done" in event_names
 
     new_thread_payload = next(data for name, data in events if name == "new_thread_created")
-    title_payload = next(data for name, data in events if name == "conversation_title")
     memory_payload = next(data for name, data in events if name == "memory_updated")
 
     assert new_thread_payload["conversation_id"]
-    assert title_payload["title"] == "Editor Preference Saved"
-    assert title_payload["conversation_id"] == new_thread_payload["conversation_id"]
     assert memory_payload["tool"] == "memory_write"
     assert memory_payload["title"] == "Preferred Editor"
+
+    # Title generation now runs asynchronously out-of-band via post_turn_worker so
+    # `/api/chat/stream` emits `done` without waiting for title LLM latency.
+    from app.services.chat.conversation import get_conversation
+    import time
+
+    conv_id = new_thread_payload["conversation_id"]
+    deadline = time.perf_counter() + 2.0
+    conv = get_conversation(conv_id)
+    while time.perf_counter() < deadline and (not conv or conv.get("title") != "Editor Preference Saved"):
+        time.sleep(0.02)
+        conv = get_conversation(conv_id)
+    assert conv is not None
+    assert conv["title"] == "Editor Preference Saved"
 
 
 @pytest.mark.asyncio

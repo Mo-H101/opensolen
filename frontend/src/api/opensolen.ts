@@ -1591,6 +1591,7 @@ async function consumeSSE(
         parsed as { conversation_id: string; title: string }
       );
     } else if (eventName === 'done') {
+      streamDoneReceived = true;
       callbacks.onDone?.(
         parsed as {
           conversation_id: string;
@@ -1612,6 +1613,7 @@ async function consumeSSE(
     }
   };
 
+  let streamDoneReceived = false;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -1624,11 +1626,15 @@ async function consumeSSE(
       buffer = buffer.slice(sepIndex + (match ? match[0].length : 2));
       if (block.trim()) {
         dispatchBlock(block);
+        if (streamDoneReceived) {
+          void reader.cancel().catch(() => {});
+          return;
+        }
       }
     }
   }
 
-  if (buffer.trim()) {
+  if (buffer.trim() && !streamDoneReceived) {
     dispatchBlock(buffer);
   }
 }

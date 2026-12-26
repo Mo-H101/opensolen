@@ -262,6 +262,55 @@ def validate_bind_host_security(host: str) -> None:
         )
 
 
+def resolve_safe_bind_host(
+    host: str,
+    *,
+    strict: bool = False,
+    data_dir=None,
+) -> tuple[str, bool]:
+    """Resolve the effective bind host, checking env vars AND the DPAPI vault.
+
+    - Loopback hosts are always returned unchanged.
+    - Non-loopback hosts (e.g. ``0.0.0.0``) are permitted whenever ``is_remote_auth_configured()``
+      finds an Argon2id passphrase hash or access token in env vars OR the Windows DPAPI vault.
+    - When no remote auth exists:
+      - If ``strict=True`` (CLI ``--strict-remote-auth`` or ``OPENSOLEN_STRICT_BIND=1``), raises
+        ``RuntimeError`` via ``validate_bind_host_security(host)``.
+      - Otherwise (unbrickable desktop safety fallback), logs a warning, atomically resets
+        ``runtime-bind.json`` to ``127.0.0.1``, and returns ``("127.0.0.1", True)``.
+    """
+    cleaned = str(host or "127.0.0.1").strip() or "127.0.0.1"
+    if is_loopback_bind_host(cleaned):
+        return cleaned, False
+
+    from app.services.auth import is_remote_auth_configured
+
+    if is_remote_auth_configured():
+        return cleaned, False
+
+    if strict:
+        validate_bind_host_security(cleaned)
+
+    import logging
+
+    logging.getLogger("opensolen.ipc").warning(
+        "Non-loopback bind host '%s' requested without remote authentication configured "
+        "in environment or DPAPI vault; safely downgrading bind host to 127.0.0.1 and "
+        "resetting runtime-bind.json.",
+        cleaned,
+    )
+    try:
+        from app.services.settings_store import write_runtime_bind_host
+
+        write_runtime_bind_host("127.0.0.1", data_dir=data_dir)
+    except Exception:
+        logging.getLogger("opensolen.ipc").debug(
+            "Failed to rewrite runtime-bind.json during safe fallback.",
+            exc_info=True,
+        )
+    return "127.0.0.1", True
+
+
 def bind_exclusive_socket(
     host: str = "127.0.0.1",
     preferred_port: int = 8080,

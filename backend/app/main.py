@@ -1,9 +1,15 @@
+import os
+
+# Disable ONNX Runtime & ChromaDB telemetry before any third-party module imports.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+
 import asyncio
 from contextlib import asynccontextmanager
 import logging
-import os
 from pathlib import Path
 import sys
+from typing import Any, Coroutine
 from urllib.parse import unquote
 
 # Register Windows package-private DLL directories at earliest startup
@@ -22,6 +28,7 @@ from app.api.browser_live import router as browser_live_router
 from app.api.chat import router as chat_router
 from app.api.conversations import router as conversations_router
 from app.api.dashboard import router as dashboard_router
+from app.api.events import router as events_router
 from app.api.files import router as files_router
 from app.api.health import router as health_router
 from app.api.knowledge import router as knowledge_router
@@ -49,6 +56,7 @@ from app.core.ipc import (
     ingest_ipc_from_stdin,
     ipc_state,
     is_loopback_bind_host,
+    resolve_safe_bind_host,
 )
 from app.database.init_db import init_db
 from app.database.sqlite_tuning import (
@@ -60,6 +68,7 @@ from app.middleware.host_origin_guard import (
     HostAndOriginGuardMiddleware,
     build_allowed_origins,
 )
+from app.services.chat.post_turn_worker import post_turn_worker
 from app.services.llm.freellmapi_client import freellmapi_client
 from app.services.llm.router_key_sync import sync_vault_keys_to_router
 from app.services.mcp.manager import mcp_manager
@@ -108,9 +117,34 @@ async def _periodic_sqlite_maintenance() -> None:
         return
 
 _active_uvicorn_server = None
-_background_tasks: list[asyncio.Task[None]] = []
+_background_tasks: set[asyncio.Task[Any]] = set()
+_post_bind_warmups_started = False
 _shutdown_lock: asyncio.Lock | None = None
 _shutdown_completed = False
+
+
+def spawn_tracked(coro: Coroutine[Any, Any, Any], *, name: str | None = None) -> asyncio.Task[Any]:
+    """Spawn a tracked background task with a strong reference and automatic cleanup callback."""
+    task = asyncio.create_task(coro, name=name)
+    _background_tasks.add(task)
+
+    def _on_done(done_task: asyncio.Task[Any]) -> None:
+        _background_tasks.discard(done_task)
+        if done_task.cancelled():
+            return
+        try:
+            exc = done_task.exception()
+        except Exception:
+            return
+        if exc is not None:
+            logger.debug(
+                "Background task %s finished with error: %s",
+                done_task.get_name(),
+                redact_text(str(exc)),
+            )
+
+    task.add_done_callback(_on_done)
+    return task
 
 
 def _is_pytest_runtime() -> bool:
@@ -161,6 +195,7 @@ async def perform_graceful_shutdown(*, drain_timeout_seconds: float = 5.0) -> di
             logger.exception("APScheduler shutdown failed.")
 
         for coro, label in (
+            (post_turn_worker.shutdown(), "post_turn_worker"),
             (task_runner.shutdown(), "task_runner"),
             (memory_engine.shutdown(), "memory_engine"),
             (mcp_manager.aclose(), "mcp_manager"),
@@ -208,54 +243,80 @@ async def perform_graceful_shutdown(*, drain_timeout_seconds: float = 5.0) -> di
         }
 
 
+async def _run_post_bind_warmups() -> None:
+    """Non-blocking post-bind warmups launched strictly AFTER the server is listening and READY."""
+    try:
+        from app.services.packs.download_manager import download_manager
+
+        await asyncio.to_thread(download_manager.reconcile_interrupted_downloads)
+    except Exception:
+        logger.debug("Post-bind pack reconciliation skipped.", exc_info=True)
+
+    try:
+        await asyncio.to_thread(sweep_expired_chat_attachments)
+    except Exception:
+        logger.exception("Post-bind attachment retention sweep failed.")
+
+    async def _sync_router_keys() -> None:
+        try:
+            res = await asyncio.to_thread(sync_vault_keys_to_router)
+            if not res.get("synced") and not _is_pytest_runtime():
+                for delay in (1.0, 2.0, 3.0, 5.0):
+                    await asyncio.sleep(delay)
+                    res = await asyncio.to_thread(sync_vault_keys_to_router)
+                    if res.get("synced"):
+                        return
+        except Exception:
+            logger.debug("Post-bind router key sync skipped.", exc_info=True)
+
+    spawn_tracked(_sync_router_keys(), name="post_bind_router_key_sync")
+    spawn_tracked(mcp_manager.startup(), name="post_bind_mcp_startup")
+    spawn_tracked(memory_engine.startup(), name="post_bind_memory_startup")
+
+    try:
+        task_scheduler.startup()
+    except Exception:
+        logger.exception("Post-bind APScheduler startup failed.")
+
+    spawn_tracked(_periodic_retention_sweeper(), name="periodic_retention_sweeper")
+    spawn_tracked(_periodic_sqlite_maintenance(), name="periodic_sqlite_maintenance")
+
+    if settings.tts_warmup_on_startup and not _is_pytest_runtime():
+        spawn_tracked(warmup_tts_engines(), name="post_bind_tts_warmup")
+
+
+def schedule_post_bind_warmups() -> None:
+    """Trigger post-bind warmups exactly once per server lifecycle."""
+    global _post_bind_warmups_started
+    if _post_bind_warmups_started:
+        return
+    _post_bind_warmups_started = True
+    spawn_tracked(_run_post_bind_warmups(), name="post_bind_warmups")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _shutdown_completed, _shutdown_lock
+    global _shutdown_completed, _shutdown_lock, _post_bind_warmups_started
     _shutdown_completed = False
+    _post_bind_warmups_started = False
     _shutdown_lock = asyncio.Lock()
     install_log_redaction()
     init_db()
     try:
-        from app.services.packs.download_manager import download_manager
         from app.services.settings_store import settings_store
 
         settings_store._apply_live_runtime_settings(settings_store.load_raw())
-        download_manager.reconcile_interrupted_downloads()
     except Exception:
-        logger.debug("Startup settings/pack reconciliation skipped.", exc_info=True)
-    try:
-        await asyncio.to_thread(sweep_expired_chat_attachments)
-    except Exception:
-        logger.exception("Startup attachment retention sweep failed.")
+        logger.debug("Startup settings load skipped.", exc_info=True)
 
     await freellmapi_client.startup()
-    # Reconcile DPAPI vault provider keys into Model Router's freeapi.db on startup
-    router_sync_res = await asyncio.to_thread(sync_vault_keys_to_router)
-    await mcp_manager.startup()
-    await memory_engine.startup()
-    task_scheduler.startup()
-    sweep_task = asyncio.create_task(_periodic_retention_sweeper())
-    sqlite_maintenance_task = asyncio.create_task(_periodic_sqlite_maintenance())
-    _background_tasks.clear()
-    _background_tasks.extend([sweep_task, sqlite_maintenance_task])
-    if (
-        not router_sync_res.get("synced")
-        and not _is_pytest_runtime()
-    ):
-        async def _deferred_router_key_sync() -> None:
-            for delay in (1.0, 2.0, 3.0, 5.0):
-                await asyncio.sleep(delay)
-                res = await asyncio.to_thread(sync_vault_keys_to_router)
-                if res.get("synced"):
-                    return
-        _background_tasks.append(asyncio.create_task(_deferred_router_key_sync()))
-    if (
-        settings.tts_warmup_on_startup
-        and "PYTEST_CURRENT_TEST" not in os.environ
-        and "pytest" not in sys.modules
-    ):
-        tts_warmup_task = asyncio.create_task(warmup_tts_engines())
-        _background_tasks.append(tts_warmup_task)
+    await post_turn_worker.startup()
+
+    # When running under `_ReadyReportingServer`, warmups start strictly AFTER `READY` is emitted.
+    # For direct ASGI servers (e.g. `uvicorn app.main:app`), schedule them asynchronously on the loop.
+    if _active_uvicorn_server is None and not _is_pytest_runtime():
+        asyncio.get_running_loop().call_soon(schedule_post_bind_warmups)
+
     try:
         yield
     finally:
@@ -387,6 +448,7 @@ app.include_router(auth_router)
 app.include_router(security_router)
 app.include_router(backup_router)
 app.include_router(dashboard_router)
+app.include_router(events_router)
 app.include_router(models_router)
 app.include_router(conversations_router)
 app.include_router(notebooks_router)
@@ -507,8 +569,18 @@ def _run_cli_server() -> None:
         default=os.environ.get("OPENSOLEN_IPC_STDIN", "").strip().lower() in ("1", "true", "yes"),
         help="Read ephemeral JSON IPC secrets from stdin before binding.",
     )
+    parser.add_argument(
+        "--strict-remote-auth",
+        action="store_true",
+        default=os.environ.get("OPENSOLEN_STRICT_BIND", "").strip().lower() in ("1", "true", "yes"),
+        help="Raise RuntimeError instead of safely downgrading non-loopback bind when no remote auth exists.",
+    )
     args = parser.parse_args()
-    resolved_bind_host = str(args.host or "127.0.0.1").strip() or "127.0.0.1"
+    requested_host = str(args.host or "127.0.0.1").strip() or "127.0.0.1"
+    resolved_bind_host, _ = resolve_safe_bind_host(
+        requested_host,
+        strict=bool(args.strict_remote_auth),
+    )
     settings.opensolen_host = resolved_bind_host
     os.environ["OPENSOLEN_BIND_HOST"] = resolved_bind_host
     ipc_state.set_bound_host(resolved_bind_host)
@@ -523,10 +595,11 @@ def _run_cli_server() -> None:
             await super().startup(sockets=sockets)
             sys.stdout.write(format_ready_line(bound_port))
             sys.stdout.flush()
+            schedule_post_bind_warmups()
 
     config = uvicorn.Config(
         app=app,
-        host=args.host,
+        host=resolved_bind_host,
         port=bound_port,
         log_level="info",
     )

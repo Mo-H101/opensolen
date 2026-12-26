@@ -525,7 +525,7 @@ async fn restart_services(
         // aborting early if the backend process exits or fails to spawn.
         let mut ready = false;
         let mut failure_reason: Option<String> = None;
-        for _ in 0..100 {
+        for _ in 0..250 {
             if sup_for_restart.is_backend_ready_now() {
                 ready = true;
                 break;
@@ -537,7 +537,7 @@ async fn restart_services(
                     .or_else(|| Some(format!("Backend {}: {}", snap.backend.state, snap.backend.detail)));
                 break;
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(100));
         }
         if !ready {
             let err_msg = failure_reason.clone().unwrap_or_else(|| {
@@ -1089,7 +1089,7 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
                     // Wait up to 30s for backend HMAC health proof to succeed, aborting early on process crash.
                     let mut ready = false;
                     let mut failure_reason: Option<String> = None;
-                    for _ in 0..120 {
+                    for _ in 0..300 {
                         if sup.is_backend_ready_now() {
                             ready = true;
                             break;
@@ -1101,7 +1101,7 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
                             });
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(250));
+                        std::thread::sleep(Duration::from_millis(100));
                     }
                     if ready {
                         let backend_url = sup.backend_url();

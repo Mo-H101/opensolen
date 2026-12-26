@@ -58,6 +58,9 @@ _VAGUE_PROMPT_RE = re.compile(
 _SMALL_WORDS: frozenset[str] = frozenset(
     {"a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "with"}
 )
+_DANGLING_TAIL_WORDS: frozenset[str] = frozenset(
+    {"a", "an", "and", "as", "at", "about", "but", "by", "for", "from", "in", "into", "of", "on", "or", "the", "to", "with", "&"}
+)
 _KEEP_UPPER_WORDS: frozenset[str] = frozenset(
     {"ai", "api", "cpu", "css", "db", "gpu", "html", "http", "https", "ios", "json", "llm", "mcp", "nyc", "os", "pdf", "rag", "rtl", "sql", "tts", "ui", "uk", "url", "us", "usa", "ux"}
 )
@@ -218,10 +221,19 @@ def _clean_generated_title(raw: str) -> str:
     ):
         return ""
 
-    candidate = " ".join(candidate.split()).strip("\"'` .")
+    candidate = " ".join(candidate.split()).strip("\"'` .,:;-")
     words = candidate.split()
     if not words or len(words) > 8:
         return ""
+
+    # Reject or cleanly trim truncated fragments ending on a dangling conjunction/preposition
+    # (e.g. "Greeting and" from reasoning-model token cutoff).
+    if words[-1].lower().strip(".,:;-") in _DANGLING_TAIL_WORDS:
+        while words and words[-1].lower().strip(".,:;-") in _DANGLING_TAIL_WORDS:
+            words.pop()
+        if len(words) < 2:
+            return ""
+        candidate = " ".join(words)
 
     return candidate[:80]
 
@@ -268,7 +280,7 @@ async def generate_title(
             },
         ],
         "temperature": 0.2,
-        "max_tokens": 40,
+        "max_tokens": 64,
     }
 
     if freellmapi_client.is_under_rate_pressure():

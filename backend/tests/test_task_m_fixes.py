@@ -146,16 +146,23 @@ async def test_exhaustive_multi_section_synthesis_produces_multi_section_report(
         }
     )
 
-    call_counter = {"n": 0}
+    call_counter = {"n": 0, "sections": 0}
 
     async def fake_achat(payload, candidates):
         call_counter["n"] += 1
-        if call_counter["n"] == 1:
+        sys_msg = (payload.get("messages") or [{}])[0].get("content", "")
+        if "gap-analysis planner" in sys_msg:
+            return (
+                {"choices": [{"message": {"content": json.dumps(["local ai runtime failure modes", "webview2 csp edge cases"])}}]},
+                "mock-router/exhaustive",
+            )
+        if "flagship Deep Research editor" in sys_msg:
             return (
                 {"choices": [{"message": {"content": outline_json}}]},
                 "mock-router/exhaustive",
             )
-        sec_idx = call_counter["n"] - 1
+        call_counter["sections"] += 1
+        sec_idx = call_counter["sections"]
         return (
             {
                 "choices": [
@@ -188,6 +195,7 @@ async def test_exhaustive_multi_section_synthesis_produces_multi_section_report(
     cancel_event = asyncio.Event()
 
     with (
+        patch("app.services.research._EXHAUSTIVE_SECTION_PAUSE_SECONDS", 0.0),
         patch("app.services.research._run_wave_search", new=AsyncMock(return_value=(fake_sources, [], False))),
         patch("app.services.research.fetch_verified_page_excerpts", new=AsyncMock(return_value=fake_sources)),
         patch("app.services.research.achat_messages_with_fallback", side_effect=fake_achat),
@@ -200,20 +208,21 @@ async def test_exhaustive_multi_section_synthesis_produces_multi_section_report(
         ):
             events.append((ev_name, ev_data))
 
-    # 1 outline call + 6 focused section calls = 7 LLM calls
-    assert call_counter["n"] == 7
+    # 1 gap-fill call + 1 outline call + 8 focused section calls = 10 LLM calls (Task AB: 8-10 sections)
+    assert call_counter["sections"] == 8
+    assert call_counter["n"] == 10
     progress_msgs = [d.get("message", "") for n, d in events if n == "research_progress"]
-    assert any("Writing section 1 of 6" in m for m in progress_msgs)
-    assert any("Writing section 6 of 6" in m for m in progress_msgs)
+    assert any("Writing section 1/8" in m for m in progress_msgs)
+    assert any("Writing section 8/8" in m for m in progress_msgs)
 
     report_events = [d for n, d in events if n == "research_report"]
     assert len(report_events) == 1
     md = report_events[0]["markdown"]
     assert "## Executive Summary" in md
     assert "[1]" in md
-    # At least Executive Summary + 6 synthesized sections
+    # At least Executive Summary + 8 synthesized sections
     h2_headings = [h for h in report_events[0]["headings"] if h["level"] == 2]
-    assert len(h2_headings) >= 7
+    assert len(h2_headings) >= 9
 
 
 def test_windows_python3_resolves_to_sys_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

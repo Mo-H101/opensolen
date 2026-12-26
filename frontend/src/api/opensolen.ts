@@ -203,12 +203,20 @@ export interface WebSourceCitation {
 export interface ResearchBudgetSummary {
   tier: 'focused' | 'comprehensive' | 'exhaustive';
   label: string;
+  description?: string;
   reason: string;
   target_sources: number;
   max_waves: number;
   queries_per_wave: number;
   max_synthesis_sources: number;
+  min_output_sections?: number;
   max_output_sections: number;
+  max_excerpt_pages?: number;
+  max_excerpt_chars?: number;
+  section_word_target_min?: number;
+  section_word_target_max?: number;
+  section_max_tokens?: number;
+  gap_filling_wave?: boolean;
   active_providers_count: number;
   has_dedicated_search: boolean;
   has_paid_byok?: boolean;

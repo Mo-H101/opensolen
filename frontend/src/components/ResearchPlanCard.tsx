@@ -32,10 +32,26 @@ interface ResearchPlanCardProps {
   }) => void;
 }
 
-const TIER_META: Record<DepthTier, { label: string; sourcesLabel: string }> = {
-  focused: { label: 'Focused', sourcesLabel: '~20 sources' },
-  comprehensive: { label: 'Comprehensive', sourcesLabel: '~60 sources' },
-  exhaustive: { label: 'Exhaustive', sourcesLabel: '~250 sources' },
+const TIER_META: Record<
+  DepthTier,
+  { label: string; sourcesLabel: string; description: string }
+> = {
+  focused: {
+    label: 'Focused',
+    sourcesLabel: '~20 sources',
+    description: 'Focused — 1 research wave, ~20 sources, concise executive brief',
+  },
+  comprehensive: {
+    label: 'Comprehensive',
+    sourcesLabel: '~60 sources',
+    description: 'Comprehensive — 2 research waves, 5–7 sections, structured synthesis',
+  },
+  exhaustive: {
+    label: 'Exhaustive',
+    sourcesLabel: '~250 sources',
+    description:
+      'Exhaustive — 4 research waves, 8–10 deep sections, tables & full bibliography',
+  },
 };
 
 export const ResearchPlanCard: React.FC<ResearchPlanCardProps> = ({
@@ -245,7 +261,8 @@ export const ResearchPlanCard: React.FC<ResearchPlanCardProps> = ({
 
       {/* Footer: Depth Tier Switcher + Edit / Start Research actions */}
       {!isRunning && (
-        <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-l1)] flex flex-wrap items-center justify-between gap-2.5">
+        <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-l1)] space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
           {/* Compact Tier Switcher */}
           <div
             role="group"
@@ -259,6 +276,7 @@ export const ResearchPlanCard: React.FC<ResearchPlanCardProps> = ({
                   key={tier}
                   type="button"
                   aria-pressed={active}
+                  title={TIER_META[tier].description}
                   onClick={() => setSelectedTier(tier)}
                   className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
                     active
@@ -294,6 +312,13 @@ export const ResearchPlanCard: React.FC<ResearchPlanCardProps> = ({
               <span>Start research</span>
             </button>
           </div>
+          </div>
+          <p
+            data-testid="research-tier-description"
+            className="text-[11px] text-[var(--text-secondary)] text-start leading-snug"
+          >
+            {tierInfo.description}
+          </p>
         </div>
       )}
     </section>

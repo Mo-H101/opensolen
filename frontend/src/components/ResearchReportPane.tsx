@@ -70,6 +70,7 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
   embeddedInSplit = false,
 }) => {
   const [tocOpen, setTocOpen] = useState(false);
+  const [activeHeadingId, setActiveHeadingId] = useState<string>('');
   const [exportOpen, setExportOpen] = useState(false);
   const [showNotebookPicker, setShowNotebookPicker] = useState(false);
   const [newNotebookName, setNewNotebookName] = useState('');
@@ -107,11 +108,11 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
     return out;
   }, [report.headings, report.markdown]);
 
-  // Attach deterministic IDs to rendered H2/H3 elements inside bodyRef for TOC scrolling
+  // Attach deterministic IDs to rendered H2/H3 elements inside bodyRef & track active heading on scroll
   useEffect(() => {
     const container = bodyRef.current;
     if (!container) return;
-    const headingEls = Array.from(container.querySelectorAll('h2, h3'));
+    const headingEls = Array.from(container.querySelectorAll<HTMLElement>('h2, h3'));
     const seen = new Map<string, number>();
     headingEls.forEach((el) => {
       const txt = (el.textContent || '').trim();
@@ -120,11 +121,37 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
       const count = (seen.get(base) || 0) + 1;
       seen.set(base, count);
       el.id = count === 1 ? base : `${base}-${count}`;
+      el.style.scrollMarginTop = '16px';
     });
+    if (headingEls.length > 0) {
+      setActiveHeadingId((prev) => prev || headingEls[0].id);
+    }
+
+    const updateActiveHeading = () => {
+      const containerTop = container.getBoundingClientRect().top;
+      let currentId = headingEls[0]?.id || '';
+      for (const el of headingEls) {
+        const offset = el.getBoundingClientRect().top - containerTop;
+        if (offset <= 80) {
+          currentId = el.id;
+        } else {
+          break;
+        }
+      }
+      if (currentId) {
+        setActiveHeadingId(currentId);
+      }
+    };
+
+    container.addEventListener('scroll', updateActiveHeading, { passive: true });
+    return () => {
+      container.removeEventListener('scroll', updateActiveHeading);
+    };
   }, [report.markdown]);
 
   const handleJumpToHeading = (headingId: string) => {
     setTocOpen(false);
+    setActiveHeadingId(headingId);
     const container = bodyRef.current;
     if (!container) return;
     const safeSelector = `#${typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(headingId) : headingId.replace(/[^a-zA-Z0-9_-]/g, '\\$&')}`;
@@ -337,25 +364,31 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
             {tocOpen && (
               <div
                 data-testid="report-contents-menu"
-                className="absolute end-0 mt-1.5 w-64 max-h-72 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] shadow-lg p-1.5 z-30 opensolen-scrollbar"
+                className="absolute end-0 mt-1.5 w-72 max-h-80 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] shadow-lg p-1.5 z-30 opensolen-scrollbar"
               >
                 {headings.length === 0 ? (
                   <div className="px-2.5 py-2 text-xs text-[var(--text-muted)]">
                     No section headings
                   </div>
                 ) : (
-                  headings.map((h) => (
-                    <button
-                      key={h.id}
-                      type="button"
-                      onClick={() => handleJumpToHeading(h.id)}
-                      className={`w-full text-start px-2.5 py-1.5 rounded-lg text-xs truncate hover:bg-[var(--bg-l2)] text-[var(--text-primary)] transition-colors ${
-                        h.level === 3 ? 'ps-5 text-[var(--text-secondary)]' : 'font-medium'
-                      }`}
-                    >
-                      {h.text}
-                    </button>
-                  ))
+                  headings.map((h) => {
+                    const isActive = activeHeadingId === h.id;
+                    return (
+                      <button
+                        key={h.id}
+                        type="button"
+                        aria-current={isActive ? 'location' : undefined}
+                        onClick={() => handleJumpToHeading(h.id)}
+                        className={`w-full text-start px-2.5 py-1.5 rounded-lg text-xs truncate transition-colors ${
+                          isActive
+                            ? 'bg-[var(--bg-l3)] text-[var(--accent-text)] font-semibold'
+                            : 'hover:bg-[var(--bg-l2)] text-[var(--text-primary)]'
+                        } ${h.level === 3 ? 'ps-5 text-[var(--text-secondary)]' : 'font-medium'}`}
+                      >
+                        {h.text}
+                      </button>
+                    );
+                  })
                 )}
               </div>
             )}
@@ -504,9 +537,9 @@ export const ResearchReportPane: React.FC<ResearchReportPaneProps> = ({
       {/* Scrollable Report Body + Collapsible Source Boxes */}
       <div
         ref={bodyRef}
-        className="flex-1 overflow-y-auto px-5 sm:px-7 py-6 opensolen-scrollbar space-y-6"
+        className="flex-1 min-w-0 overflow-y-auto px-5 sm:px-7 py-6 opensolen-scrollbar space-y-6"
       >
-        <div className="text-[var(--text-primary)] text-[15px] leading-[1.7]">
+        <div className="min-w-0 text-[var(--text-primary)] text-[15px] leading-[1.7]">
           <MarkdownMessage content={report.markdown} isDark={isDark} isStreaming={false} />
         </div>
 

@@ -33,6 +33,11 @@ class TestSearchRequest(BaseModel):
     api_key: Optional[str] = None
 
 
+class ImportKeysRequest(BaseModel):
+    content: str
+    dry_run: bool = False
+
+
 @router.get("/api/settings")
 async def get_settings_endpoint():
     """Return 8-tab user preferences with strictly masked secret statuses."""
@@ -44,6 +49,15 @@ async def patch_settings_endpoint(payload: dict[str, Any] = Body(...)):
     """Persist non-secret settings to settings.json and route secrets exclusively to DPAPI secrets.vault."""
     try:
         return await settings_store.patch_settings(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/settings/import-keys")
+async def import_keys_endpoint(body: ImportKeysRequest):
+    """Bulk-import provider API keys from .json, .env, or multi-line text into DPAPI vault and Model Router."""
+    try:
+        return settings_store.import_bulk_keys(body.content, dry_run=body.dry_run)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

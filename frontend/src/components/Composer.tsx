@@ -5,9 +5,11 @@ import {
   Brain,
   Check,
   ChevronDown,
-  Clock,
+  EyeOff,
   FileText,
   Flame,
+  FolderOpen,
+  Globe,
   Image as ImageIcon,
   Loader2,
   Mic,
@@ -56,6 +58,15 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/gif',
 ]);
 
+function getFolderBasename(folderPath?: string): string {
+  const cleaned = (folderPath || '').trim().replace(/[\\/]+$/, '');
+  if (!cleaned) return 'Folder';
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || cleaned;
+}
+
+export type ComposerSurfaceMode = 'chat' | 'task';
+
 interface ComposerProps {
   isDark: boolean;
   input: string;
@@ -65,6 +76,8 @@ interface ComposerProps {
   uploadingKnowledge: boolean;
   agentMode: boolean;
   onToggleAgentMode: () => void;
+  webSearch?: boolean;
+  onToggleWebSearch?: () => void;
   deepResearch?: boolean;
   onToggleDeepResearch?: () => void;
   deepThink: boolean;
@@ -93,6 +106,13 @@ interface ComposerProps {
   selectedModelId?: string;
   onSelectModel?: (id: string) => void;
   centered?: boolean;
+  composerMode?: ComposerSurfaceMode;
+  onChangeComposerMode?: (mode: ComposerSurfaceMode) => void;
+  workspaceDir?: string;
+  recentWorkspaceFolders?: string[];
+  onSelectWorkspaceFolder?: (folderPath: string) => void | Promise<void>;
+  onPickNativeWorkspaceFolder?: () => Promise<boolean>;
+  savingWorkspaceFolder?: boolean;
   onSend: () => void;
   onStop: () => void;
   // M4.2: Live Starter Personas, Composer Footer Pill & Simplify Chat Controls
@@ -102,6 +122,9 @@ interface ComposerProps {
   contextFillPct?: number;
   lastTurnTokens?: number | null;
   routerCooldownLabel?: string | null;
+  incognito?: boolean;
+  incognitoLocked?: boolean;
+  onToggleIncognito?: () => void;
 }
 
 export const Composer: React.FC<ComposerProps> = ({
@@ -113,6 +136,8 @@ export const Composer: React.FC<ComposerProps> = ({
   uploadingKnowledge,
   agentMode,
   onToggleAgentMode,
+  webSearch = false,
+  onToggleWebSearch,
   deepResearch = false,
   onToggleDeepResearch,
   deepThink,
@@ -137,10 +162,15 @@ export const Composer: React.FC<ComposerProps> = ({
   uploadingImages = false,
   onUploadImages,
   onRemoveImage,
-  models,
   selectedModelId,
-  onSelectModel,
   centered = false,
+  composerMode = 'chat',
+  onChangeComposerMode,
+  workspaceDir = '',
+  recentWorkspaceFolders = [],
+  onSelectWorkspaceFolder,
+  onPickNativeWorkspaceFolder,
+  savingWorkspaceFolder = false,
   onSend,
   onStop,
   personas = [],
@@ -149,13 +179,18 @@ export const Composer: React.FC<ComposerProps> = ({
   contextFillPct = 0,
   lastTurnTokens = null,
   routerCooldownLabel = null,
+  incognito = false,
+  incognitoLocked = false,
+  onToggleIncognito,
 }) => {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [docsMenuOpen, setDocsMenuOpen] = useState(false);
   const [docsMenuQuery, setDocsMenuQuery] = useState('');
-  const [personaMenuOpen, setPersonaMenuOpen] = useState(false);
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [modelPickerQuery, setModelPickerQuery] = useState('');
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [folderMenuOpen, setFolderMenuOpen] = useState(false);
+  const [folderQuery, setFolderQuery] = useState('');
+  const [showManualFolderInput, setShowManualFolderInput] = useState(false);
+  const [manualFolderDraft, setManualFolderDraft] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef(input);
@@ -229,6 +264,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const handleComposerDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    e.stopPropagation();
     setIsDraggingFiles(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       const allFiles = Array.from(e.dataTransfer.files);
@@ -250,15 +286,33 @@ export const Composer: React.FC<ComposerProps> = ({
     onSend();
   };
 
-  const canSend = Boolean(input.trim() || pendingImages.length > 0);
+  const canSend = Boolean(
+    (input.trim() || pendingImages.length > 0 || attachedSourceIds.length > 0) &&
+      !uploadingKnowledge &&
+      !uploadingImages
+  );
+
+  const CORE_MODE_IDS = new Set(['auto', 'general', 'coding', 'research', 'tutor']);
+  const activeCustomPersona =
+    !CORE_MODE_IDS.has(selectedAssistant)
+      ? personas.find((p) => p.id === selectedAssistant) || null
+      : null;
+  const activeModeName = agentMode
+    ? 'Agent'
+    : assistants.find((a) => a.id === selectedAssistant && CORE_MODE_IDS.has(a.id))?.name || 'Auto';
+
+  const showAgentChip = agentMode && composerMode !== 'task';
 
   const showBadges =
     attachedSourceIds.length > 0 ||
     searchAllDocs ||
+    webSearch ||
     deepThink ||
-    agentMode ||
+    showAgentChip ||
     deepResearch ||
     escalate ||
+    incognito ||
+    Boolean(activeCustomPersona) ||
     uploadingKnowledge ||
     uploadingImages ||
     isListening ||
@@ -271,25 +325,46 @@ export const Composer: React.FC<ComposerProps> = ({
       )
     : knowledgeSources;
 
-  const filteredPickerModels = modelPickerQuery.trim()
-    ? (models || []).filter(
-        (m) =>
-          m.id.toLowerCase().includes(modelPickerQuery.trim().toLowerCase()) ||
-          m.owned_by.toLowerCase().includes(modelPickerQuery.trim().toLowerCase())
+  const normalizedFolders = React.useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const candidates = [workspaceDir, ...recentWorkspaceFolders];
+    for (const raw of candidates) {
+      const trimmed = (raw || '').trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push(trimmed);
+    }
+    return list;
+  }, [workspaceDir, recentWorkspaceFolders]);
+
+  const folderQ = folderQuery.trim().toLowerCase();
+  const filteredFolders = folderQ
+    ? normalizedFolders.filter(
+        (f) =>
+          f.toLowerCase().includes(folderQ) ||
+          getFolderBasename(f).toLowerCase().includes(folderQ)
       )
-    : models || [];
+    : normalizedFolders;
+  const activeFolderLabel = getFolderBasename(workspaceDir);
 
   const activeModelLabel =
     !selectedModelId || selectedModelId === 'auto' ? 'Auto' : selectedModelId;
 
   return (
-    <div className={centered ? 'w-full px-3 sm:px-6' : 'px-3 sm:px-6 pt-2 opensolen-composer-safe'}>
+    <div className={centered ? 'w-full' : 'px-3 sm:px-6 pt-1 opensolen-composer-safe'}>
       <div className="opensolen-prose-column">
         <div
           onDragOver={handleComposerDragOver}
           onDragLeave={handleComposerDragLeave}
           onDrop={handleComposerDrop}
-          className={`composer-shell relative rounded-2xl border shadow-sm ${
+          className={`composer-shell relative rounded-2xl border ${
+            isDark
+              ? 'shadow-[0_8px_30px_rgba(0,0,0,0.24)]'
+              : 'shadow-[0_6px_24px_rgba(24,23,21,0.08)]'
+          } ${
             isDraggingFiles
               ? 'border-[var(--accent-fill)] ring-2 ring-[var(--focus-ring)]'
               : ''
@@ -331,6 +406,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
               {uploadingKnowledge && (
                 <div
+                  data-testid="composer-file-reading-chip"
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
                     isDark
                       ? 'bg-sky-500/10 border-sky-500/30 text-sky-300'
@@ -338,7 +414,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   }`}
                 >
                   <Loader2 className="w-3 h-3 animate-spin" />
-                  <span>Indexing document...</span>
+                  <span>Reading…</span>
                 </div>
               )}
 
@@ -370,8 +446,34 @@ export const Composer: React.FC<ComposerProps> = ({
                 </div>
               )}
 
-              {agentMode && (
+              {incognito && (
                 <div
+                  data-testid="composer-incognito-chip"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
+                    isDark
+                      ? 'bg-zinc-500/15 border-zinc-400/35 text-zinc-200'
+                      : 'bg-slate-100 border-slate-300 text-slate-800'
+                  }`}
+                  title={incognitoLocked ? 'Incognito chat (locked after first message)' : 'Incognito: zero memory reads or writes'}
+                >
+                  <EyeOff className="w-3 h-3" />
+                  <span>Incognito</span>
+                  {onToggleIncognito && !incognitoLocked && (
+                    <button
+                      type="button"
+                      onClick={onToggleIncognito}
+                      className="ms-0.5 opacity-60 hover:opacity-100"
+                      aria-label="Disable Incognito Mode"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {showAgentChip && (
+                <div
+                  data-testid="composer-agent-chip"
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
                     isDark
                       ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'
@@ -389,6 +491,31 @@ export const Composer: React.FC<ComposerProps> = ({
                   >
                     <X className="w-3 h-3" />
                   </button>
+                </div>
+              )}
+
+              {webSearch && (
+                <div
+                  data-testid="composer-web-search-chip"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
+                    isDark
+                      ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'
+                      : 'bg-sky-50 border-sky-200 text-sky-700'
+                  }`}
+                  title="Force Web Search: always runs live web search for this turn"
+                >
+                  <Globe className="w-3 h-3" />
+                  <span>Web Search</span>
+                  {onToggleWebSearch && (
+                    <button
+                      type="button"
+                      onClick={onToggleWebSearch}
+                      className="ms-0.5 opacity-60 hover:opacity-100"
+                      aria-label="Disable Web Search"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -459,6 +586,28 @@ export const Composer: React.FC<ComposerProps> = ({
                 </div>
               )}
 
+              {activeCustomPersona && (
+                <div
+                  data-testid="active-persona-chip"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
+                    isDark
+                      ? 'bg-indigo-500/15 border-indigo-500/35 text-indigo-300'
+                      : 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                  }`}
+                >
+                  <UserCheck className="w-3 h-3" />
+                  <span>Persona: {activeCustomPersona.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => onSelectAssistant('auto')}
+                    className="ms-0.5 opacity-60 hover:opacity-100"
+                    aria-label={`Clear persona ${activeCustomPersona.name}`}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+
               {searchAllDocs && (
                 <div
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
@@ -488,46 +637,42 @@ export const Composer: React.FC<ComposerProps> = ({
                 return (
                   <div
                     key={sid}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border ${
+                    data-testid="composer-pending-file-chip"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs border ${
                       isDark
-                        ? 'bg-indigo-500/10 border-indigo-500/25 text-indigo-200'
-                        : 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                        ? 'bg-white/[0.05] border-white/[0.12] text-zinc-100'
+                        : 'bg-slate-100/90 border-slate-200 text-slate-800'
                     }`}
                   >
-                    <FileText className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                    <span className="font-medium max-w-[160px] truncate" title={label}>
+                    <FileText className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                    <span className="font-medium max-w-[180px] truncate" title={label}>
                       {label}
                     </span>
-                    {doc && (
-                      <span
-                        className={`inline-flex items-center gap-0.5 text-[10px] px-1 py-0.2 rounded ${
-                          isPermanent
-                            ? isDark
-                              ? 'bg-emerald-500/15 text-emerald-300'
-                              : 'bg-emerald-100 text-emerald-700'
-                            : isDark
-                            ? 'bg-amber-500/15 text-amber-300'
-                            : 'bg-amber-100 text-amber-700'
-                        }`}
-                        title={
-                          isPermanent
-                            ? 'Permanent document'
-                            : `Auto-cleans after ${ttlDays}d idle`
-                        }
-                      >
-                        {isPermanent ? (
-                          <ShieldCheck className="w-2.5 h-2.5" />
-                        ) : (
-                          <Clock className="w-2.5 h-2.5" />
-                        )}
-                        <span>{isPermanent ? 'Permanent' : `${ttlDays}d`}</span>
-                      </span>
-                    )}
+                    <span
+                      className={`inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full ${
+                        isDark
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'bg-emerald-100 text-emerald-700'
+                      }`}
+                      title={
+                        isPermanent
+                          ? 'Ready · Permanent document'
+                          : `Ready · Auto-cleans after ${ttlDays}d idle`
+                      }
+                    >
+                      {isPermanent ? (
+                        <ShieldCheck className="w-2.5 h-2.5" />
+                      ) : (
+                        <Check className="w-2.5 h-2.5" />
+                      )}
+                      <span>Ready</span>
+                    </span>
                     <button
                       type="button"
                       onClick={() => onToggleAttachSource(sid)}
                       className="ms-0.5 opacity-60 hover:opacity-100"
-                      aria-label={`Detach ${label}`}
+                      aria-label={`Remove ${label} from draft`}
+                      title="Remove from draft"
                     >
                       <X className="w-3 h-3" />
                     </button>
@@ -658,7 +803,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 handleSendClick();
               }
             }}
-            placeholder={`Message ${BRAND.display_name}... (type / for personas, paste an image, or drop a PDF)`}
+            placeholder={composerMode === 'task' ? 'Describe a task' : 'Ask OpenSolen'}
             className="composer-textarea w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-base sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] max-h-[180px]"
           />
 
@@ -667,7 +812,7 @@ export const Composer: React.FC<ComposerProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".pdf,.txt,.md"
+                accept=".pdf,.txt,.md,.docx,.csv,.json,.py,.ts,.tsx,.js,.jsx,.yaml,.yml,.toml"
                 multiple
                 aria-label="Upload document files"
                 tabIndex={-1}
@@ -848,6 +993,70 @@ export const Composer: React.FC<ComposerProps> = ({
                           </span>
                         </button>
 
+                        {onToggleIncognito && (
+                          <button
+                            type="button"
+                            data-testid="composer-incognito-option"
+                            disabled={incognitoLocked}
+                            aria-pressed={incognito}
+                            onClick={() => {
+                              if (!incognitoLocked) {
+                                onToggleIncognito();
+                              }
+                            }}
+                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-start transition-colors disabled:opacity-55 disabled:cursor-not-allowed ${
+                              incognito
+                                ? isDark
+                                  ? 'bg-zinc-500/20 text-zinc-100'
+                                  : 'bg-slate-200 text-slate-900'
+                                : isDark
+                                ? 'hover:bg-white/[0.06] text-zinc-200'
+                                : 'hover:bg-slate-100 text-slate-800'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0">
+                              <span
+                                className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                                  incognito
+                                    ? isDark
+                                      ? 'bg-zinc-500/25 text-zinc-100'
+                                      : 'bg-slate-300 text-slate-900'
+                                    : isDark
+                                    ? 'bg-white/[0.05] text-zinc-400'
+                                    : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                <EyeOff className="w-3.5 h-3.5" />
+                              </span>
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium">
+                                  Incognito (No Memory)
+                                </span>
+                                <span
+                                  className={`block text-[10px] ${
+                                    isDark ? 'text-zinc-500' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {incognitoLocked
+                                    ? 'Locked after first message'
+                                    : 'Zero memory reads or writes for this chat'}
+                                </span>
+                              </span>
+                            </span>
+                            <span
+                              className={`w-4 h-4 rounded-md flex items-center justify-center border shrink-0 ${
+                                incognito
+                                  ? 'bg-zinc-600 border-zinc-400 text-white'
+                                  : isDark
+                                  ? 'border-white/20'
+                                  : 'border-slate-300'
+                              }`}
+                            >
+                              {incognito && <Check className="w-3 h-3" />}
+                            </span>
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           onClick={onToggleAgentMode}
@@ -898,6 +1107,61 @@ export const Composer: React.FC<ComposerProps> = ({
                             {agentMode && <Check className="w-3 h-3" />}
                           </span>
                         </button>
+
+                        {onToggleWebSearch && (
+                          <button
+                            type="button"
+                            data-testid="composer-force-web-search-option"
+                            onClick={onToggleWebSearch}
+                            aria-pressed={webSearch}
+                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-start transition-colors ${
+                              webSearch
+                                ? isDark
+                                  ? 'bg-sky-500/15 text-sky-200'
+                                  : 'bg-sky-50 text-sky-800'
+                                : isDark
+                                ? 'hover:bg-white/[0.06] text-zinc-200'
+                                : 'hover:bg-slate-100 text-slate-800'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0">
+                              <span
+                                className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                                  webSearch
+                                    ? isDark
+                                      ? 'bg-sky-500/20 text-sky-300'
+                                      : 'bg-sky-100 text-sky-700'
+                                    : isDark
+                                    ? 'bg-white/[0.05] text-zinc-400'
+                                    : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                <Globe className="w-3.5 h-3.5" />
+                              </span>
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium">Force Web Search</span>
+                                <span
+                                  className={`block text-[10px] ${
+                                    isDark ? 'text-zinc-500' : 'text-slate-500'
+                                  }`}
+                                >
+                                  Always search the web (auto-search is on by default)
+                                </span>
+                              </span>
+                            </span>
+                            <span
+                              className={`w-4 h-4 rounded-md flex items-center justify-center border shrink-0 ${
+                                webSearch
+                                  ? 'bg-sky-500 border-sky-400 text-white'
+                                  : isDark
+                                  ? 'border-white/20'
+                                  : 'border-slate-300'
+                              }`}
+                            >
+                              {webSearch && <Check className="w-3 h-3" />}
+                            </span>
+                          </button>
+                        )}
 
                         {onToggleDeepResearch && (
                           <button
@@ -1003,6 +1267,69 @@ export const Composer: React.FC<ComposerProps> = ({
                           </span>
                         </button>
                       </div>
+
+                      {/* Personas Picker Section inside '+' menu */}
+                      {personas.length > 0 && (
+                        <div
+                          className={`mt-2 pt-2 border-t ${
+                            isDark ? 'border-white/[0.07]' : 'border-slate-200/80'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between px-2 mb-1.5">
+                            <span
+                              className={`text-[10px] font-semibold uppercase tracking-wider ${
+                                isDark ? 'text-zinc-500' : 'text-slate-400'
+                              }`}
+                            >
+                              Persona
+                            </span>
+                            {onOpenPersonasSettings && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDocsMenuOpen(false);
+                                  onOpenPersonasSettings();
+                                }}
+                                className={`text-[10px] font-medium transition-colors ${
+                                  isDark
+                                    ? 'text-indigo-400 hover:text-indigo-300'
+                                    : 'text-indigo-600 hover:text-indigo-700'
+                                }`}
+                              >
+                                Manage
+                              </button>
+                            )}
+                          </div>
+                          <div className="max-h-36 overflow-y-auto opensolen-scrollbar space-y-0.5">
+                            {personas.map((persona) => {
+                              const active = persona.id === selectedAssistant;
+                              return (
+                                <button
+                                  key={persona.id}
+                                  type="button"
+                                  onClick={() => {
+                                    onSelectAssistant(persona.id);
+                                    setDocsMenuOpen(false);
+                                  }}
+                                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-start transition-colors ${
+                                    active
+                                      ? 'bg-[var(--accent-tint)] text-[var(--accent-text)]'
+                                      : isDark
+                                      ? 'hover:bg-white/[0.05] text-zinc-300'
+                                      : 'hover:bg-slate-100 text-slate-700'
+                                  }`}
+                                >
+                                  <span className="flex items-center gap-2 min-w-0">
+                                    <UserCheck className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                                    <span className="text-xs font-medium truncate">{persona.name}</span>
+                                  </span>
+                                  {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
 
                       {/* Indexed Files Picker Section */}
                       <div
@@ -1115,150 +1442,253 @@ export const Composer: React.FC<ComposerProps> = ({
                 </PopoverPortal>
               </PopoverRoot>
 
-              {/* Persona / Mode Selector (Base UI Menu) */}
+              {/* Single Clean Mode Selector Pill (Auto / Agent / Coding / Research / Tutor / General) */}
               <MenuRoot
                 modal={false}
-                open={personaMenuOpen}
-                onOpenChange={setPersonaMenuOpen}
+                open={modeMenuOpen}
+                onOpenChange={setModeMenuOpen}
               >
                 <MenuTrigger
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-all ${
-                    selectedAssistant !== 'auto'
+                  data-testid="composer-mode-pill"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-all ${
+                    agentMode || (CORE_MODE_IDS.has(selectedAssistant) && selectedAssistant !== 'auto')
                       ? 'bg-[var(--accent-tint)] border-[var(--accent-fill)] text-[var(--accent-text)]'
                       : 'bg-transparent border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
                   }`}
-                  title="Mode: Auto adapts per turn, or pin a specific persona"
+                  title="Mode: Auto adapts per turn, or pick Agent, Coding, Research, or Tutor"
+                  aria-label={`Mode selector: ${activeModeName}`}
                 >
-                  <UserCheck className="w-3.5 h-3.5" />
-                  <span>
-                    {(personas.find((p) => p.id === selectedAssistant) ||
-                      assistants.find((a) => a.id === selectedAssistant))?.name || 'Auto'}
-                  </span>
-                  <ChevronDown className="w-3 h-3 text-[var(--text-muted)]" />
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                  <span>Mode: {activeModeName}</span>
+                  <ChevronDown className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
                 </MenuTrigger>
 
                 <MenuPortal>
                   <MenuPositioner side="top" align="start">
                     <MenuPopup className="w-64 max-h-72 overflow-y-auto opensolen-scrollbar">
-                      {(personas.length > 0 ? personas : assistants).map((persona) => {
-                        const active = persona.id === selectedAssistant;
-                        return (
-                          <MenuItem
-                            key={persona.id}
-                            onClick={() => {
-                              onSelectAssistant(persona.id);
-                              setPersonaMenuOpen(false);
-                            }}
-                            className={`flex-col items-stretch gap-0.5 ${
-                              active ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]' : ''
-                            }`}
-                          >
-                            <div className="flex items-center justify-between">
-                              <span className="text-xs font-medium">{persona.name}</span>
-                              {active && <Check className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
-                            </div>
-                            <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
-                              {persona.description}
-                            </p>
-                          </MenuItem>
-                        );
-                      })}
-                      {onOpenPersonasSettings && (
-                        <MenuItem
-                          onClick={() => {
-                            setPersonaMenuOpen(false);
-                            onOpenPersonasSettings();
-                          }}
-                          className="border-t border-[var(--border-subtle)] mt-1 pt-1.5 text-[var(--accent-text)] font-medium"
-                        >
-                          Manage Personas in Settings…
-                        </MenuItem>
-                      )}
+                      {assistants
+                        .filter((a) => CORE_MODE_IDS.has(a.id))
+                        .map((modeItem) => {
+                          const active = !agentMode && modeItem.id === selectedAssistant;
+                          return (
+                            <MenuItem
+                              key={modeItem.id}
+                              onClick={() => {
+                                if (agentMode) onToggleAgentMode();
+                                onSelectAssistant(modeItem.id);
+                                setModeMenuOpen(false);
+                              }}
+                              className={`flex-col items-stretch gap-0.5 ${
+                                active ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]' : ''
+                              }`}
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-medium">{modeItem.name}</span>
+                                {active && <Check className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
+                              </div>
+                              <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
+                                {modeItem.description}
+                              </p>
+                            </MenuItem>
+                          );
+                        })}
+                      <MenuItem
+                        onClick={() => {
+                          if (!agentMode) onToggleAgentMode();
+                          setModeMenuOpen(false);
+                        }}
+                        className={`flex-col items-stretch gap-0.5 border-t border-[var(--border-subtle)] mt-1 pt-1.5 ${
+                          agentMode ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]' : ''
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-medium">Agent</span>
+                          {agentMode && <Check className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
+                        </div>
+                        <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
+                          Autonomous multi-step plan with tools (up to 25 rounds).
+                        </p>
+                      </MenuItem>
                     </MenuPopup>
                   </MenuPositioner>
                 </MenuPortal>
               </MenuRoot>
 
-              {/* Web Search / Deep Research Pill Toggle */}
-              {onToggleDeepResearch && (
-                <button
-                  type="button"
-                  onClick={onToggleDeepResearch}
-                  aria-pressed={deepResearch}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${
-                    deepResearch
-                      ? 'bg-[var(--accent-tint)] border-[var(--accent-fill)] text-[var(--accent-text)]'
-                      : 'bg-transparent border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
-                  }`}
-                  title="Toggle Web Search / Deep Research"
-                >
-                  <Search className="w-3.5 h-3.5" />
-                  <span>Web Search</span>
-                </button>
-              )}
-
-              {/* Searchable Model Selector Pill */}
-              {models && models.length > 0 && onSelectModel && (
+              {/* Task Mode Workspace Folder Picker Pill */}
+              {composerMode === 'task' && (
                 <PopoverRoot
                   modal={false}
-                  open={modelPickerOpen}
+                  open={folderMenuOpen}
                   onOpenChange={(next) => {
-                    setModelPickerOpen(next);
-                    if (!next) setModelPickerQuery('');
+                    setFolderMenuOpen(next);
+                    if (!next) {
+                      setFolderQuery('');
+                      setShowManualFolderInput(false);
+                    }
                   }}
                 >
                   <PopoverTrigger
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium border border-[var(--border-subtle)] bg-transparent hover:bg-[var(--bg-l3)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors max-w-[160px]"
-                    title={`Model: ${activeModelLabel}`}
-                    aria-label={`Composer model selector: ${activeModelLabel}`}
+                    data-testid="composer-folder-picker"
+                    disabled={savingWorkspaceFolder}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors bg-[var(--accent-tint)] border-[var(--accent-fill)] text-[var(--accent-text)] hover:brightness-105 max-w-[190px]"
+                    title={workspaceDir ? `Active workspace folder: ${workspaceDir}` : 'Select workspace folder'}
+                    aria-label={`Folder: ${activeFolderLabel}`}
                   >
-                    <Sparkles className="w-3 h-3 text-[var(--accent-text)] shrink-0" />
-                    <span className="truncate">{activeModelLabel}</span>
-                    <ChevronDown className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
+                    {savingWorkspaceFolder ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">{activeFolderLabel}</span>
+                    <ChevronDown className="w-3 h-3 opacity-75 shrink-0" />
                   </PopoverTrigger>
+
                   <PopoverPortal>
                     <PopoverPositioner side="top" align="start">
-                      <PopoverPopup className="w-72 p-1.5 space-y-1.5">
-                        <div className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l3)] text-xs">
+                      <PopoverPopup className="w-80 p-2 space-y-2">
+                        <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l3)] text-xs text-[var(--text-primary)]">
                           <Search className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
                           <input
                             type="text"
-                            value={modelPickerQuery}
-                            onChange={(e) => setModelPickerQuery(e.target.value)}
-                            placeholder="Filter models..."
-                            className="w-full bg-transparent outline-none text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                            value={folderQuery}
+                            onChange={(e) => setFolderQuery(e.target.value)}
+                            placeholder="Search folders"
+                            aria-label="Search folders"
+                            className="w-full bg-transparent outline-none text-xs placeholder:text-[var(--text-muted)]"
                           />
                         </div>
-                        <div className="max-h-48 overflow-y-auto opensolen-scrollbar space-y-0.5">
-                          {filteredPickerModels.map((m) => {
-                            const isSelected = m.id === (selectedModelId || 'auto');
-                            return (
+
+                        <div className="max-h-52 overflow-y-auto opensolen-scrollbar space-y-0.5">
+                          {filteredFolders.length === 0 ? (
+                            <div className="px-2.5 py-3 text-center text-[11px] text-[var(--text-muted)]">
+                              No matching folders.
+                            </div>
+                          ) : (
+                            filteredFolders.map((folderPath) => {
+                              const isActive =
+                                workspaceDir.trim().toLowerCase() === folderPath.trim().toLowerCase();
+                              const name = getFolderBasename(folderPath);
+                              return (
+                                <button
+                                  key={folderPath}
+                                  type="button"
+                                  onClick={() => {
+                                    setFolderMenuOpen(false);
+                                    void onSelectWorkspaceFolder?.(folderPath);
+                                  }}
+                                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-start transition-colors ${
+                                    isActive
+                                      ? 'bg-[var(--accent-tint)] text-[var(--accent-text)]'
+                                      : 'hover:bg-[var(--bg-l3)] text-[var(--text-primary)]'
+                                  }`}
+                                >
+                                  <span className="flex items-center gap-2 min-w-0">
+                                    <FolderOpen className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                                    <span className="min-w-0">
+                                      <span className="block text-xs font-medium truncate">{name}</span>
+                                      <span className="block text-[10px] text-[var(--text-secondary)] truncate" title={folderPath}>
+                                        {folderPath}
+                                      </span>
+                                    </span>
+                                  </span>
+                                  {isActive && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        <div className="pt-1.5 border-t border-[var(--border-subtle)]">
+                          {showManualFolderInput ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                const next = manualFolderDraft.trim();
+                                if (!next) return;
+                                setFolderMenuOpen(false);
+                                setShowManualFolderInput(false);
+                                setManualFolderDraft('');
+                                void onSelectWorkspaceFolder?.(next);
+                              }}
+                              className="flex items-center gap-1.5"
+                            >
+                              <input
+                                type="text"
+                                value={manualFolderDraft}
+                                onChange={(e) => setManualFolderDraft(e.target.value)}
+                                placeholder="D:\Projects\MyFolder"
+                                aria-label="Workspace folder path"
+                                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l3)] text-xs text-[var(--text-primary)] outline-none focus:border-[var(--focus-ring)]"
+                              />
                               <button
-                                key={m.id}
-                                type="button"
-                                onClick={() => {
-                                  onSelectModel(m.id);
-                                  setModelPickerOpen(false);
-                                  setModelPickerQuery('');
-                                }}
-                                className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-start text-xs transition-colors ${
-                                  isSelected
-                                    ? 'bg-[var(--accent-tint)] text-[var(--accent-text)] font-medium'
-                                    : 'text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
-                                }`}
+                                type="submit"
+                                disabled={!manualFolderDraft.trim()}
+                                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--accent-fill)] text-[var(--accent-fill-text)] disabled:opacity-40"
                               >
-                                <span className="truncate font-mono-ids">
-                                  {m.id === 'auto' ? 'Auto Router' : m.id}
-                                </span>
-                                {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                Set
                               </button>
-                            );
-                          })}
+                            </form>
+                          ) : (
+                            <button
+                              type="button"
+                              data-testid="add-new-folder-btn"
+                              onClick={async () => {
+                                if (onPickNativeWorkspaceFolder) {
+                                  const handledNatively = await onPickNativeWorkspaceFolder();
+                                  if (handledNatively) {
+                                    setFolderMenuOpen(false);
+                                    return;
+                                  }
+                                }
+                                setManualFolderDraft(workspaceDir || '');
+                                setShowManualFolderInput(true);
+                              }}
+                              className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-medium text-[var(--accent-text)] hover:bg-[var(--bg-l3)] transition-colors"
+                            >
+                              <Plus className="w-3.5 h-3.5 shrink-0" />
+                              <span>Add new folder</span>
+                            </button>
+                          )}
                         </div>
                       </PopoverPopup>
                     </PopoverPositioner>
                   </PopoverPortal>
                 </PopoverRoot>
+              )}
+
+              {/* Subtle in-chat Chat | Task switcher when inside an active thread */}
+              {!centered && onChangeComposerMode && (
+                <div
+                  role="group"
+                  aria-label="Switch between Chat and Task mode"
+                  data-testid="in-chat-task-toggle"
+                  className="inline-flex items-center p-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-l1)] text-[11px]"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={composerMode === 'chat'}
+                    onClick={() => onChangeComposerMode('chat')}
+                    className={`px-2 py-0.5 rounded-full font-medium transition-colors ${
+                      composerMode === 'chat'
+                        ? 'bg-[var(--bg-l3)] text-[var(--text-primary)] shadow-sm'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    Chat
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={composerMode === 'task'}
+                    onClick={() => onChangeComposerMode('task')}
+                    className={`px-2 py-0.5 rounded-full font-medium transition-colors ${
+                      composerMode === 'task'
+                        ? 'bg-[var(--accent-tint)] text-[var(--accent-text)] shadow-sm'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    Task
+                  </button>
+                </div>
               )}
             </div>
 
@@ -1268,12 +1698,12 @@ export const Composer: React.FC<ComposerProps> = ({
                 type="button"
                 disabled={!voiceSupported || isGenerating}
                 onClick={toggleListening}
-                className={`flex items-center justify-center w-9 h-9 rounded-xl border transition-all ${
+                className={`flex items-center justify-center w-8 h-8 rounded-xl border transition-all ${
                   isListening
                     ? 'bg-[var(--accent-tint)] border-[var(--danger)] text-[var(--danger)] animate-pulse'
                     : !voiceSupported
-                    ? 'bg-[var(--bg-l1)] border-[var(--border-subtle)] text-[var(--text-muted)] opacity-50 cursor-not-allowed'
-                    : 'bg-[var(--bg-l1)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
+                    ? 'bg-transparent border-transparent text-[var(--text-muted)] opacity-50 cursor-not-allowed'
+                    : 'bg-transparent border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
                 }`}
                 aria-label={isListening ? 'Stop voice dictation' : 'Start voice dictation'}
                 aria-pressed={isListening}
@@ -1296,7 +1726,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 <button
                   type="button"
                   onClick={onStop}
-                  className="flex items-center justify-center w-11 h-11 sm:w-9 sm:h-9 rounded-xl bg-[var(--accent-tint)] border border-[var(--danger)] text-[var(--danger)] hover:brightness-110 transition-all"
+                  className="flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl bg-[var(--accent-tint)] border border-[var(--danger)] text-[var(--danger)] hover:brightness-110 transition-all"
                   aria-label="Stop generating"
                   title="Stop generating"
                 >
@@ -1307,14 +1737,14 @@ export const Composer: React.FC<ComposerProps> = ({
                   type="button"
                   onClick={handleSendClick}
                   disabled={!canSend}
-                  className={`flex items-center justify-center w-11 h-11 sm:w-9 sm:h-9 rounded-xl transition-all ${
+                  className={`flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl transition-all ${
                     canSend
-                      ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 active:scale-95'
+                      ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 active:scale-95 shadow-sm'
                       : 'bg-[var(--bg-l3)] text-[var(--text-muted)] cursor-not-allowed'
                   }`}
                   aria-label="Send message"
                 >
-                  <Send className="w-4 h-4 rtl:-scale-x-100" />
+                  <Send className="w-3.5 h-3.5 rtl:-scale-x-100" />
                 </button>
               )}
             </div>

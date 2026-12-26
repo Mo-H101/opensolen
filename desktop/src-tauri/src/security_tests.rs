@@ -114,11 +114,22 @@ fn capabilities_bind_strictly_to_main_with_least_privilege() {
             "allow-get-desktop-bootstrap",
             "allow-get-startup-status",
             "allow-retry-services",
+            "allow-restart-services",
             "allow-open-logs-folder",
             "allow-set-window-theme",
             "allow-set-desktop-active-work",
             "allow-export-pdf-from-html",
             "allow-get-update-capabilities",
+            "allow-open-external-url",
+            "allow-open-exported-file",
+            "allow-pick-workspace-folder",
+            "allow-open-embedded-browser",
+            "allow-set-embedded-browser-bounds",
+            "allow-set-embedded-browser-visible",
+            "allow-embedded-browser-navigate",
+            "allow-embedded-browser-nav-action",
+            "allow-close-embedded-browser",
+            "allow-get-embedded-browser-cdp-info",
         ] {
             assert!(
                 perms.contains(&required_perm),
@@ -192,11 +203,22 @@ fn build_rs_registers_app_manifest_commands_for_tauri_acl() {
         "get_desktop_bootstrap",
         "get_startup_status",
         "retry_services",
+        "restart_services",
         "open_logs_folder",
         "set_window_theme",
         "set_desktop_active_work",
         "export_pdf_from_html",
         "get_update_capabilities",
+        "open_external_url",
+        "open_exported_file",
+        "pick_workspace_folder",
+        "open_embedded_browser",
+        "set_embedded_browser_bounds",
+        "set_embedded_browser_visible",
+        "embedded_browser_navigate",
+        "embedded_browser_nav_action",
+        "close_embedded_browser",
+        "get_embedded_browser_cdp_info",
     ] {
         let quoted = format!("\"{cmd}\"");
         assert!(
@@ -207,9 +229,9 @@ fn build_rs_registers_app_manifest_commands_for_tauri_acl() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn remote_url_pattern_matches_loopback_and_rejects_external_origins() {
     use std::str::FromStr;
-    #[allow(deprecated)]
     use tauri::utils::acl::RemoteUrlPattern;
     use tauri::Url;
 
@@ -446,4 +468,423 @@ fn nsis_english_lang_file_defines_create_desktop_and_delete_app_data() {
         raw.contains("LangString deleteAppData ${LANG_ENGLISH}"),
         "English.nsh must define deleteAppData for the opt-in uninstall checkbox"
     );
+}
+
+#[test]
+fn open_external_url_allows_http_https_and_rejects_unsafe_schemes() {
+    assert!(crate::validate_external_url("https://example.com/docs").is_ok());
+    assert!(crate::validate_external_url("http://example.com/path?a=1").is_ok());
+    assert!(crate::validate_external_url("file:///C:/Windows/win.ini").is_err());
+    assert!(crate::validate_external_url("javascript:alert(1)").is_err());
+    assert!(crate::validate_external_url("cmd:calc.exe").is_err());
+    assert!(crate::validate_external_url("").is_err());
+    assert!(crate::validate_main_window_caller("main", "open_external_url").is_ok());
+    assert!(crate::validate_main_window_caller("popup", "open_external_url").is_err());
+}
+
+#[test]
+fn open_exported_file_rejects_unlisted_paths_and_allows_registered_pdf() {
+    let allowlist = crate::ExportedFileAllowlist::new();
+    let temp_dir = std::env::temp_dir();
+    let test_pdf = temp_dir.join(format!("opensolen-test-export-{}.pdf", std::process::id()));
+    fs::write(&test_pdf, b"%PDF-1.4\n%test\n").expect("write temp test pdf");
+
+    // Must reject before registration
+    let rejected = allowlist.validate_exported_file(&test_pdf.to_string_lossy());
+    assert!(rejected.is_err(), "Unregistered file path must be rejected");
+
+    // Must allow after registration
+    allowlist
+        .register_exported_file(&test_pdf)
+        .expect("register temp test pdf");
+    let accepted = allowlist.validate_exported_file(&test_pdf.to_string_lossy());
+    assert!(accepted.is_ok(), "Registered exported PDF must be allowed");
+
+    // Must reject non-exported extensions even if file exists
+    let test_exe = temp_dir.join(format!("opensolen-test-export-{}.exe", std::process::id()));
+    fs::write(&test_exe, b"MZ").expect("write temp exe");
+    assert!(allowlist.register_exported_file(&test_exe).is_err());
+    assert!(allowlist.validate_exported_file(&test_exe.to_string_lossy()).is_err());
+
+    let _ = fs::remove_file(&test_pdf);
+    let _ = fs::remove_file(&test_exe);
+}
+
+#[test]
+fn restart_services_enforces_main_window_and_trusted_origin() {
+    let loopback = format!("{}://127.0.0.1:8080/", "http");
+    let bundled = format!("{}://tauri.localhost/", "http");
+    let untrusted = format!("{}://evil.example/", "https");
+
+    assert!(crate::validate_restart_services_caller("main", Some(&loopback), 8080).is_ok());
+    assert!(crate::validate_restart_services_caller("main", Some(&bundled), 8080).is_ok());
+    assert!(crate::validate_restart_services_caller("pdf-export", Some(&loopback), 8080).is_err());
+    assert!(crate::validate_restart_services_caller("main", Some(&untrusted), 8080).is_err());
+}
+
+#[test]
+fn main_window_disables_tauri_drag_drop_interception_for_html5_uploads() {
+    let conf_path = manifest_dir().join("tauri.conf.json");
+    let raw = fs::read_to_string(&conf_path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", conf_path.display()));
+    let json: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("Invalid JSON in tauri.conf.json: {e}"));
+    let windows = json
+        .get("app")
+        .and_then(|a| a.get("windows"))
+        .and_then(|w| w.as_array())
+        .expect("app.windows array must exist");
+    let main_win = windows
+        .iter()
+        .find(|w| w.get("label").and_then(|l| l.as_str()) == Some("main"))
+        .expect("main window must exist");
+    assert_eq!(
+        main_win.get("dragDropEnabled"),
+        Some(&Value::Bool(false)),
+        "main window must set dragDropEnabled: false so HTML5 drag-and-drop works in WebView2"
+    );
+    assert!(crate::validate_main_window_caller("main", "pick_workspace_folder").is_ok());
+    assert!(crate::validate_main_window_caller("popup", "pick_workspace_folder").is_err());
+}
+
+#[test]
+fn embedded_browser_validates_schemes_nav_actions_and_main_window_only() {
+    use crate::live_browser::{
+        validate_embedded_browser_caller, validate_embedded_browser_url, validate_nav_action,
+    };
+
+    // Allowed URL schemes
+    assert!(validate_embedded_browser_url("https://example.com/docs").is_ok());
+    assert!(validate_embedded_browser_url("http://example.com/path?x=1").is_ok());
+    assert!(validate_embedded_browser_url("about:blank").is_ok());
+
+    // Blocked URL schemes
+    assert!(validate_embedded_browser_url("file:///C:/Windows/win.ini").is_err());
+    assert!(validate_embedded_browser_url("javascript:alert(1)").is_err());
+    assert!(validate_embedded_browser_url("data:text/html,<script>alert(1)</script>").is_err());
+    assert!(validate_embedded_browser_url("cmd:calc.exe").is_err());
+    assert!(validate_embedded_browser_url("").is_err());
+
+    // Main window caller enforcement
+    for cmd in [
+        "open_embedded_browser",
+        "set_embedded_browser_bounds",
+        "set_embedded_browser_visible",
+        "embedded_browser_navigate",
+        "embedded_browser_nav_action",
+        "close_embedded_browser",
+        "get_embedded_browser_cdp_info",
+    ] {
+        assert!(validate_embedded_browser_caller("main", cmd).is_ok());
+        assert!(validate_embedded_browser_caller("live-browser", cmd).is_err());
+        assert!(validate_embedded_browser_caller("popup", cmd).is_err());
+    }
+
+    // Nav actions
+    assert_eq!(validate_nav_action("back").as_deref(), Ok("back"));
+    assert_eq!(validate_nav_action("forward").as_deref(), Ok("forward"));
+    assert_eq!(validate_nav_action("reload").as_deref(), Ok("reload"));
+    assert!(validate_nav_action("eval").is_err());
+}
+
+#[test]
+fn embedded_browser_clamps_non_zero_minimum_bounds() {
+    use crate::live_browser::{sanitize_bounds, MIN_BROWSER_HEIGHT, MIN_BROWSER_WIDTH};
+
+    let (pos0, size0) = sanitize_bounds(0.0, 0.0, 0.0, 0.0);
+    assert_eq!(pos0.x, 0.0);
+    assert_eq!(pos0.y, 0.0);
+    assert_eq!(size0.width, MIN_BROWSER_WIDTH);
+    assert_eq!(size0.height, MIN_BROWSER_HEIGHT);
+
+    let (pos_neg, size_neg) = sanitize_bounds(-25.0, f64::NAN, -10.0, f64::INFINITY);
+    assert_eq!(pos_neg.x, 0.0);
+    assert_eq!(pos_neg.y, 0.0);
+    assert_eq!(size_neg.width, MIN_BROWSER_WIDTH);
+    assert_eq!(size_neg.height, MIN_BROWSER_HEIGHT);
+
+    let (pos_ok, size_ok) = sanitize_bounds(420.0, 96.0, 780.0, 640.0);
+    assert_eq!(pos_ok.x, 420.0);
+    assert_eq!(pos_ok.y, 96.0);
+    assert_eq!(size_ok.width, 780.0);
+    assert_eq!(size_ok.height, 640.0);
+}
+
+#[test]
+fn restart_services_rotates_ipc_token_cleanly_for_desktop_bootstrap_and_backend_env() {
+    let temp_root = std::env::temp_dir().join(format!(
+        "opensolen-restart-token-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&temp_root);
+    let supervisor = crate::services::ServiceSupervisor::new(temp_root.clone());
+
+    let before = supervisor.desktop_bootstrap();
+    assert_eq!(before.ipc_token.len(), 43);
+
+    let (rotated_ipc, rotated_router) = supervisor.rotate_ephemeral_tokens();
+    assert_eq!(rotated_ipc.len(), 43);
+    assert_eq!(rotated_router.len(), 43);
+    assert_ne!(rotated_ipc, before.ipc_token);
+    assert_ne!(rotated_ipc, rotated_router);
+
+    let after = supervisor.desktop_bootstrap();
+    assert_eq!(after.ipc_token, rotated_ipc);
+    assert_ne!(after.ipc_token, before.ipc_token);
+
+    // prepare_startup_specs() must rotate to a fresh non-empty ipc_token matching both
+    // desktop_bootstrap() and OPENSOLEN_IPC_TOKEN in the spawned backend's env.
+    let specs = supervisor.prepare_startup_specs();
+    let bootstrap_after_prep = supervisor.desktop_bootstrap();
+    assert_eq!(bootstrap_after_prep.ipc_token.len(), 43);
+    assert_ne!(bootstrap_after_prep.ipc_token, rotated_ipc);
+
+    let backend_spec = specs
+        .iter()
+        .find(|s| s.kind == crate::services::ServiceKind::Backend)
+        .expect("backend spec must exist");
+    let injected_ipc = backend_spec
+        .env
+        .iter()
+        .find(|(k, _)| k == "OPENSOLEN_IPC_TOKEN")
+        .map(|(_, v)| v.as_str())
+        .expect("OPENSOLEN_IPC_TOKEN must be injected into backend env");
+    assert_eq!(injected_ipc, bootstrap_after_prep.ipc_token);
+
+    // wait_for_port_free must return false while bound and true immediately after release.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral test port");
+    let port = listener.local_addr().unwrap().port();
+    assert!(
+        !crate::services::wait_for_port_free(
+            port,
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_millis(30),
+        ),
+        "wait_for_port_free must return false while port is still listening"
+    );
+    drop(listener);
+    assert!(
+        crate::services::wait_for_port_free(
+            port,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(25),
+        ),
+        "wait_for_port_free must return true once port is released"
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn embedded_browser_state_machine_reuses_child_across_close_and_reload_and_scales_dpi() {
+    use crate::live_browser::{
+        logical_to_physical_rect, EmbeddedBrowserState, LIVE_BROWSER_LABEL,
+    };
+    use tauri::{LogicalPosition, LogicalSize};
+
+    let state = EmbeddedBrowserState::new();
+    assert_eq!(state.active_label(), LIVE_BROWSER_LABEL);
+
+    // 1. Initial open allocates CDP port, sets bounds, and marks open + visible
+    let port1 = state.get_or_alloc_cdp_port().expect("alloc cdp port");
+    let gen1 = state.bump_session_gen();
+    state.record_bounds(420.0, 96.0, 780.0, 640.0);
+    state.record_opened(port1, "https://example.com".to_string());
+    assert!(state.is_session_gen_current(gen1));
+    assert!(state.is_open());
+    assert!(state.is_visible());
+    assert_eq!(state.last_bounds(), Some((420.0, 96.0, 780.0, 640.0)));
+
+    // 2. Close hides and navigates to about:blank while keeping label & CDP port reusable
+    state.record_closed();
+    assert!(
+        !state.is_session_gen_current(gen1),
+        "record_closed() must invalidate any in-flight open_embedded_browser generation"
+    );
+    assert!(!state.is_open());
+    assert!(!state.is_visible());
+    assert_eq!(state.active_label(), LIVE_BROWSER_LABEL);
+    assert_eq!(state.cdp_port(), Some(port1));
+
+    // 3. Reopen after close reuses the same label & CDP port cleanly with a fresh session_gen
+    let gen2 = state.bump_session_gen();
+    state.record_opened(port1, "https://duckduckgo.com".to_string());
+    assert!(state.is_session_gen_current(gen2));
+    assert!(state.is_open());
+    assert!(state.is_visible());
+
+    // 4. Ctrl+R reload hides without destroying child or breaking subsequent reopen
+    state.record_hidden_for_reload();
+    assert!(!state.is_session_gen_current(gen2));
+    assert!(!state.is_open());
+    assert!(!state.is_visible());
+    assert_eq!(state.active_label(), LIVE_BROWSER_LABEL);
+    assert_eq!(state.cdp_port(), Some(port1));
+
+    let gen3 = state.bump_session_gen();
+    state.record_opened(port1, "https://duckduckgo.com".to_string());
+    assert!(state.is_session_gen_current(gen3));
+    assert!(state.is_open());
+    assert!(state.is_visible());
+    assert_eq!(state.get_info().map(|i| i.cdp_port), Some(port1));
+
+    // 5. Hiding (visible = false) invalidates stale opens; showing does not
+    state.record_visible(true);
+    assert!(state.is_session_gen_current(gen3));
+    state.record_visible(false);
+    assert!(!state.is_session_gen_current(gen3));
+
+    // 6. Fallback label + CDP rotation produces unique label live-browser-1 when needed
+    let (next_label, next_port) = state.rotate_label_and_cdp_port().expect("rotate label");
+    assert_eq!(next_label, "live-browser-1");
+    assert!(next_port >= 1024);
+
+    // 7. DPI scaling conversion for Win32 ICoreWebView2Controller::SetBounds (100%, 125%, 150%)
+    let pos = LogicalPosition::new(400.0, 100.0);
+    let size = LogicalSize::new(600.0, 500.0);
+    assert_eq!(logical_to_physical_rect(pos, size, 1.0), (400, 100, 1000, 600));
+    assert_eq!(logical_to_physical_rect(pos, size, 1.25), (500, 125, 1250, 750));
+    assert_eq!(logical_to_physical_rect(pos, size, 1.5), (600, 150, 1500, 900));
+}
+
+/// Permanent Task Z multi-webview regression guard:
+/// Once `Window::add_child(...)` attaches `"live-browser"` to `"main"`, Tauri v2 no longer
+/// treats `"main"` as a single-webview `WebviewWindow`. Any `#[tauri::command]` taking
+/// `WebviewWindow` fails with `"current webview is not a WebviewWindow"`, and any runtime
+/// `.get_webview_window(...)` call silently returns `None`.
+#[test]
+fn no_webview_window_extractor_or_lookup_in_multi_webview_app() {
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let entries = fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", dir.display()));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn strip_test_modules_and_comments(src: &str) -> String {
+        let runtime_part = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let mut cleaned = String::with_capacity(runtime_part.len());
+        for line in runtime_part.lines() {
+            let code_only = line.split("//").next().unwrap_or("");
+            cleaned.push_str(code_only);
+            cleaned.push('\n');
+        }
+        cleaned
+    }
+
+    let src_dir = manifest_dir().join("src");
+    let mut rs_files = Vec::new();
+    collect_rs_files(&src_dir, &mut rs_files);
+    assert!(!rs_files.is_empty(), "Expected Rust source files under {}", src_dir.display());
+
+    let mut command_violations = Vec::new();
+    let mut lookup_violations = Vec::new();
+
+    for path in rs_files {
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if file_name == "security_tests.rs" || file_name.ends_with("_tests.rs") {
+            continue;
+        }
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
+        let cleaned = strip_test_modules_and_comments(&raw);
+        let rel = path
+            .strip_prefix(&src_dir)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+
+        // 1. Assert zero runtime `.get_webview_window(` calls.
+        for (idx, line) in cleaned.lines().enumerate() {
+            if line.contains(".get_webview_window(") {
+                lookup_violations.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
+            }
+        }
+
+        // 2. Assert zero `#[tauri::command]` functions take `WebviewWindow`.
+        let mut search_from = 0usize;
+        while let Some(pos) = cleaned[search_from..].find("#[tauri::command]") {
+            let abs_pos = search_from + pos;
+            let after_attr = &cleaned[abs_pos..];
+            let sig_end = after_attr.find('{').unwrap_or(after_attr.len());
+            let signature = &after_attr[..sig_end];
+            if signature.contains("WebviewWindow") {
+                let line_no = cleaned[..abs_pos].lines().count() + 1;
+                let compact_sig = signature.split_whitespace().collect::<Vec<_>>().join(" ");
+                command_violations.push(format!("{rel}:{line_no}: {compact_sig}"));
+            }
+            search_from = abs_pos + "#[tauri::command]".len();
+        }
+    }
+
+    assert!(
+        command_violations.is_empty(),
+        "Found #[tauri::command] taking WebviewWindow (must use tauri::Webview for multi-webview mode):\n{}",
+        command_violations.join("\n")
+    );
+    assert!(
+        lookup_violations.is_empty(),
+        "Found runtime .get_webview_window(...) lookup (must use .get_webview(...) or .get_window(...)):\n{}",
+        lookup_violations.join("\n")
+    );
+}
+
+/// Permanent Task AA regression guard:
+/// `normalize_logical_bounds` must clamp child WebView2 bounds cleanly within the parent window's
+/// logical client size (`inner_size / scale_factor`) and NEVER double-scale at 1.0, 1.25, 1.5, or 2.0.
+#[test]
+fn embedded_browser_bounds_normalization_clamps_without_double_scaling() {
+    use crate::live_browser::normalize_logical_bounds;
+
+    // A 1280x720 logical window across 100%, 125%, 150%, and 200% Windows DPI scaling
+    let scales = [1.0_f64, 1.25_f64, 1.5_f64, 2.0_f64];
+    for scale in scales {
+        let phys_w = (1280.0 * scale).round() as u32;
+        let phys_h = (720.0 * scale).round() as u32;
+
+        // Standard split-pane logical rect must stay exact logical coordinates (never multiplied by scale)
+        let (pos, size) =
+            normalize_logical_bounds(520.0, 96.0, 680.0, 580.0, Some((phys_w, phys_h)), scale);
+        assert!(
+            (pos.x - 520.0).abs() < 1e-6 && (pos.y - 96.0).abs() < 1e-6,
+            "scale={scale}: expected logical pos (520, 96), got ({}, {})",
+            pos.x,
+            pos.y
+        );
+        assert!(
+            (size.width - 680.0).abs() < 1e-6 && (size.height - 580.0).abs() < 1e-6,
+            "scale={scale}: expected logical size (680, 580), got ({}, {})",
+            size.width,
+            size.height
+        );
+
+        // Overflowing right/bottom edge must clamp cleanly inside the parent logical client rect
+        let (clamped_pos, clamped_size) =
+            normalize_logical_bounds(1000.0, 600.0, 600.0, 400.0, Some((phys_w, phys_h)), scale);
+        assert!(clamped_pos.x >= 0.0 && clamped_pos.y >= 0.0);
+        assert!(
+            clamped_pos.x + clamped_size.width <= 1280.0 + 1e-6,
+            "scale={scale}: right edge {} exceeded logical width 1280",
+            clamped_pos.x + clamped_size.width
+        );
+        assert!(
+            clamped_pos.y + clamped_size.height <= 720.0 + 1e-6,
+            "scale={scale}: bottom edge {} exceeded logical height 720",
+            clamped_pos.y + clamped_size.height
+        );
+
+        // Negative / out-of-window origin clamps to >= 0.0 and stays within window bounds
+        let (neg_pos, neg_size) =
+            normalize_logical_bounds(-50.0, -20.0, 500.0, 400.0, Some((phys_w, phys_h)), scale);
+        assert_eq!(neg_pos.x, 0.0);
+        assert_eq!(neg_pos.y, 0.0);
+        assert_eq!(neg_size.width, 500.0);
+        assert_eq!(neg_size.height, 400.0);
+    }
 }

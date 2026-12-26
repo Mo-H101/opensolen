@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from app.api.auth import AuthGateMiddleware, router as auth_router
 from app.api.backup import router as backup_router
+from app.api.browser_live import router as browser_live_router
 from app.api.chat import router as chat_router
 from app.api.conversations import router as conversations_router
 from app.api.dashboard import router as dashboard_router
@@ -27,6 +28,7 @@ from app.api.knowledge import router as knowledge_router
 from app.api.memories import router as memories_router
 from app.api.middleware import BodySizeLimitMiddleware
 from app.api.models import router as models_router
+from app.api.network import router as network_router
 from app.api.notebooks import router as notebooks_router
 from app.api.onboarding import router as onboarding_router
 from app.api.packs import router as packs_router
@@ -59,6 +61,7 @@ from app.middleware.host_origin_guard import (
     build_allowed_origins,
 )
 from app.services.llm.freellmapi_client import freellmapi_client
+from app.services.llm.router_key_sync import sync_vault_keys_to_router
 from app.services.mcp.manager import mcp_manager
 from app.services.memory_engine import memory_engine
 from app.core.redaction import install_log_redaction
@@ -213,11 +216,21 @@ async def lifespan(app: FastAPI):
     install_log_redaction()
     init_db()
     try:
+        from app.services.packs.download_manager import download_manager
+        from app.services.settings_store import settings_store
+
+        settings_store._apply_live_runtime_settings(settings_store.load_raw())
+        download_manager.reconcile_interrupted_downloads()
+    except Exception:
+        logger.debug("Startup settings/pack reconciliation skipped.", exc_info=True)
+    try:
         await asyncio.to_thread(sweep_expired_chat_attachments)
     except Exception:
         logger.exception("Startup attachment retention sweep failed.")
 
     await freellmapi_client.startup()
+    # Reconcile DPAPI vault provider keys into Model Router's freeapi.db on startup
+    router_sync_res = await asyncio.to_thread(sync_vault_keys_to_router)
     await mcp_manager.startup()
     await memory_engine.startup()
     task_scheduler.startup()
@@ -225,6 +238,17 @@ async def lifespan(app: FastAPI):
     sqlite_maintenance_task = asyncio.create_task(_periodic_sqlite_maintenance())
     _background_tasks.clear()
     _background_tasks.extend([sweep_task, sqlite_maintenance_task])
+    if (
+        not router_sync_res.get("synced")
+        and not _is_pytest_runtime()
+    ):
+        async def _deferred_router_key_sync() -> None:
+            for delay in (1.0, 2.0, 3.0, 5.0):
+                await asyncio.sleep(delay)
+                res = await asyncio.to_thread(sync_vault_keys_to_router)
+                if res.get("synced"):
+                    return
+        _background_tasks.append(asyncio.create_task(_deferred_router_key_sync()))
     if (
         settings.tts_warmup_on_startup
         and "PYTEST_CURRENT_TEST" not in os.environ
@@ -369,6 +393,7 @@ app.include_router(notebooks_router)
 app.include_router(research_router)
 app.include_router(search_router)
 app.include_router(chat_router)
+app.include_router(browser_live_router)
 app.include_router(memories_router)
 app.include_router(files_router)
 app.include_router(knowledge_router)
@@ -378,6 +403,7 @@ app.include_router(tasks_router)
 app.include_router(tts_router)
 app.include_router(onboarding_router)
 app.include_router(packs_router)
+app.include_router(network_router)
 app.include_router(settings_router)
 app.include_router(personas_router)
 

@@ -2,7 +2,12 @@ import React, { useEffect } from 'react';
 import { useStickToBottom } from 'use-stick-to-bottom';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, Loader2 } from 'lucide-react';
-import { NotebookSummary, ToolApprovalRequest } from '../api/opensolen';
+import {
+  NotebookSummary,
+  ResearchPlanStep,
+  ResearchReport,
+  ToolApprovalRequest,
+} from '../api/opensolen';
 import { UIMessage } from '../types/chat';
 import type { ChatStreamStatus } from '../utils/chatHelpers';
 import type { ArtifactPayload } from './ArtifactPreviewPane';
@@ -27,9 +32,19 @@ interface ChatTranscriptProps {
   onSubmitEdit: (idx: number) => void;
   onCopy: (msgId: string, content: string) => void;
   onRegenerate: (idx: number) => void;
+  onContinue?: (msg: UIMessage) => void;
   onFeedback: (msgId: string, type: 'up' | 'down') => void;
   onApprovalDecision: (approvalId: string, approved: boolean) => Promise<void>;
   onPreviewArtifact?: (artifact: ArtifactPayload) => void;
+  onStartResearch?: (payload: {
+    planId: string;
+    messageId?: number;
+    steps: ResearchPlanStep[];
+    additionalInstructions: string;
+    depthTier: 'focused' | 'comprehensive' | 'exhaustive';
+  }) => void;
+  onOpenResearchReport?: (report: ResearchReport) => void;
+  onOpenInSideBrowser?: (url: string, title?: string) => void;
   ttsSupported: boolean;
   speakingMsgId: string | null;
   ttsLoadingMsgId: string | null;
@@ -46,6 +61,10 @@ interface ChatTranscriptProps {
   hasMoreMessages?: boolean;
   loadingMoreMessages?: boolean;
   onLoadEarlierMessages?: () => void;
+  onForgetMemory?: (id: string, kind: 'fact' | 'directive') => Promise<void> | void;
+  onSuppressMemory?: (id: string) => Promise<void> | void;
+  onApproveDirective?: (id: string) => Promise<void> | void;
+  onDismissDirective?: (id: string) => Promise<void> | void;
 }
 
 export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
@@ -65,9 +84,13 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
   onSubmitEdit,
   onCopy,
   onRegenerate,
+  onContinue,
   onFeedback,
   onApprovalDecision,
   onPreviewArtifact,
+  onStartResearch,
+  onOpenResearchReport,
+  onOpenInSideBrowser,
   ttsSupported,
   speakingMsgId,
   ttsLoadingMsgId,
@@ -79,6 +102,10 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
   hasMoreMessages = false,
   loadingMoreMessages = false,
   onLoadEarlierMessages,
+  onForgetMemory,
+  onSuppressMemory,
+  onApproveDirective,
+  onDismissDirective,
 }) => {
   const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({
     resize: 'smooth',
@@ -138,9 +165,13 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
         onSubmitEdit={onSubmitEdit}
         onCopy={onCopy}
         onRegenerate={onRegenerate}
+        onContinue={onContinue}
         onFeedback={onFeedback}
         onApprovalDecision={onApprovalDecision}
         onPreviewArtifact={onPreviewArtifact}
+        onStartResearch={onStartResearch}
+        onOpenResearchReport={onOpenResearchReport}
+        onOpenInSideBrowser={onOpenInSideBrowser}
         ttsSupported={ttsSupported}
         isSpeaking={speakingMsgId === msg.id}
         isLoadingSpeech={ttsLoadingMsgId === msg.id}
@@ -148,6 +179,10 @@ export const ChatTranscript: React.FC<ChatTranscriptProps> = ({
         onSwitchBranch={onSwitchBranch}
         notebooks={notebooks}
         onSaveResearchToNotebook={onSaveResearchToNotebook}
+        onForgetMemory={onForgetMemory}
+        onSuppressMemory={onSuppressMemory}
+        onApproveDirective={onApproveDirective}
+        onDismissDirective={onDismissDirective}
       />
     );
   };

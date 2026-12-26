@@ -5,6 +5,7 @@
 #[allow(dead_code)]
 pub mod brand;
 mod job_object;
+pub mod live_browser;
 mod pdf_export;
 mod power_manager;
 #[cfg(test)]
@@ -12,9 +13,11 @@ mod security_tests;
 mod services;
 mod updater;
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tauri::image::Image;
@@ -35,7 +38,20 @@ use crate::updater::{current_update_capabilities, validate_updater_caller, Updat
 
 const TRAY_ID: &str = "opensolen-tray";
 const EVENT_STARTUP_STATUS: &str = "opensolen-startup-status";
+const EVENT_SERVICES_RESTARTED: &str = "opensolen-services-restarted";
 const MENU_TOGGLE: &str = "toggle";
+
+fn hide_embedded_browser_if_open(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Arc<live_browser::EmbeddedBrowserState>>() {
+        let _ = live_browser::hide_and_close_embedded_browser(app, state.inner());
+    }
+}
+
+fn hide_embedded_browser_on_reload(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Arc<live_browser::EmbeddedBrowserState>>() {
+        live_browser::hide_embedded_browser_for_reload(app, state.inner());
+    }
+}
 const MENU_OPEN_BROWSER: &str = "open_browser";
 const MENU_RESTART: &str = "restart_services";
 const MENU_AUTOSTART: &str = "autostart";
@@ -82,6 +98,33 @@ pub fn validate_bootstrap_window_and_origin(
     }
 }
 
+/// Validates that `restart_services` is invoked ONLY by the `main` window
+/// from a bundled Tauri origin or the verified loopback backend origin.
+pub fn validate_restart_services_caller(
+    window_label: &str,
+    window_url: Option<&str>,
+    backend_port: u16,
+) -> Result<(), String> {
+    if window_label != "main" {
+        return Err(format!(
+            "Forbidden: restart_services denied for window '{}'",
+            window_label
+        ));
+    }
+    validate_bootstrap_window_and_origin(window_label, window_url, backend_port)
+        .map_err(|err| err.replace("get_desktop_bootstrap", "restart_services"))
+}
+
+/// Structured status returned by `restart_services` to the main WebView.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartServicesResult {
+    pub restarted: bool,
+    pub backend_ready: bool,
+    pub backend_url: String,
+    pub message: String,
+}
+
 /// Validates that `set_window_theme` is invoked ONLY by the `main` window.
 pub fn validate_window_theme_caller(window_label: &str) -> Result<(), String> {
     if window_label == "main" {
@@ -94,8 +137,138 @@ pub fn validate_window_theme_caller(window_label: &str) -> Result<(), String> {
     }
 }
 
+/// Validates that a privileged desktop opener command is invoked ONLY by the `main` window.
+pub fn validate_main_window_caller(window_label: &str, command_name: &str) -> Result<(), String> {
+    if window_label == "main" {
+        Ok(())
+    } else {
+        Err(format!(
+            "Forbidden: {command_name} denied for window '{window_label}'"
+        ))
+    }
+}
+
+/// Validates that an external URL strictly uses `http://` or `https://` with a non-empty host.
+/// Rejects `file://`, `javascript:`, `cmd:`, `data:`, and malformed URLs.
+pub fn validate_external_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("External URL cannot be empty.".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| "Invalid external URL.".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "Blocked unsupported URL scheme '{scheme}': only http:// and https:// are allowed."
+        ));
+    }
+    if parsed.host_str().map(str::trim).filter(|h| !h.is_empty()).is_none() {
+        return Err("External URL must include a valid host.".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+/// Session-scoped in-memory allowlist of canonicalized exported files (.pdf, .md, .txt).
+#[derive(Default)]
+pub struct ExportedFileAllowlist {
+    paths: Mutex<HashSet<PathBuf>>,
+}
+
+impl ExportedFileAllowlist {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_allowed_export_extension(path: &Path) -> bool {
+        matches!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref(),
+            Some("pdf" | "md" | "txt")
+        )
+    }
+
+    pub fn register_exported_file(&self, path: &Path) -> Result<PathBuf, String> {
+        if !Self::is_allowed_export_extension(path) {
+            return Err("Only .pdf, .md, and .txt exported files can be registered.".to_string());
+        }
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|e| format!("Failed to canonicalize exported file: {e}"))?;
+        if !canonical.is_file() {
+            return Err("Exported path is not a regular file.".to_string());
+        }
+        if let Ok(mut guard) = self.paths.lock() {
+            guard.insert(canonical.clone());
+        }
+        Ok(canonical)
+    }
+
+    pub fn validate_exported_file(&self, raw_path: &str) -> Result<PathBuf, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("Exported file path cannot be empty.".to_string());
+        }
+        let candidate = Path::new(trimmed);
+        if !Self::is_allowed_export_extension(candidate) {
+            return Err("Forbidden: only .pdf, .md, and .txt exported files may be opened.".to_string());
+        }
+        let canonical = std::fs::canonicalize(candidate)
+            .map_err(|_| "Exported file does not exist or cannot be accessed.".to_string())?;
+        if !canonical.is_file() {
+            return Err("Exported path is not a regular file.".to_string());
+        }
+        let allowed = self
+            .paths
+            .lock()
+            .map(|guard| guard.contains(&canonical))
+            .unwrap_or(false);
+        if !allowed {
+            return Err("Forbidden: file path is not in the current session's exported files allowlist.".to_string());
+        }
+        Ok(canonical)
+    }
+}
+
+/// Safely opens a validated URL or allowlisted file path using the OS default handler
+/// via Win32 `ShellExecuteW` (never `cmd /C start`).
+fn open_with_os_default(target: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide_verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let wide_target: Vec<u16> = OsStr::new(target).encode_wide().chain(Some(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                wide_verb.as_ptr(),
+                wide_target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if rc <= 32 {
+            return Err(format!("OS failed to open target (ShellExecuteW code {rc})."));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open target: {e}"))
+    }
+}
+
 /// Applies Tauri window theme and native Win32 DWM immersive dark/light titlebar.
-fn apply_native_titlebar_theme(window: &tauri::WebviewWindow, dark: bool) {
+fn apply_native_titlebar_theme(window: &tauri::Window, dark: bool) {
     let tauri_theme = if dark {
         tauri::Theme::Dark
     } else {
@@ -136,10 +309,12 @@ fn apply_native_titlebar_theme(window: &tauri::WebviewWindow, dark: bool) {
 }
 
 fn reveal_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(wv) = app.get_webview("main") {
         if let Some(power) = app.try_state::<Arc<PowerManager>>() {
-            power.on_restored_from_tray(&win);
+            power.on_restored_from_tray(&wv);
         }
+    }
+    if let Some(win) = app.get_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -147,18 +322,22 @@ fn reveal_main_window(app: &AppHandle) {
 }
 
 fn toggle_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         let visible = win.is_visible().unwrap_or(false);
         let minimized = win.is_minimized().unwrap_or(false);
         let focused = win.is_focused().unwrap_or(false);
         if visible && !minimized && focused {
             let _ = win.hide();
             if let Some(power) = app.try_state::<Arc<PowerManager>>() {
-                power.on_hidden_to_tray(&win);
+                if let Some(wv) = app.get_webview("main") {
+                    power.on_hidden_to_tray(&wv);
+                }
             }
         } else {
             if let Some(power) = app.try_state::<Arc<PowerManager>>() {
-                power.on_restored_from_tray(&win);
+                if let Some(wv) = app.get_webview("main") {
+                    power.on_restored_from_tray(&wv);
+                }
             }
             let _ = win.unminimize();
             let _ = win.show();
@@ -168,17 +347,8 @@ fn toggle_main_window(app: &AppHandle) {
 }
 
 fn open_in_default_browser(url: &str) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(services::CREATE_NO_WINDOW)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+    if let Ok(validated) = validate_external_url(url) {
+        let _ = open_with_os_default(&validated);
     }
 }
 
@@ -195,9 +365,21 @@ fn open_folder_in_explorer(dir: &std::path::Path) {
 }
 
 fn navigate_main_to_backend(app: &AppHandle, backend_url: &str) {
-    if let Some(win) = app.get_webview_window("main") {
-        if let Ok(url) = Url::parse(backend_url) {
-            let _ = win.navigate(url);
+    if let Some(wv) = app.get_webview("main") {
+        if let Ok(target) = Url::parse(backend_url) {
+            let same_origin = wv.url().ok().map_or(false, |cur| {
+                cur.scheme() == target.scheme()
+                    && cur.host_str() == target.host_str()
+                    && cur.port_or_known_default() == target.port_or_known_default()
+            });
+            if same_origin {
+                // WebView2 treats navigate() to the identical URL as a no-op; force a real reload.
+                if wv.eval("window.location.reload()").is_err() {
+                    let _ = wv.navigate(target);
+                }
+            } else {
+                let _ = wv.navigate(target);
+            }
         }
     }
 }
@@ -235,11 +417,11 @@ fn spawn_health_watcher(app: AppHandle, supervisor: Arc<ServiceSupervisor>) {
 
 #[tauri::command]
 fn get_desktop_bootstrap(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     supervisor: State<'_, Arc<ServiceSupervisor>>,
 ) -> Result<DesktopBootstrap, String> {
-    let label = window.label();
-    let current_url = window.url().ok().map(|u| u.to_string());
+    let label = webview.label();
+    let current_url = webview.url().ok().map(|u| u.to_string());
     let backend_port = supervisor.backend_port();
     let logged_origin = current_url
         .as_deref()
@@ -280,16 +462,141 @@ async fn get_startup_status(
 }
 
 #[tauri::command]
-fn retry_services(app: AppHandle, supervisor: State<'_, Arc<ServiceSupervisor>>) {
+async fn retry_services(
+    app: AppHandle,
+    supervisor: State<'_, Arc<ServiceSupervisor>>,
+) -> Result<(), String> {
     let sup = Arc::clone(supervisor.inner());
     if !sup.try_begin_restart() {
-        return;
+        return Ok(());
     }
-    std::thread::spawn(move || {
-        sup.restart_all();
-        spawn_health_watcher(app, Arc::clone(&sup));
+    hide_embedded_browser_if_open(&app);
+    let app_for_watcher = app.clone();
+    let sup_for_restart = Arc::clone(&sup);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        struct RetryGuard(Arc<ServiceSupervisor>);
+        impl Drop for RetryGuard {
+            fn drop(&mut self) {
+                self.0.finish_restart();
+            }
+        }
+        let _guard = RetryGuard(Arc::clone(&sup_for_restart));
+        sup_for_restart.restart_all();
+        spawn_health_watcher(app_for_watcher, Arc::clone(&sup_for_restart));
+    })
+    .await;
+    if let Err(err) = res {
         sup.finish_restart();
+        return Err(format!("Failed to retry services: {err}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn restart_services(
+    webview: tauri::Webview,
+    app: AppHandle,
+    supervisor: State<'_, Arc<ServiceSupervisor>>,
+) -> Result<RestartServicesResult, String> {
+    let label = webview.label();
+    let current_url = webview.url().ok().map(|u| u.to_string());
+    let backend_port = supervisor.backend_port();
+    validate_restart_services_caller(label, current_url.as_deref(), backend_port)?;
+
+    let sup = Arc::clone(supervisor.inner());
+    if !sup.try_begin_restart() {
+        return Err("Services are already restarting. Please wait a moment.".to_string());
+    }
+    hide_embedded_browser_if_open(&app);
+
+    let sup_for_restart = Arc::clone(&sup);
+    let restart_fut = tauri::async_runtime::spawn_blocking(move || {
+        struct RestartGuard(Arc<ServiceSupervisor>);
+        impl Drop for RestartGuard {
+            fn drop(&mut self) {
+                self.0.finish_restart();
+            }
+        }
+        let _guard = RestartGuard(Arc::clone(&sup_for_restart));
+
+        sup_for_restart.restart_all();
+
+        // Wait up to 25s for the newly launched backend to pass HMAC health verification,
+        // aborting early if the backend process exits or fails to spawn.
+        let mut ready = false;
+        let mut failure_reason: Option<String> = None;
+        for _ in 0..100 {
+            if sup_for_restart.is_backend_ready_now() {
+                ready = true;
+                break;
+            }
+            let snap = sup_for_restart.snapshot();
+            if snap.backend.state == "failed" || snap.backend.state == "skipped" {
+                failure_reason = snap
+                    .error
+                    .or_else(|| Some(format!("Backend {}: {}", snap.backend.state, snap.backend.detail)));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if !ready {
+            let err_msg = failure_reason.clone().unwrap_or_else(|| {
+                format!(
+                    "Backend did not pass /api/health verification on 127.0.0.1:{} within 25s.",
+                    sup_for_restart.backend_port()
+                )
+            });
+            sup_for_restart.record_startup_error(err_msg.clone());
+            failure_reason = Some(err_msg);
+        }
+        (ready, sup_for_restart.backend_url(), failure_reason)
     });
+
+    let timed_res = tokio::time::timeout(Duration::from_secs(35), restart_fut).await;
+    let (backend_ready, backend_url, failure_reason) = match timed_res {
+        Ok(Ok(triple)) => triple,
+        Ok(Err(err)) => {
+            sup.finish_restart();
+            let msg = format!("Failed to restart services: {err}");
+            sup.record_startup_error(msg.clone());
+            return Err(msg);
+        }
+        Err(_) => {
+            sup.finish_restart();
+            let msg = "Restart timed out after 35 seconds. Open Logs Folder to inspect backend/router status.".to_string();
+            sup.record_startup_error(msg.clone());
+            return Err(msg);
+        }
+    };
+
+    if backend_ready {
+        let _ = app.emit_to(
+            "main",
+            EVENT_SERVICES_RESTARTED,
+            serde_json::json!({ "backendUrl": backend_url }),
+        );
+        let app_for_nav = app.clone();
+        let url_for_nav = backend_url.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            navigate_main_to_backend(&app_for_nav, &url_for_nav);
+        });
+        Ok(RestartServicesResult {
+            restarted: true,
+            backend_ready: true,
+            backend_url,
+            message: "OpenSolen Backend and Model Router restarted cleanly.".to_string(),
+        })
+    } else {
+        Ok(RestartServicesResult {
+            restarted: true,
+            backend_ready: false,
+            backend_url,
+            message: failure_reason.unwrap_or_else(|| {
+                "Services were restarted, but the backend is still starting up. Check logs if it does not reconnect shortly.".to_string()
+            }),
+        })
+    }
 }
 
 #[tauri::command]
@@ -298,35 +605,36 @@ fn open_logs_folder(supervisor: State<'_, Arc<ServiceSupervisor>>) {
 }
 
 #[tauri::command]
-fn set_window_theme(window: tauri::WebviewWindow, dark: bool) -> Result<(), String> {
-    validate_window_theme_caller(window.label())?;
-    apply_native_titlebar_theme(&window, dark);
+fn set_window_theme(webview: tauri::Webview, dark: bool) -> Result<(), String> {
+    validate_window_theme_caller(webview.label())?;
+    apply_native_titlebar_theme(&webview.window(), dark);
     Ok(())
 }
 
 #[tauri::command]
 fn set_desktop_active_work(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     power: State<'_, Arc<PowerManager>>,
     active_streams: u32,
     tts_playing: bool,
 ) -> Result<(), String> {
-    validate_active_work_caller(window.label())?;
-    power.set_active_work(&window, active_streams, tts_playing);
+    validate_active_work_caller(webview.label())?;
+    power.set_active_work(&webview, active_streams, tts_playing);
     Ok(())
 }
 
 #[tauri::command]
 async fn export_pdf_from_html(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     app: AppHandle,
     supervisor: State<'_, Arc<ServiceSupervisor>>,
+    allowlist: State<'_, Arc<ExportedFileAllowlist>>,
     html: String,
     suggested_filename: String,
     output_path: Option<String>,
     a4_paper: Option<bool>,
 ) -> Result<String, String> {
-    pdf_export::validate_pdf_export_caller(window.label())?;
+    pdf_export::validate_pdf_export_caller(webview.label())?;
     let target_path =
         pdf_export::resolve_pdf_output_path(&suggested_filename, output_path.as_deref())?;
     let saved = pdf_export::export_html_to_pdf(
@@ -337,14 +645,268 @@ async fn export_pdf_from_html(
         a4_paper.unwrap_or(true),
     )
     .await?;
+    let _ = allowlist.register_exported_file(&saved);
     Ok(saved.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
-fn get_update_capabilities(window: tauri::WebviewWindow) -> Result<UpdateCapabilities, String> {
-    validate_updater_caller(window.label())?;
+fn open_external_url(webview: tauri::Webview, url: String) -> Result<(), String> {
+    validate_main_window_caller(webview.label(), "open_external_url")?;
+    let validated = validate_external_url(&url)?;
+    open_with_os_default(&validated)
+}
+
+#[tauri::command]
+fn open_exported_file(
+    webview: tauri::Webview,
+    allowlist: State<'_, Arc<ExportedFileAllowlist>>,
+    path: String,
+) -> Result<(), String> {
+    validate_main_window_caller(webview.label(), "open_exported_file")?;
+    let canonical = allowlist.validate_exported_file(&path)?;
+    open_with_os_default(&canonical.to_string_lossy())
+}
+
+#[cfg(windows)]
+fn open_native_folder_dialog(owner_hwnd: isize) -> Result<Option<String>, String> {
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+        SIGDN_FILESYSPATH,
+    };
+    use windows_core::PCWSTR;
+
+    unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let should_uninit = com_hr.is_ok();
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _com_guard = ComGuard(should_uninit);
+
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)
+            .map_err(|e| format!("Failed to create Windows folder picker: {e}"))?;
+
+        let current_opts = dialog
+            .GetOptions()
+            .map_err(|e| format!("Failed to read folder picker options: {e}"))?;
+        dialog
+            .SetOptions(current_opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .map_err(|e| format!("Failed to configure folder picker: {e}"))?;
+
+        let title: Vec<u16> = "Select Workspace Folder"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = dialog.SetTitle(PCWSTR::from_raw(title.as_ptr()));
+
+        let owner = if owner_hwnd != 0 {
+            Some(HWND(owner_hwnd as *mut core::ffi::c_void))
+        } else {
+            None
+        };
+
+        match dialog.Show(owner) {
+            Ok(()) => {}
+            Err(err) => {
+                if err.code() == ERROR_CANCELLED.to_hresult() {
+                    return Ok(None);
+                }
+                return Err(format!("Folder picker failed: {err}"));
+            }
+        }
+
+        let item = dialog
+            .GetResult()
+            .map_err(|e| format!("Failed to read selected folder: {e}"))?;
+        let raw_path = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(|e| format!("Failed to read folder path: {e}"))?;
+        let selected = raw_path
+            .to_string()
+            .map_err(|e| format!("Invalid folder path encoding: {e}"))?;
+        CoTaskMemFree(Some(raw_path.0 as *const core::ffi::c_void));
+
+        let trimmed = selected.trim().to_string();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn open_native_folder_dialog(_owner_hwnd: isize) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[tauri::command]
+async fn pick_workspace_folder(webview: tauri::Webview) -> Result<Option<String>, String> {
+    validate_main_window_caller(webview.label(), "pick_workspace_folder")?;
+    #[cfg(windows)]
+    let owner_hwnd = webview.window().hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    #[cfg(not(windows))]
+    let owner_hwnd = 0isize;
+
+    tauri::async_runtime::spawn_blocking(move || open_native_folder_dialog(owner_hwnd))
+        .await
+        .map_err(|e| format!("Folder picker task failed: {e}"))?
+}
+
+#[tauri::command]
+fn get_update_capabilities(webview: tauri::Webview) -> Result<UpdateCapabilities, String> {
+    validate_updater_caller(webview.label())?;
     Ok(current_update_capabilities())
 }
+
+#[tauri::command]
+async fn open_embedded_browser(
+    webview: tauri::Webview,
+    app: AppHandle,
+    supervisor: State<'_, Arc<ServiceSupervisor>>,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<live_browser::EmbeddedBrowserInfo, String> {
+    live_browser::validate_embedded_browser_caller(webview.label(), "open_embedded_browser")?;
+    let parent_window = webview.window();
+    let (info, open_gen) = live_browser::open_or_update_embedded_browser(
+        &parent_window,
+        &app,
+        &supervisor.opensolen_root(),
+        browser_state.inner(),
+        &url,
+        x,
+        y,
+        width,
+        height,
+    )?;
+    // Confirm the WebView2 CDP endpoint is listening (up to 4s) before returning
+    // so Playwright MCP reconnects directly to the live embedded page.
+    let cdp_port = info.cdp_port;
+    let cdp_ready = tauri::async_runtime::spawn_blocking(move || {
+        live_browser::wait_for_cdp_endpoint_ready(cdp_port, Duration::from_secs(4))
+    })
+    .await
+    .unwrap_or(false);
+    if !cdp_ready {
+        append_desktop_log(
+            &supervisor.opensolen_root(),
+            &format!(
+                "WARN: Embedded browser CDP endpoint http://127.0.0.1:{cdp_port}/json/version did not respond within 4s."
+            ),
+        );
+    }
+    // If close/hide happened while we waited for CDP readiness, immediately hide with zero bounds.
+    if !browser_state.is_session_gen_current(open_gen) {
+        live_browser::hide_embedded_browser_if_present(&app, browser_state.inner());
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+fn set_embedded_browser_bounds(
+    webview: tauri::Webview,
+    app: AppHandle,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    live_browser::validate_embedded_browser_caller(webview.label(), "set_embedded_browser_bounds")?;
+    let parent_window = webview.window();
+    live_browser::update_embedded_browser_bounds(&parent_window, &app, browser_state.inner(), x, y, width, height)
+}
+
+#[tauri::command]
+fn set_embedded_browser_visible(
+    webview: tauri::Webview,
+    app: AppHandle,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+    visible: bool,
+) -> Result<(), String> {
+    live_browser::validate_embedded_browser_caller(webview.label(), "set_embedded_browser_visible")?;
+    let parent_window = webview.window();
+    live_browser::update_embedded_browser_visible(&parent_window, &app, browser_state.inner(), visible)
+}
+
+#[tauri::command]
+fn embedded_browser_navigate(
+    webview: tauri::Webview,
+    app: AppHandle,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+    url: String,
+) -> Result<live_browser::EmbeddedBrowserInfo, String> {
+    live_browser::validate_embedded_browser_caller(webview.label(), "embedded_browser_navigate")?;
+    live_browser::navigate_embedded_browser(&app, browser_state.inner(), &url)
+}
+
+#[tauri::command]
+fn embedded_browser_nav_action(
+    webview: tauri::Webview,
+    app: AppHandle,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+    action: String,
+) -> Result<(), String> {
+    live_browser::validate_embedded_browser_caller(webview.label(), "embedded_browser_nav_action")?;
+    live_browser::run_embedded_browser_nav_action(&app, browser_state.inner(), &action)
+}
+
+#[tauri::command]
+fn close_embedded_browser(
+    webview: tauri::Webview,
+    app: AppHandle,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+) -> Result<(), String> {
+    live_browser::validate_embedded_browser_caller(webview.label(), "close_embedded_browser")?;
+    live_browser::hide_and_close_embedded_browser(&app, browser_state.inner())
+}
+
+#[tauri::command]
+fn get_embedded_browser_cdp_info(
+    webview: tauri::Webview,
+    browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
+) -> Result<Option<live_browser::EmbeddedBrowserInfo>, String> {
+    live_browser::validate_embedded_browser_caller(webview.label(), "get_embedded_browser_cdp_info")?;
+    Ok(browser_state.get_info())
+}
+
+/// Disables WebView2 native pinch-to-zoom hijacking on the `main` window so Windows
+/// Precision Touchpad two-finger pinch delivers `wheel` (`ctrlKey: true`) events to JS
+/// (e.g., `ArtifactPreviewPane`) while preserving normal zoom controls.
+#[cfg(target_os = "windows")]
+fn configure_main_webview_pinch_zoom(webview: &tauri::Webview) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings5;
+    use windows_core::Interface;
+
+    let _ = webview.with_webview(move |wv| unsafe {
+        if let Ok(core) = wv.controller().CoreWebView2() {
+            if let Ok(settings) = core.Settings() {
+                let _ = settings.SetIsZoomControlEnabled(true);
+                if let Ok(settings5) = settings.cast::<ICoreWebView2Settings5>() {
+                    let _ = settings5.SetIsPinchZoomEnabled(false);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn configure_main_webview_pinch_zoom(_webview: &tauri::Webview) {}
 
 /// Formats the native error dialog message shown when the Microsoft Edge WebView2
 /// Evergreen Runtime is missing or corrupted on Windows.
@@ -508,18 +1070,67 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
                 if !sup.try_begin_restart() {
                     return;
                 }
+                hide_embedded_browser_if_open(app_handle);
                 let handle = app_handle.clone();
                 std::thread::spawn(move || {
+                    struct TrayRestartGuard(Arc<ServiceSupervisor>);
+                    impl Drop for TrayRestartGuard {
+                        fn drop(&mut self) {
+                            self.0.finish_restart();
+                        }
+                    }
+                    let _guard = TrayRestartGuard(Arc::clone(&sup));
+
+                    append_desktop_log(
+                        &sup.opensolen_root(),
+                        "Restart Services requested from system tray.",
+                    );
                     sup.restart_all();
-                    // Wait for backend HMAC health proof to succeed, then reload main window cleanly.
-                    for _ in 0..60 {
+                    // Wait up to 30s for backend HMAC health proof to succeed, aborting early on process crash.
+                    let mut ready = false;
+                    let mut failure_reason: Option<String> = None;
+                    for _ in 0..120 {
                         if sup.is_backend_ready_now() {
-                            navigate_main_to_backend(&handle, &sup.backend_url());
+                            ready = true;
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(500));
+                        let snap = sup.snapshot();
+                        if snap.backend.state == "failed" || snap.backend.state == "skipped" {
+                            failure_reason = snap.error.or_else(|| {
+                                Some(format!("Backend {}: {}", snap.backend.state, snap.backend.detail))
+                            });
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
                     }
-                    sup.finish_restart();
+                    if ready {
+                        let backend_url = sup.backend_url();
+                        append_desktop_log(
+                            &sup.opensolen_root(),
+                            &format!(
+                                "Tray Restart Services ready; notifying and reloading main window at {backend_url}"
+                            ),
+                        );
+                        let _ = handle.emit_to(
+                            "main",
+                            EVENT_SERVICES_RESTARTED,
+                            serde_json::json!({ "backendUrl": backend_url }),
+                        );
+                        std::thread::sleep(Duration::from_millis(200));
+                        navigate_main_to_backend(&handle, &backend_url);
+                    } else {
+                        let err_msg = failure_reason.unwrap_or_else(|| {
+                            format!(
+                                "Tray Restart Services timed out waiting for backend /api/health on 127.0.0.1:{}.",
+                                sup.backend_port()
+                            )
+                        });
+                        sup.record_startup_error(err_msg.clone());
+                        append_desktop_log(
+                            &sup.opensolen_root(),
+                            &format!("WARN: {err_msg}"),
+                        );
+                    }
                 });
             }
             MENU_AUTOSTART => {
@@ -540,6 +1151,7 @@ fn setup_tray(app: &tauri::App, supervisor: Arc<ServiceSupervisor>) -> tauri::Re
             }
             MENU_OPEN_LOGS => open_folder_in_explorer(&supervisor.logs_dir()),
             MENU_QUIT => {
+                hide_embedded_browser_if_open(app_handle);
                 let sup = Arc::clone(&supervisor);
                 let handle = app_handle.clone();
                 std::thread::spawn(move || {
@@ -579,12 +1191,16 @@ pub fn run() {
 
     let supervisor = Arc::new(ServiceSupervisor::new(opensolen_root.clone()));
     let power_manager = Arc::new(PowerManager::new(opensolen_root.clone()));
+    let exported_allowlist = Arc::new(ExportedFileAllowlist::new());
+    let embedded_browser = Arc::new(live_browser::EmbeddedBrowserState::new());
     let supervisor_for_setup = Arc::clone(&supervisor);
     let supervisor_for_exit = Arc::clone(&supervisor);
 
     let app = tauri::Builder::default()
         .manage(Arc::clone(&supervisor))
         .manage(Arc::clone(&power_manager))
+        .manage(Arc::clone(&exported_allowlist))
+        .manage(Arc::clone(&embedded_browser))
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             reveal_main_window(app);
         }))
@@ -597,12 +1213,30 @@ pub fn run() {
             get_desktop_bootstrap,
             get_startup_status,
             retry_services,
+            restart_services,
             open_logs_folder,
             set_window_theme,
             set_desktop_active_work,
             export_pdf_from_html,
-            get_update_capabilities
+            get_update_capabilities,
+            open_external_url,
+            open_exported_file,
+            pick_workspace_folder,
+            open_embedded_browser,
+            set_embedded_browser_bounds,
+            set_embedded_browser_visible,
+            embedded_browser_navigate,
+            embedded_browser_nav_action,
+            close_embedded_browser,
+            get_embedded_browser_cdp_info
         ])
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                hide_embedded_browser_on_reload(webview.app_handle());
+            }
+        })
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;
@@ -613,16 +1247,16 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                     if let Some(power) = app_handle.try_state::<Arc<PowerManager>>() {
-                        if let Some(main_win) = app_handle.get_webview_window("main") {
-                            power.on_hidden_to_tray(&main_win);
+                        if let Some(main_wv) = app_handle.get_webview("main") {
+                            power.on_hidden_to_tray(&main_wv);
                         }
                     }
                 }
                 WindowEvent::Focused(focused) => {
                     if let Some(power) = app_handle.try_state::<Arc<PowerManager>>() {
                         if *focused {
-                            if let Some(main_win) = app_handle.get_webview_window("main") {
-                                power.on_focused(&main_win);
+                            if let Some(main_wv) = app_handle.get_webview("main") {
+                                power.on_focused(&main_wv);
                             }
                         } else {
                             power.on_unfocused(app_handle.clone());
@@ -632,8 +1266,8 @@ pub fn run() {
                 WindowEvent::Resized(_) => {
                     if window.is_minimized().unwrap_or(false) {
                         if let Some(power) = app_handle.try_state::<Arc<PowerManager>>() {
-                            if let Some(main_win) = app_handle.get_webview_window("main") {
-                                power.on_hidden_to_tray(&main_win);
+                            if let Some(main_wv) = app_handle.get_webview("main") {
+                                power.on_hidden_to_tray(&main_wv);
                             }
                         }
                     }
@@ -644,8 +1278,11 @@ pub fn run() {
         .setup(move |app| {
             // Apply Atelier Clay dark native Win32 titlebar immediately on startup
             // before first paint so there is zero white titlebar flash.
-            if let Some(main_win) = app.get_webview_window("main") {
+            if let Some(main_win) = app.get_window("main") {
                 apply_native_titlebar_theme(&main_win, true);
+            }
+            if let Some(main_wv) = app.get_webview("main") {
+                configure_main_webview_pinch_zoom(&main_wv);
             }
 
             setup_tray(app, Arc::clone(&supervisor_for_setup))?;

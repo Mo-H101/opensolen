@@ -10,7 +10,6 @@ const makeProps = () => ({
   onCloseMobileDrawer: vi.fn(),
   isGenerating: false,
   routerOnline: true,
-  onOpenLogoModal: vi.fn(),
   onToggleTheme: vi.fn(),
   onNewChat: vi.fn(),
   onOpenCommandPalette: vi.fn(),
@@ -92,7 +91,7 @@ describe('Sidebar', () => {
     fireEvent.click(screen.getByRole('button', { name: /Create new Notebook/i }));
     expect(props.onCreateNotebook).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole('button', { name: /Notebooks/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Notebooks$/i }));
     expect(props.onToggleNotebooksSection).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('button', { name: /^Chats$/i }));

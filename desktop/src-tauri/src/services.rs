@@ -391,9 +391,10 @@ pub fn load_or_create_router_encryption_key(root: &Path) -> Result<String, Strin
 }
 
 /// Build the 2 service command specs with scoped lockdown env vars and lean runtime flags.
-pub fn build_service_specs_with_router_token(
+pub fn build_service_specs_with_tokens(
     root: &Path,
     router_token: Option<&str>,
+    ipc_token: Option<&str>,
 ) -> Vec<ServiceSpec> {
     let logs_dir = logs_dir_for(root);
     let router_db_path = root.join("data").join("freeapi.db");
@@ -508,16 +509,22 @@ pub fn build_service_specs_with_router_token(
                 ),
             )
         };
+    let mut backend_env = vec![
+        ("OPENSOLEN_SERVE_FRONTEND".to_string(), "true".to_string()),
+        ("OPENSOLEN_IPC_STDIN".to_string(), "1".to_string()),
+        ("FREEAPI_DB_PATH".to_string(), router_db_path_str),
+    ];
+    if let Some(tok) = ipc_token {
+        if !tok.is_empty() {
+            backend_env.push(("OPENSOLEN_IPC_TOKEN".to_string(), tok.to_string()));
+        }
+    }
     let backend_spec = ServiceSpec {
         kind: ServiceKind::Backend,
         program: python_exe,
         args: build_python_launch_args(is_embedded_runtime, BACKEND_PORT),
         working_dir: backend_dir,
-        env: vec![
-            ("OPENSOLEN_SERVE_FRONTEND".to_string(), "true".to_string()),
-            ("OPENSOLEN_IPC_STDIN".to_string(), "1".to_string()),
-            ("FREEAPI_DB_PATH".to_string(), router_db_path_str),
-        ],
+        env: backend_env,
         log_path: logs_dir.join(ServiceKind::Backend.log_filename()),
         available: backend_available,
         unavailable_reason: backend_reason,
@@ -526,10 +533,19 @@ pub fn build_service_specs_with_router_token(
     vec![freellm_spec, backend_spec]
 }
 
-/// Build the 2 service command specs (wrapper without router token for inspection/tests).
+/// Build the 2 service command specs with router token only (wrapper for tests).
+#[allow(dead_code)]
+pub fn build_service_specs_with_router_token(
+    root: &Path,
+    router_token: Option<&str>,
+) -> Vec<ServiceSpec> {
+    build_service_specs_with_tokens(root, router_token, None)
+}
+
+/// Build the 2 service command specs (wrapper without tokens for inspection/tests).
 #[allow(dead_code)]
 pub fn build_service_specs(root: &Path) -> Vec<ServiceSpec> {
-    build_service_specs_with_router_token(root, None)
+    build_service_specs_with_tokens(root, None, None)
 }
 
 /// Probes TCP loopback (`127.0.0.1` then `[::1]`) to see if `port` is listening.
@@ -581,6 +597,38 @@ where
 #[allow(dead_code)]
 pub fn wait_for_port_ready(port: u16, timeout: Duration, poll_interval: Duration) -> bool {
     wait_for_port_ready_until(port, timeout, poll_interval, || false)
+}
+
+/// Polls loopback TCP until `port` is no longer listening, or `timeout` elapses.
+#[allow(dead_code)]
+pub fn wait_for_port_free(port: u16, timeout: Duration, poll_interval: Duration) -> bool {
+    wait_for_ports_free(&[port], timeout, poll_interval)
+}
+
+/// Polls loopback TCP until ALL given `ports` are no longer listening, or `timeout` elapses.
+pub fn wait_for_ports_free(ports: &[u16], timeout: Duration, poll_interval: Duration) -> bool {
+    if ports.is_empty() {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    let step = if poll_interval.is_zero() {
+        Duration::from_millis(10)
+    } else {
+        poll_interval
+    };
+
+    loop {
+        let all_free = ports.iter().all(|&p| p == 0 || !is_port_listening(p));
+        if all_free {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(step.min(remaining));
+    }
 }
 
 fn read_http_response_head(port: u16, path_and_query: &str) -> Option<String> {
@@ -1103,7 +1151,26 @@ impl ServiceSupervisor {
         }
     }
 
-    fn prepare_startup_specs(&self) -> Vec<ServiceSpec> {
+    /// Rotates ephemeral `ipc_token` and `router_token` cleanly so `get_desktop_bootstrap`
+    /// always serves the fresh credentials belonging to the newly started backend instance.
+    pub fn rotate_ephemeral_tokens(&self) -> (String, String) {
+        let mut guard = self.inner.lock().unwrap();
+        if let Ok(tok) = generate_ephemeral_token() {
+            guard.ipc_token = tok;
+        }
+        if let Ok(rtok) = generate_ephemeral_token() {
+            guard.router_token = rtok;
+        }
+        (guard.ipc_token.clone(), guard.router_token.clone())
+    }
+
+    /// Records an explicit startup or restart error so `get_startup_status()` exposes it cleanly.
+    pub fn record_startup_error(&self, message: String) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.last_error = Some(message);
+    }
+
+    pub fn prepare_startup_specs(&self) -> Vec<ServiceSpec> {
         self.shutdown_requested.store(false, Ordering::SeqCst);
         self.shutdown_completed.store(false, Ordering::SeqCst);
         self.backend_port.store(BACKEND_PORT, Ordering::SeqCst);
@@ -1118,22 +1185,22 @@ impl ServiceSupervisor {
             ),
         );
 
-        let router_token = {
+        {
             let mut guard = self.inner.lock().unwrap();
             guard.last_error = None;
             if guard.job.is_none() {
                 guard.job = JobObject::new().ok();
             }
-            if let Ok(tok) = generate_ephemeral_token() {
-                guard.ipc_token = tok;
+            // Clear stale Failed/Skipped/External markers before spawning fresh replacements
+            for slot in guard.slots.values_mut() {
+                if !matches!(slot, ManagedSlot::Managed(_)) {
+                    *slot = ManagedSlot::NotStarted;
+                }
             }
-            if let Ok(rtok) = generate_ephemeral_token() {
-                guard.router_token = rtok;
-            }
-            guard.router_token.clone()
-        };
+        }
+        let (ipc_token, router_token) = self.rotate_ephemeral_tokens();
 
-        build_service_specs_with_router_token(&root, Some(&router_token))
+        build_service_specs_with_tokens(&root, Some(&router_token), Some(&ipc_token))
     }
 
     /// Spawns FreeLLMAPI Router (:3001) and OpenSolen Backend concurrently on Tokio blocking tasks
@@ -1171,15 +1238,12 @@ impl ServiceSupervisor {
         });
     }
 
-    /// WAL-safe idempotent shutdown sequence (M5.1 / SPEC_06):
-    ///   1. POST /internal/shutdown with X-OpenSolen-IPC-Token (6s timeout) and wait for clean exit.
-    ///   2. Fall back to process termination only if FastAPI does not exit cleanly.
-    ///   3. Stop managed FreeLLMAPI sidecar and close the Windows Job Object.
-    ///   4. Verify and log SQLite WAL truncation (`opensolen.db-wal` / `app.db-wal` / `memory_index.db-wal`).
-    pub fn shutdown(&self) {
+    /// Internal WAL-safe shutdown that stops managed children and returns the TCP ports
+    /// previously owned by those stopped processes so `restart_all()` can wait for port release.
+    fn shutdown_internal(&self) -> Vec<u16> {
         self.shutdown_requested.store(true, Ordering::SeqCst);
         if self.shutdown_completed.swap(true, Ordering::SeqCst) {
-            return;
+            return Vec::new();
         }
 
         let backend_port = self.backend_port();
@@ -1204,27 +1268,37 @@ impl ServiceSupervisor {
             (root, ipc_token, backend, freellm)
         };
 
+        let mut stopped_ports = Vec::new();
+
         if let Some(mut child) = backend_child.take() {
+            if backend_port > 0 {
+                stopped_ports.push(backend_port);
+            }
+            if backend_port != BACKEND_PORT {
+                stopped_ports.push(BACKEND_PORT);
+            }
             let pid = child.id();
             let graceful_ack = if backend_port > 0 && !ipc_token.is_empty() {
                 append_desktop_log(
                     &root,
                     &format!("Requesting WAL-safe POST /internal/shutdown on 127.0.0.1:{backend_port} (PID {pid})"),
                 );
-                send_authenticated_shutdown(backend_port, &ipc_token, Duration::from_secs(6))
+                send_authenticated_shutdown(backend_port, &ipc_token, Duration::from_millis(700))
             } else {
                 false
             };
 
             let mut exited_cleanly = false;
             if graceful_ack {
-                let deadline = Instant::now() + Duration::from_secs(6);
+                // Keep total graceful shutdown wait <= 1,500 ms so open SSE streams
+                // or Playwright MCP children never stall tray Restart Services.
+                let deadline = Instant::now() + Duration::from_millis(800);
                 while Instant::now() < deadline {
                     if let Ok(Some(_)) = child.try_wait() {
                         exited_cleanly = true;
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(40));
                 }
             }
 
@@ -1236,13 +1310,14 @@ impl ServiceSupervisor {
             } else {
                 append_desktop_log(
                     &root,
-                    &format!("Stopping managed OpenSolen Backend (PID {pid}) via process termination fallback."),
+                    &format!("Stopping managed OpenSolen Backend (PID {pid}) via fast process-tree termination."),
                 );
                 terminate_child(&mut child);
             }
         }
 
         if let Some(mut child) = freellm_child.take() {
+            stopped_ports.push(FREELLMAPI_PORT);
             append_desktop_log(
                 &root,
                 &format!("Stopping managed Model Router (PID {})", child.id()),
@@ -1266,18 +1341,51 @@ impl ServiceSupervisor {
                 if wal_clean { "all WAL files absent or 0 bytes" } else { "WARN: non-empty WAL file remaining" }
             ),
         );
+
+        stopped_ports
+    }
+
+    /// WAL-safe idempotent shutdown sequence (M5.1 / SPEC_06):
+    ///   1. POST /internal/shutdown with X-OpenSolen-IPC-Token and wait for clean exit.
+    ///   2. Fall back to process termination only if FastAPI does not exit cleanly.
+    ///   3. Stop managed FreeLLMAPI sidecar and close the Windows Job Object.
+    ///   4. Verify and log SQLite WAL truncation (`opensolen.db-wal` / `app.db-wal` / `memory_index.db-wal`).
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_internal();
     }
 
     /// Cleanly restarts all managed services while preserving externally managed services.
+    /// Explicitly waits for stopped backend & router TCP ports to release (up to 4s) before
+    /// spawning replacements so Windows `SO_EXCLUSIVEADDRUSE` never hits `WinError 10048`.
     pub fn restart_all(&self) {
         let root = self.opensolen_root();
         append_desktop_log(&root, "Restarting managed OpenSolen services...");
-        self.shutdown();
-        std::thread::sleep(Duration::from_millis(350));
+        let stopped_ports = self.shutdown_internal();
+        if !stopped_ports.is_empty() {
+            let ports_free = wait_for_ports_free(
+                &stopped_ports,
+                Duration::from_secs(4),
+                Duration::from_millis(80),
+            );
+            append_desktop_log(
+                &root,
+                &format!(
+                    "Port release wait for {:?}: {}",
+                    stopped_ports,
+                    if ports_free {
+                        "all ports free"
+                    } else {
+                        "timed out after 4s; proceeding with restart"
+                    }
+                ),
+            );
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         self.start_all();
     }
 
-    /// Captures live health and process status for the splash UI.
+    /// Captures live health and process status for the splash UI and diagnostics.
     pub fn snapshot(&self) -> StartupSnapshot {
         let backend_port = self.backend_port();
         let backend_ready = self.is_backend_ready_now();
@@ -1370,7 +1478,13 @@ impl ServiceSupervisor {
 
         let error = guard.last_error.clone().or_else(|| {
             if backend.state == "failed" {
-                Some(format!("OpenSolen Backend failed: {}", backend.detail))
+                let tail = read_last_log_line(&logs_dir_for(&root).join(ServiceKind::Backend.log_filename()));
+                match tail {
+                    Some(line) => Some(format!("OpenSolen Backend failed ({}): {line}", backend.detail)),
+                    None => Some(format!("OpenSolen Backend failed: {}", backend.detail)),
+                }
+            } else if freellmapi.state == "failed" {
+                Some(format!("Model Router failed: {}", freellmapi.detail))
             } else {
                 None
             }
@@ -1385,6 +1499,21 @@ impl ServiceSupervisor {
             opensolen_root: root.to_string_lossy().into_owned(),
             logs_dir: logs_dir_for(&root).to_string_lossy().into_owned(),
         }
+    }
+}
+
+fn read_last_log_line(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let last = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let truncated: String = last.chars().take(200).collect();
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated)
     }
 }
 

@@ -4,13 +4,14 @@ import {
   BookmarkPlus,
   Check,
   ChevronDown,
-  Command,
   Download,
+  EyeOff,
   FileCode2,
   FileText,
   Flame,
+  Globe,
   Menu,
-  PanelLeftOpen,
+  MoreHorizontal,
   Plus,
   Search,
   Sparkles,
@@ -55,11 +56,13 @@ interface ChatHeaderProps {
   sidebarOpen: boolean;
   onOpenSidebar: () => void;
   onOpenMobileDrawer: () => void;
+  routerOnline?: boolean;
   models: ModelItem[];
   selectedModelId: string;
   onSelectModel: (id: string) => void;
   escalate: boolean;
   onToggleEscalate: () => void;
+  incognito?: boolean;
   activeConversation: UIConversation | null;
   currentNotebook: NotebookSummary | null;
   onEditNotebook: (nb: NotebookSummary) => void;
@@ -68,6 +71,7 @@ interface ChatHeaderProps {
   onExtractMemory?: () => void;
   onOpenCommandPalette: () => void;
   onNewChat: () => void;
+  onOpenBrowser?: () => void;
   ttsVoice?: string;
   ttsRate?: number;
   ttsVoices?: TTSVoiceOption[];
@@ -81,21 +85,60 @@ interface ChatHeaderProps {
 
 const TTS_SPEED_PRESETS = [0.85, 1.0, 1.15, 1.25, 1.5];
 
+function isLmStudioModel(model: ModelItem): boolean {
+  return (
+    (model.provider || '').toLowerCase() === 'lmstudio' ||
+    model.id.toLowerCase().startsWith('lmstudio/')
+  );
+}
+
+function isOllamaModel(model: ModelItem): boolean {
+  return (
+    (model.provider || '').toLowerCase() === 'ollama' ||
+    model.id.toLowerCase().startsWith('ollama/')
+  );
+}
+
+function getModelDisplayName(model: ModelItem): string {
+  if (model.id === 'auto') return 'Auto Router (mode-aware)';
+  if (model.name && model.name.trim()) return model.name.trim();
+  return model.id.replace(/^(lmstudio|ollama)\//i, '');
+}
+
+function formatProviderLabel(ownedBy?: string, model?: ModelItem): string {
+  if (model) {
+    if (model.provider_label && model.provider_label.trim()) return model.provider_label.trim();
+    if (isLmStudioModel(model)) return 'LM Studio (Local)';
+    if (isOllamaModel(model)) return 'Ollama (Local)';
+  }
+  const raw = (ownedBy || '').trim();
+  if (!raw || raw.toLowerCase() === 'freellmapi') {
+    return 'Model Router';
+  }
+  return raw;
+}
+
+function getModelGroupLabel(model: ModelItem): string {
+  if (model.id === 'auto') return 'Auto Routing';
+  if (isLmStudioModel(model)) return 'LOCAL — LM STUDIO';
+  if (isOllamaModel(model)) return 'LOCAL — OLLAMA';
+  return formatProviderLabel(model.owned_by, model);
+}
+
 interface ModelGroup {
   provider: string;
   items: ModelItem[];
 }
 
 export const ChatHeader: React.FC<ChatHeaderProps> = ({
-  isDark,
-  sidebarOpen,
-  onOpenSidebar,
   onOpenMobileDrawer,
+  routerOnline = true,
   models,
   selectedModelId,
   onSelectModel,
   escalate,
   onToggleEscalate,
+  incognito = false,
   activeConversation,
   currentNotebook,
   onEditNotebook,
@@ -104,6 +147,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   onExtractMemory,
   onOpenCommandPalette,
   onNewChat,
+  onOpenBrowser,
   ttsVoice = 'auto',
   ttsRate = 1.0,
   ttsVoices = DEFAULT_TTS_VOICES,
@@ -118,24 +162,44 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const [modelSearchQuery, setModelSearchQuery] = useState('');
   const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
 
+  const selectedModelItem = useMemo(
+    () => models.find((m) => m.id === selectedModelId) || null,
+    [models, selectedModelId]
+  );
   const selectedModelDisplay =
-    selectedModelId === 'auto' ? 'Auto Router' : selectedModelId;
+    selectedModelId === 'auto'
+      ? 'Auto Router'
+      : selectedModelItem
+      ? getModelDisplayName(selectedModelItem)
+      : selectedModelId.replace(/^(lmstudio|ollama)\//i, '');
+
+  const hasSavedMessages = Boolean(
+    activeConversation &&
+      !activeConversation.id.startsWith('temp-') &&
+      activeConversation.messages.length > 0
+  );
 
   const filteredModels = useMemo(() => {
     const q = modelSearchQuery.trim().toLowerCase();
     if (!q) return models;
-    return models.filter(
-      (m) =>
+    return models.filter((m) => {
+      const providerLabel = formatProviderLabel(m.owned_by, m).toLowerCase();
+      const displayName = getModelDisplayName(m).toLowerCase();
+      const groupLabel = getModelGroupLabel(m).toLowerCase();
+      return (
         m.id.toLowerCase().includes(q) ||
-        m.owned_by.toLowerCase().includes(q) ||
+        displayName.includes(q) ||
+        providerLabel.includes(q) ||
+        groupLabel.includes(q) ||
         (m.id === 'auto' && 'auto model router'.includes(q))
-    );
+      );
+    });
   }, [models, modelSearchQuery]);
 
   const groupedModels = useMemo<ModelGroup[]>(() => {
     const groups = new Map<string, ModelItem[]>();
     for (const model of filteredModels) {
-      const key = model.id === 'auto' ? 'Auto Routing' : model.owned_by || 'Other';
+      const key = getModelGroupLabel(model);
       const existing = groups.get(key);
       if (existing) {
         existing.push(model);
@@ -143,43 +207,36 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         groups.set(key, [model]);
       }
     }
-    return Array.from(groups.entries()).map(([provider, items]) => ({
-      provider,
-      items,
-    }));
+    const priorityOrder = ['Auto Routing', 'LOCAL — LM STUDIO', 'LOCAL — OLLAMA'];
+    return Array.from(groups.entries())
+      .sort(([a], [b]) => {
+        const ia = priorityOrder.indexOf(a);
+        const ib = priorityOrder.indexOf(b);
+        if (ia !== -1 || ib !== -1) {
+          return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+        }
+        return 0;
+      })
+      .map(([provider, items]) => ({
+        provider,
+        items,
+      }));
   }, [filteredModels]);
 
   return (
     <header
-      className={`relative z-20 flex items-center justify-between px-2.5 sm:px-6 min-h-14 pt-safe border-b backdrop-blur-md gap-1.5 sm:gap-2 ${
-        isDark
-          ? 'bg-[#09090B]/80 border-white/[0.06]'
-          : 'bg-[#FAF9F7]/85 border-slate-200/70'
+      className={`relative z-20 flex items-center justify-between px-3 sm:px-5 h-[52px] min-h-[52px] pt-safe backdrop-blur-md bg-[var(--bg-l0)]/90 gap-2 ${
+        activeConversation && activeConversation.messages.length > 0
+          ? 'border-b border-[var(--border-subtle)]'
+          : 'border-b border-transparent'
       }`}
     >
-      <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
-        {!sidebarOpen && (
-          <button
-            onClick={onOpenSidebar}
-            className={`hidden md:flex p-1.5 rounded-lg transition-colors ${
-              isDark
-                ? 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
-                : 'text-slate-500 hover:text-slate-900 hover:bg-slate-900/[0.05]'
-            }`}
-            aria-label="Open sidebar"
-          >
-            <PanelLeftOpen className="w-4 h-4 rtl:-scale-x-100" />
-          </button>
-        )}
-
+      {/* Left: Mobile-only drawer button + Single Sleek Model Selector Pill */}
+      <div className="flex items-center gap-2 min-w-0">
         <button
           type="button"
           onClick={onOpenMobileDrawer}
-          className={`md:hidden flex items-center justify-center min-w-[40px] min-h-[40px] rounded-xl transition-colors shrink-0 ${
-            isDark
-              ? 'text-zinc-300 hover:text-white hover:bg-white/[0.06]'
-              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-900/[0.05]'
-          }`}
+          className="md:hidden flex items-center justify-center min-w-[40px] min-h-[40px] rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors shrink-0"
           aria-label="Open menu"
         >
           <Menu className="w-5 h-5" />
@@ -196,19 +253,10 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         >
           <PopoverTrigger
             aria-label={`Model selector: ${selectedModelDisplay}`}
-            className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs sm:text-sm font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] hover:bg-[var(--bg-l3)] text-[var(--text-primary)] transition-all max-w-[165px] sm:max-w-[260px]"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[13.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-l2)] border border-transparent hover:border-[var(--border-subtle)] data-[popup-open]:bg-[var(--bg-l2)] data-[popup-open]:border-[var(--border-subtle)] transition-all max-w-[200px] sm:max-w-[280px]"
           >
-            <span
-              className="w-1.5 h-1.5 rounded-full bg-[var(--success)] shrink-0"
-              aria-hidden="true"
-            />
-            <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+            <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" strokeWidth={1.8} />
             <span className="truncate">{selectedModelDisplay}</span>
-            {selectedModelId === 'auto' && (
-              <span className="hidden lg:inline text-[11px] px-1.5 py-0.5 rounded-md shrink-0 bg-[var(--bg-l3)] text-[var(--text-secondary)]">
-                Model Router
-              </span>
-            )}
             <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
           </PopoverTrigger>
 
@@ -273,16 +321,23 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                                 <div className="flex-1 min-w-0">
                                   <div className="flex items-center justify-between gap-2">
                                     <span className="text-sm font-medium truncate text-[var(--text-primary)]">
-                                      {isAuto ? 'Auto Router (mode-aware)' : model.id}
+                                      {getModelDisplayName(model)}
                                     </span>
-                                    <ComboboxItemIndicator>
-                                      <Check className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
-                                    </ComboboxItemIndicator>
+                                    <span className="inline-flex items-center gap-1.5 shrink-0">
+                                      {model.loaded && (
+                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                                          Loaded
+                                        </span>
+                                      )}
+                                      <ComboboxItemIndicator>
+                                        <Check className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                                      </ComboboxItemIndicator>
+                                    </span>
                                   </div>
                                   <p className="text-xs mt-0.5 leading-snug truncate text-[var(--text-secondary)]">
                                     {isAuto
                                       ? 'Mode-aware routing across Model Router providers'
-                                      : `Provider: ${model.owned_by}`}
+                                      : `Provider: ${formatProviderLabel(model.owned_by, model)}`}
                                   </p>
                                 </div>
                               </ComboboxItem>
@@ -298,39 +353,35 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           </PopoverPortal>
         </PopoverRoot>
 
-        {/* Heavy / Escalate Tier Toggle */}
-        <button
-          type="button"
-          onClick={onToggleEscalate}
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-all shrink-0 ${
-            escalate
-              ? isDark
-                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.15)]'
-                : 'bg-amber-50 border-amber-300 text-amber-800 shadow-sm'
-              : isDark
-              ? 'bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.08] text-zinc-400 hover:text-zinc-200'
-              : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-600 hover:text-slate-900'
-          }`}
-          title={
-            escalate
-              ? 'Heavy / Escalate ON — routing to high-capability tier (manual model still overrides if pinned)'
-              : 'Toggle Heavy / Escalate to route to high-capability models on demand'
-          }
-          aria-pressed={escalate}
-        >
-          <Flame className={`w-3.5 h-3.5 ${escalate ? 'text-amber-400' : 'opacity-65'}`} />
-          <span className="hidden sm:inline">Heavy</span>
-        </button>
+        {escalate && (
+          <button
+            type="button"
+            onClick={onToggleEscalate}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border border-[var(--warning)] bg-[var(--bg-l2)] text-[var(--warning)] transition-colors"
+            title="Heavy / Deep Reasoning active — click to turn off"
+            aria-pressed={escalate}
+          >
+            <Flame className="w-3 h-3" />
+            <span>Heavy</span>
+          </button>
+        )}
+
+        {(incognito || activeConversation?.incognito) && (
+          <span
+            data-testid="header-incognito-badge"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)]"
+            title="Incognito chat — zero memory reads or writes"
+          >
+            <EyeOff className="w-3 h-3" />
+            <span>Incognito</span>
+          </span>
+        )}
 
         {currentNotebook && (
           <button
             type="button"
             onClick={() => onEditNotebook(currentNotebook)}
-            className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-medium border transition-colors ${
-              isDark
-                ? 'bg-indigo-500/10 border-indigo-500/25 text-indigo-300 hover:bg-indigo-500/15'
-                : 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
-            }`}
+            className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--accent-text)] hover:bg-[var(--bg-l3)] transition-colors"
             title="Active Notebook — click to edit instructions"
           >
             <BookMarked className="w-3 h-3" />
@@ -339,45 +390,30 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         )}
       </div>
 
-      {/* Right Header Actions */}
-      <div className="flex items-center gap-1.5 shrink-0">
-        {/* Command Palette Trigger */}
-        <button
-          type="button"
-          onClick={onOpenCommandPalette}
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-            isDark
-              ? 'bg-white/[0.03] border-white/[0.07] text-zinc-400 hover:text-white hover:bg-white/[0.07]'
-              : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-50'
-          }`}
-          title="Open Command Palette & Full-Text Search (Ctrl+K)"
-        >
-          <Search className="w-3.5 h-3.5" />
-          <span className="hidden lg:inline">Search</span>
-          <kbd
-            className={`hidden sm:inline-flex items-center gap-0.5 text-[10px] font-mono px-1 py-0.2 rounded ${
-              isDark ? 'bg-white/[0.06] text-zinc-400' : 'bg-slate-100 text-slate-500'
-            }`}
+      {/* Right: Calm, Uncluttered Actions */}
+      <div className="flex items-center gap-1 shrink-0">
+        {!routerOnline && (
+          <span
+            role="status"
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-medium border border-[var(--warning)] bg-[var(--bg-l2)] text-[var(--warning)] me-1"
+            title="Model Router is offline"
           >
-            <Command className="w-2.5 h-2.5" />K
-          </kbd>
-        </button>
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--warning)]" />
+            <span className="hidden sm:inline">Router Offline</span>
+          </span>
+        )}
 
-        {/* One-Click Memory Extraction Button */}
-        {onExtractMemory && (
+        {onOpenBrowser && (
           <button
             type="button"
-            disabled={!activeConversation || activeConversation.id.startsWith('temp-')}
-            onClick={onExtractMemory}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
-              isDark
-                ? 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-900/[0.05]'
-            }`}
-            title="Extract durable facts from this chat to Basic Memory"
+            data-testid="header-open-browser-btn"
+            onClick={onOpenBrowser}
+            title="Open live embedded browser"
+            aria-label="Open Browser"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)]"
           >
-            <BookmarkPlus className="w-3.5 h-3.5 text-sky-400" />
-            <span className="hidden xl:inline">Extract Memory</span>
+            <Globe className="w-3.5 h-3.5 text-[var(--accent-text)]" aria-hidden="true" />
+            <span className="hidden lg:inline">Open Browser</span>
           </button>
         )}
 
@@ -392,7 +428,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             }}
           >
             <PopoverTrigger
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] data-[popup-open]:bg-[var(--bg-l3)] data-[popup-open]:text-[var(--text-primary)]"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] data-[popup-open]:bg-[var(--bg-l2)] data-[popup-open]:text-[var(--text-primary)]"
               title="Voice & Speed settings"
               aria-label="Voice & Speed settings"
             >
@@ -561,7 +597,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         {/* Export Menu (Base UI Menu) */}
         <MenuRoot modal={false}>
           <MenuTrigger
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] data-[popup-open]:bg-[var(--bg-l3)] data-[popup-open]:text-[var(--text-primary)]"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] data-[popup-open]:bg-[var(--bg-l2)] data-[popup-open]:text-[var(--text-primary)]"
             title="Export chat or notebook as Markdown or PDF"
           >
             <Download className="w-3.5 h-3.5" />
@@ -616,18 +652,52 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           </MenuPortal>
         </MenuRoot>
 
-        <button
-          onClick={onNewChat}
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-            isDark
-              ? 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
-              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-900/[0.05]'
-          }`}
-          title="Start new chat"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">New</span>
-        </button>
+        {/* Overflow More Menu (Secondary Actions) */}
+        <MenuRoot modal={false}>
+          <MenuTrigger
+            aria-label="More chat actions"
+            title="More chat actions"
+            className="flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] data-[popup-open]:bg-[var(--bg-l2)] data-[popup-open]:text-[var(--text-primary)] transition-colors"
+          >
+            <MoreHorizontal className="w-4 h-4" />
+          </MenuTrigger>
+
+          <MenuPortal>
+            <MenuPositioner align="end" side="bottom">
+              <MenuPopup className="w-60">
+                <MenuGroup>
+                  <MenuGroupLabel>Chat Options</MenuGroupLabel>
+                  <MenuItem onClick={onToggleEscalate} className="justify-between">
+                    <span className="inline-flex items-center gap-2">
+                      <Flame className="w-3.5 h-3.5 text-[var(--warning)]" />
+                      <span>Heavy / Deep Reasoning</span>
+                    </span>
+                    {escalate && <Check className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
+                  </MenuItem>
+
+                  {hasSavedMessages && onExtractMemory && (
+                    <MenuItem onClick={onExtractMemory}>
+                      <BookmarkPlus className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                      <span>Extract Memory</span>
+                    </MenuItem>
+                  )}
+
+                  <MenuItem onClick={onOpenCommandPalette}>
+                    <Search className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                    <span>Command Palette (Ctrl+K)</span>
+                  </MenuItem>
+
+                  <MenuSeparator />
+
+                  <MenuItem onClick={onNewChat}>
+                    <Plus className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                    <span>New Chat (Ctrl+N)</span>
+                  </MenuItem>
+                </MenuGroup>
+              </MenuPopup>
+            </MenuPositioner>
+          </MenuPortal>
+        </MenuRoot>
       </div>
     </header>
   );

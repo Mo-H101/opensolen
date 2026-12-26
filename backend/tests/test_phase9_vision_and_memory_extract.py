@@ -190,9 +190,10 @@ def test_multimodal_chat_stream_payload_and_fts_exclusion(
     assert len(user_wire_msgs) == 1
     content_parts = user_wire_msgs[0]["content"]
     assert isinstance(content_parts, list)
-    assert content_parts[0] == {"type": "text", "text": "What is in this chart?"}
-    assert content_parts[1]["type"] == "image_url"
-    assert content_parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert {"type": "text", "text": "What is in this chart?"} in content_parts
+    image_parts = [p for p in content_parts if p.get("type") == "image_url"]
+    assert len(image_parts) == 1
+    assert image_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
 
     # Verify messages.content & messages_fts NEVER store base64 data
     conn = get_connection()

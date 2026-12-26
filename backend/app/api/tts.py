@@ -75,10 +75,17 @@ async def speak_text(req: SpeakRequest):
             detail="Neural TTS timed out; falling back to local browser speech.",
         ) from exc
     except (TTSSynthesisError, Exception) as exc:
-        logger.warning("Neural TTS synthesis failed: %s", redact_text(str(exc)))
+        safe_err = redact_text(str(exc)).strip()
+        logger.warning("Neural TTS synthesis failed: %s", safe_err)
+        detail_msg = (
+            f"Neural TTS synthesis failed: {safe_err[:240]}"
+            if safe_err
+            else "Neural TTS is temporarily unavailable; falling back to local browser speech."
+        )
         raise HTTPException(
             status_code=503,
-            detail="Neural TTS is temporarily unavailable; falling back to local browser speech.",
+            detail=detail_msg,
+            headers={"X-OpenSolen-TTS-Status": "synthesis_error"},
         ) from exc
 
     return Response(

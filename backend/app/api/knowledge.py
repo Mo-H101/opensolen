@@ -16,13 +16,21 @@ from app.services.knowledge.exceptions import (
     KnowledgeError,
     UnsupportedDocumentError,
 )
-from app.services.knowledge.ingestion import delete_source, ingest_document
+from app.services.knowledge.ingestion import (
+    delete_source,
+    fast_stage_document,
+    index_staged_document_vectors,
+    ingest_document,
+)
 from app.services.knowledge.repository import list_sources
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 
+# Track background ONNX embedding tasks so they are never garbage-collected mid-run.
+_BACKGROUND_INDEX_TASKS: set[asyncio.Task] = set()
 
-def _upload_and_ingest(
+
+def _upload_and_stage(
     filename: str | None,
     data: bytes,
     content_type: str | None,
@@ -32,12 +40,29 @@ def _upload_and_ingest(
     retention_policy: Optional[str] = None,
 ):
     stored = save_file(filename=filename, data=data, mime_type=content_type)
-    return ingest_document(
+    return fast_stage_document(
         stored,
         notebook_id=notebook_id,
         conversation_id=conversation_id,
         retention_policy=retention_policy,
     )
+
+
+def _schedule_background_vector_indexing(
+    source_id: str,
+    filename: str,
+    chunks: list[dict],
+) -> None:
+    if not chunks:
+        return
+    try:
+        task = asyncio.create_task(
+            asyncio.to_thread(index_staged_document_vectors, source_id, filename, chunks)
+        )
+        _BACKGROUND_INDEX_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_INDEX_TASKS.discard)
+    except RuntimeError:
+        pass
 
 
 @router.post("/upload")
@@ -48,13 +73,15 @@ async def upload_knowledge(
     retention_policy: Optional[str] = Form(default=None),
 ):
     """
-    One-step upload to File Vault + PDF/text ingestion into ChromaDB.
-    Runs CPU-bound extraction and embedding off the event loop via asyncio.to_thread.
+    Fast non-blocking upload to File Vault + immediate text extraction (< 2s).
+    Returns HTTP 200 right away with `status="ready"` so the user can chat with
+    the document immediately while optional ChromaDB ONNX vector indexing runs
+    asynchronously in the background.
     """
     try:
         data = await file.read()
-        return await asyncio.to_thread(
-            _upload_and_ingest,
+        result, chunks = await asyncio.to_thread(
+            _upload_and_stage,
             file.filename,
             data,
             file.content_type,
@@ -62,6 +89,13 @@ async def upload_knowledge(
             conversation_id=conversation_id,
             retention_policy=retention_policy,
         )
+        if chunks and result.get("source_id"):
+            _schedule_background_vector_indexing(
+                str(result["source_id"]),
+                str(result.get("filename") or result.get("display_name") or "document"),
+                chunks,
+            )
+        return result
     except DuplicateDocumentError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except (InvalidExtensionError, InvalidMimeTypeError, UnsupportedDocumentError) as exc:

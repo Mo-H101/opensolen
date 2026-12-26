@@ -18,9 +18,19 @@ export interface DesktopBootstrapPayload {
   ipcHeader: string;
 }
 
+interface TauriEventPayload<T> {
+  payload: T;
+}
+
 interface TauriInvokeRuntime {
   core?: {
     invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+  event?: {
+    listen?: <T>(
+      event: string,
+      handler: (event: TauriEventPayload<T>) => void
+    ) => Promise<() => void>;
   };
 }
 
@@ -33,6 +43,7 @@ let _bootstrapState: DesktopBootstrapPayload | null = null;
 let _bootstrapPromise: Promise<DesktopBootstrapPayload | null> | null = null;
 let _exchangeDone = false;
 let _lastActiveWorkKey: string | null = null;
+let _lastBootstrapError: string | null = null;
 
 function getTauriInvoke(): (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>) | null {
   if (typeof window === 'undefined') {
@@ -52,11 +63,27 @@ function getTauriInvoke(): (<T>(cmd: string, args?: Record<string, unknown>) => 
 }
 
 export function isTauriDesktopRuntime(): boolean {
-  return getTauriInvoke() !== null;
+  if (typeof window === 'undefined') {
+    return false;
+  }
+  return (
+    getTauriInvoke() !== null ||
+    '__TAURI_INTERNALS__' in window ||
+    '__TAURI__' in window
+  );
 }
 
-async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Promise<void> {
-  if (_exchangeDone) return;
+export function isTauriDesktop(): boolean {
+  return isTauriDesktopRuntime();
+}
+
+function extractPortLabel(apiBaseUrl: string): string {
+  const match = apiBaseUrl.match(/:(\d+)(?:\/|$)/);
+  return match ? ` on :${match[1]}` : '';
+}
+
+async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Promise<boolean> {
+  if (_exchangeDone) return true;
   const base = state.apiBaseUrl.replace(/\/+$/, '');
   const exchangeUrl = base ? `${base}/api/auth/desktop-exchange` : '/api/auth/desktop-exchange';
   try {
@@ -69,15 +96,20 @@ async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Pro
     });
     if (res.ok) {
       _exchangeDone = true;
-    } else {
-      console.warn(
-        `[OpenSolen Desktop] desktop-exchange returned HTTP ${res.status}; falling back to IPC header auth.`
-      );
+      _lastBootstrapError = null;
+      return true;
     }
+    _lastBootstrapError = `desktop-exchange HTTP ${res.status}`;
+    console.warn(
+      `[OpenSolen Desktop] desktop-exchange returned HTTP ${res.status}; falling back to IPC header auth.`
+    );
+    return false;
   } catch (err) {
     // Non-fatal: subsequent API requests still carry the module-private IPC header
     const detail = err instanceof Error ? err.message : String(err);
+    _lastBootstrapError = `Backend unreachable${extractPortLabel(base)} (${detail})`;
     console.warn(`[OpenSolen Desktop] desktop-exchange request failed: ${detail}`);
+    return false;
   }
 }
 
@@ -88,6 +120,9 @@ async function performDesktopCookieExchange(state: DesktopBootstrapPayload): Pro
  */
 export async function initDesktopBootstrap(): Promise<boolean> {
   if (_bootstrapState) {
+    if (!_exchangeDone) {
+      await performDesktopCookieExchange(_bootstrapState);
+    }
     return true;
   }
   if (_bootstrapPromise) {
@@ -110,6 +145,7 @@ export async function initDesktopBootstrap(): Promise<boolean> {
         typeof payload.ipcHeader !== 'string' ||
         !payload.ipcHeader.trim()
       ) {
+        _lastBootstrapError = 'get_desktop_bootstrap returned an incomplete payload';
         console.warn('[OpenSolen Desktop] get_desktop_bootstrap returned an incomplete payload.');
         return null;
       }
@@ -125,6 +161,7 @@ export async function initDesktopBootstrap(): Promise<boolean> {
       return normalized;
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
+      _lastBootstrapError = `get_desktop_bootstrap failed: ${detail}`;
       console.warn(`[OpenSolen Desktop] get_desktop_bootstrap IPC failed: ${detail}`);
       return null;
     } finally {
@@ -134,6 +171,58 @@ export async function initDesktopBootstrap(): Promise<boolean> {
 
   const result = await _bootstrapPromise;
   return result !== null;
+}
+
+/**
+ * Force a fresh desktop IPC bootstrap + cookie exchange (e.g. after Tray
+ * Restart Services invalidates the previous backend's session cookie/token).
+ */
+export async function reinitDesktopBootstrap(): Promise<boolean> {
+  _bootstrapState = null;
+  _bootstrapPromise = null;
+  _exchangeDone = false;
+  _lastBootstrapError = null;
+  const ok = await initDesktopBootstrap();
+  return ok && _exchangeDone;
+}
+
+export function getLastDesktopBootstrapError(): string | null {
+  return _lastBootstrapError;
+}
+
+export interface StartupServiceStateSnapshot {
+  state: string;
+  detail: string;
+  port: number;
+  managed: boolean;
+}
+
+export interface StartupStatusSnapshot {
+  freellmapi: StartupServiceStateSnapshot;
+  backend: StartupServiceStateSnapshot;
+  backend_ready: boolean;
+  warning?: string | null;
+  error?: string | null;
+  opensolen_root?: string;
+  logs_dir?: string;
+}
+
+/** Query live backend/router process status from the Tauri ServiceSupervisor. */
+export async function getDesktopStartupStatus(): Promise<StartupStatusSnapshot | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke<StartupStatusSnapshot>('get_startup_status');
+  } catch {
+    return null;
+  }
+}
+
+/** Trigger the Tauri ServiceSupervisor to respawn failed or stopped services. */
+export async function retryDesktopServices(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('retry_services');
 }
 
 export function getDesktopApiBaseUrl(): string | null {
@@ -207,6 +296,13 @@ export async function syncDesktopActiveWork(
  * Returns `{ restarted: true, mode: 'desktop' }` in Tauri mode or
  * `{ restarted: false, mode: 'browser', message }` in browser mode.
  */
+export interface DesktopRestartServicesPayload {
+  restarted?: boolean;
+  backendReady?: boolean;
+  backendUrl?: string;
+  message?: string;
+}
+
 export async function restartDesktopServices(): Promise<{
   restarted: boolean;
   mode: 'desktop' | 'browser';
@@ -221,7 +317,26 @@ export async function restartDesktopServices(): Promise<{
     };
   }
   try {
-    await invoke<void>('restart_services');
+    const RESTART_TIMEOUT_MS = 40_000;
+    const payload = await Promise.race<DesktopRestartServicesPayload | void>([
+      invoke<DesktopRestartServicesPayload | void>('restart_services'),
+      new Promise<never>((_, reject) =>
+        window.setTimeout(
+          () => reject(new Error('Service restart timed out. Please check desktop logs and try again.')),
+          RESTART_TIMEOUT_MS
+        )
+      ),
+    ]);
+    // Reset cached desktop bootstrap so fresh ephemeral IPC credentials are fetched on reload
+    _bootstrapState = null;
+    _exchangeDone = false;
+    if (payload && typeof payload === 'object') {
+      return {
+        restarted: payload.restarted !== false,
+        mode: 'desktop',
+        message: payload.message || 'OpenSolen services restarted cleanly.',
+      };
+    }
     return {
       restarted: true,
       mode: 'desktop',
@@ -231,7 +346,7 @@ export async function restartDesktopServices(): Promise<{
     return {
       restarted: false,
       mode: 'desktop',
-      message: err instanceof Error ? err.message : 'Service restart failed.',
+      message: err instanceof Error ? err.message : String(err || 'Service restart failed.'),
     };
   }
 }
@@ -311,10 +426,171 @@ export async function exportHtmlToDesktopPdf(
   };
 }
 
+/**
+ * Open a validated external `http://` or `https://` URL in the OS default browser
+ * via Tauri's `open_external_url` command. Returns `true` if handled natively.
+ */
+export async function openDesktopExternalUrl(url: string): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    return false;
+  }
+  try {
+    await invoke<void>('open_external_url', { url });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Open a session-exported `.pdf`, `.md`, or `.txt` file in the OS default viewer
+ * via Tauri's `open_exported_file` command. Returns `true` if handled natively.
+ */
+export async function openDesktopExportedFile(path: string): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke || !path.trim()) {
+    return false;
+  }
+  try {
+    await invoke<void>('open_exported_file', { path });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Open the native Windows Select Folder dialog via Tauri's `pick_workspace_folder`
+ * command. Returns the selected folder path, or `null` if cancelled or running in browser mode.
+ */
+export async function pickDesktopWorkspaceFolder(): Promise<string | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    return null;
+  }
+  try {
+    const selected = await invoke<string | null>('pick_workspace_folder');
+    if (typeof selected === 'string' && selected.trim()) {
+      return selected.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export interface EmbeddedBrowserInfo {
+  cdpPort: number;
+  cdpUrl: string;
+  url: string;
+}
+
+export interface BrowserNavigatedEvent {
+  url: string;
+  title: string;
+}
+
+export async function openEmbeddedBrowser(
+  url: string,
+  x: number,
+  y: number,
+  width: number,
+  height: number
+): Promise<EmbeddedBrowserInfo | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return invoke<EmbeddedBrowserInfo>('open_embedded_browser', {
+    url,
+    x,
+    y,
+    width,
+    height,
+  });
+}
+
+export async function setEmbeddedBrowserBounds(
+  x: number,
+  y: number,
+  width: number,
+  height: number
+): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('set_embedded_browser_bounds', { x, y, width, height });
+}
+
+export async function setEmbeddedBrowserVisible(visible: boolean): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('set_embedded_browser_visible', { visible });
+}
+
+export async function embeddedBrowserNavigate(url: string): Promise<EmbeddedBrowserInfo | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return invoke<EmbeddedBrowserInfo>('embedded_browser_navigate', { url });
+}
+
+export async function embeddedBrowserNavAction(
+  action: 'back' | 'forward' | 'reload'
+): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('embedded_browser_nav_action', { action });
+}
+
+export async function closeEmbeddedBrowser(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('close_embedded_browser');
+}
+
+export async function getEmbeddedBrowserCdpInfo(): Promise<EmbeddedBrowserInfo | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return invoke<EmbeddedBrowserInfo | null>('get_embedded_browser_cdp_info');
+}
+
+export async function listenEmbeddedBrowserNavigated(
+  handler: (payload: BrowserNavigatedEvent) => void
+): Promise<(() => void) | null> {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as { __TAURI__?: TauriInvokeRuntime };
+  const listenFn = win.__TAURI__?.event?.listen;
+  if (typeof listenFn !== 'function') return null;
+  try {
+    return await listenFn<BrowserNavigatedEvent>('opensolen-browser-navigated', (evt) => {
+      if (evt && evt.payload) {
+        handler(evt.payload);
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function listenDesktopServicesRestarted(
+  handler: () => void
+): Promise<(() => void) | null> {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as { __TAURI__?: TauriInvokeRuntime };
+  const listenFn = win.__TAURI__?.event?.listen;
+  if (typeof listenFn !== 'function') return null;
+  try {
+    return await listenFn<unknown>('opensolen-services-restarted', () => {
+      handler();
+    });
+  } catch {
+    return null;
+  }
+}
+
 /** Test-only reset helper for Vitest isolation. */
 export function resetDesktopBootstrapForTests(): void {
   _bootstrapState = null;
   _bootstrapPromise = null;
   _exchangeDone = false;
   _lastActiveWorkKey = null;
+  _lastBootstrapError = null;
 }

@@ -16,6 +16,12 @@ from app.services import tts as tts_service
 
 @pytest.fixture(autouse=True)
 def isolated_tts_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.core.config import settings as _cfg
+    for _attr in ("packs_path", "packs_dir"):
+        if isinstance(getattr(type(_cfg), _attr, None), property):
+            monkeypatch.setattr(type(_cfg), _attr, property(lambda self: tmp_path / "packs"))
+        elif hasattr(_cfg, _attr):
+            monkeypatch.setattr(_cfg, _attr, str(tmp_path / "packs") if _attr.endswith("_dir") else tmp_path / "packs")
     """Isolate TTS models directory, provider defaults, caches, and lazy engines."""
     models_dir = tmp_path / "tts_models"
     models_dir.mkdir(parents=True, exist_ok=True)
@@ -141,7 +147,7 @@ def test_kokoro_engine_synthesizes_wav_and_uses_lru_cache(
     assert len(fake_kokoro.calls) == 1
     assert fake_kokoro.calls[0] == {
         "text": "Hello Open Solen with Fast A P I!",
-        "sid": 0,
+        "sid": 3,
         "speed": 1.25,
     }
 

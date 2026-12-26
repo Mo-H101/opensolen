@@ -45,12 +45,14 @@ describe('ChatHeader', () => {
     await user.click(screen.getByText('gemini/gemini-2.5-pro'));
     expect(props.onSelectModel).toHaveBeenCalledWith('gemini/gemini-2.5-pro');
 
-    // Heavy / Escalate toggle
-    await user.click(screen.getByRole('button', { name: /Heavy/i }));
+    // Heavy / Deep Reasoning toggle via More menu
+    await user.click(screen.getByRole('button', { name: /More chat actions/i }));
+    await user.click(await screen.findByText(/Heavy \/ Deep Reasoning/i));
     expect(props.onToggleEscalate).toHaveBeenCalledTimes(1);
 
-    // Command Palette button
-    await user.click(screen.getByTitle(/Open Command Palette/i));
+    // Command Palette trigger via More menu
+    await user.click(screen.getByRole('button', { name: /More chat actions/i }));
+    await user.click(await screen.findByText(/Command Palette/i));
     expect(props.onOpenCommandPalette).toHaveBeenCalledTimes(1);
 
     // Export menu -> MD and PDF

@@ -289,17 +289,17 @@ class Settings(BaseSettings):
 
     # Phase 8: Mode-Aware Model Routing & Heavy/Escalate Tier
     model_routing_enabled: bool = True
-    model_route_general: str = "groq/llama-3.1-8b-instant,gemini/gemini-2.0-flash,auto"
-    model_route_coding: str = "deepseek/deepseek-chat,groq/llama-3.3-70b-versatile,gemini/gemini-2.5-flash,auto"
-    model_route_research: str = "gemini/gemini-2.5-flash,groq/llama-3.3-70b-versatile,auto"
-    model_route_tutor: str = "gemini/gemini-2.0-flash,groq/llama-3.3-70b-versatile,auto"
-    model_route_agent: str = "gemini/gemini-2.5-pro,deepseek/deepseek-chat,groq/llama-3.3-70b-versatile,auto"
-    model_route_heavy: str = "gemini/gemini-2.5-pro,deepseek/deepseek-reasoner,groq/llama-3.3-70b-versatile,auto"
+    model_route_general: str = "auto"
+    model_route_coding: str = "auto"
+    model_route_research: str = "auto"
+    model_route_tutor: str = "auto"
+    model_route_agent: str = "auto"
+    model_route_heavy: str = "auto"
 
     # Phase 9: Multimodal Vision & Image Attachments
     max_image_upload_mb: int = 5
-    model_route_vision: str = "gemini/gemini-2.5-flash,gemini/gemini-2.0-flash,auto"
-    model_route_vision_heavy: str = "gemini/gemini-2.5-pro,gemini/gemini-2.5-flash,gemini/gemini-2.0-flash,auto"
+    model_route_vision: str = "gemini/gemini-2.5-flash,auto"
+    model_route_vision_heavy: str = "gemini/gemini-2.5-pro,gemini/gemini-2.5-flash,auto"
 
     # Phase 10: Deep Research Mode & Policy-Gated Sandboxed Terminal Tool
     deep_research_max_queries: int = 5
@@ -311,7 +311,7 @@ class Settings(BaseSettings):
     terminal_max_output_bytes: int = 65536
 
     # v1.9: OS-Level Terminal Isolation (Docker & WSL2 Backends for opensolen_run_command)
-    terminal_isolation_mode: str = "local"
+    terminal_isolation_mode: str = "auto"
     terminal_docker_image: str = "python:3.12-slim"
     terminal_docker_network: str = "none"
     terminal_docker_memory: str = "512m"
@@ -376,6 +376,7 @@ class Settings(BaseSettings):
     opensolen_tailscale_hostname: str = ""
     opensolen_lan_host: str = ""
     opensolen_allowed_hosts: str = ""
+    opensolen_remote_access_enabled: bool = False
     opensolen_trust_proxy_headers: bool = False
     opensolen_serve_frontend: bool = False
     opensolen_frontend_dist_dir: str = "../frontend/dist"
@@ -412,6 +413,10 @@ class Settings(BaseSettings):
     @property
     def personas_file_path(self) -> Path:
         return (self.app_data_path / "personas.json").resolve()
+
+    @property
+    def personal_memory_db_path(self) -> Path:
+        return (self.app_data_path / "personal_memory.db").resolve()
 
     @property
     def packs_path(self) -> Path:

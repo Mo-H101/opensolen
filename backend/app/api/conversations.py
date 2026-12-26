@@ -1,5 +1,5 @@
 import asyncio
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -25,6 +25,7 @@ class CreateConversationRequest(BaseModel):
     assistant: str = "auto"
     title: str = Field(default="New Conversation", max_length=200)
     notebook_id: Optional[int] = None
+    incognito: bool = False
 
 
 class RenameConversationRequest(BaseModel):
@@ -34,6 +35,10 @@ class RenameConversationRequest(BaseModel):
 class SelectBranchRequest(BaseModel):
     message_id: Optional[int] = None
     leaf_id: Optional[int] = None
+
+
+class SuppressMemoryRequest(BaseModel):
+    memory_id: str = Field(..., min_length=1, max_length=128)
 
 
 @router.get("")
@@ -61,6 +66,7 @@ async def create_conversation_endpoint(
         assistant=req.assistant,
         title=req.title.strip() or "New Conversation",
         notebook_id=req.notebook_id,
+        incognito=req.incognito,
     )
     conv["messages"] = []
     return conv
@@ -204,6 +210,24 @@ async def export_conversation_endpoint(
     )
 
 
+@router.get("/{conversation_id}/messages/{message_id}/report-export")
+async def export_conversation_message_research_report_endpoint(
+    conversation_id: str,
+    message_id: int,
+    format: Literal["md", "txt", "html"] = Query(default="md"),
+    pdf_mode: bool = Query(default=True),
+):
+    """Export a persisted Deep Research report attached to a conversation message."""
+    from app.api.research import export_saved_research_report_endpoint
+
+    return await export_saved_research_report_endpoint(
+        conversation_id=conversation_id,
+        message_id=message_id,
+        format=format,
+        pdf_mode=pdf_mode,
+    )
+
+
 @router.post("/{conversation_id}/extract-memory")
 async def extract_memory_endpoint(conversation_id: str):
     """
@@ -225,11 +249,56 @@ async def extract_memory_endpoint(conversation_id: str):
         raise HTTPException(status_code=502, detail=str(exc))
 
 
+@router.get("/{conversation_id}/derived-memories")
+async def get_derived_memories_endpoint(conversation_id: str):
+    """Return Personal Intelligence facts & directives originated by this conversation."""
+    from app.services.personal_intelligence import personal_intelligence_store
+
+    return await asyncio.to_thread(
+        personal_intelligence_store.get_derived_memories_for_conversation,
+        conversation_id,
+    )
+
+
+@router.post("/{conversation_id}/suppress-memory")
+async def suppress_memory_endpoint(conversation_id: str, body: SuppressMemoryRequest):
+    """Suppress a specific personal memory/directive for this conversation only."""
+    from app.services.chat.conversation import suppress_memory_for_conversation
+
+    try:
+        suppressed = await asyncio.to_thread(
+            suppress_memory_for_conversation,
+            conversation_id,
+            body.memory_id,
+        )
+        return {"conversation_id": conversation_id, "suppressed_memory_ids": suppressed}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.delete("/{conversation_id}")
-async def delete_conversation_endpoint(conversation_id: str):
+async def delete_conversation_endpoint(
+    conversation_id: str,
+    delete_derived_memories: bool = Query(default=False),
+):
     stop_generation(conversation_id)
     approval_broker.cancel_for_conversation(conversation_id)
     deleted = delete_conversation(conversation_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Conversation not found.")
-    return {"deleted": True, "id": conversation_id}
+
+    derived_deleted = {"deleted_facts": 0, "deleted_directives": 0}
+    if delete_derived_memories:
+        from app.services.personal_intelligence import personal_intelligence_store
+
+        derived_deleted = await asyncio.to_thread(
+            personal_intelligence_store.delete_derived_memories_for_conversation,
+            conversation_id,
+        )
+
+    return {
+        "deleted": True,
+        "id": conversation_id,
+        "deleted_derived_facts": derived_deleted["deleted_facts"],
+        "deleted_derived_directives": derived_deleted["deleted_directives"],
+    }

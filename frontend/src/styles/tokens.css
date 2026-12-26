@@ -2,8 +2,8 @@
  * OpenSolen v2.0 — Luxury Editorial 21-Token Design System (M3.1 / SPEC_03)
  *
  * Palettes:
- *   - atelier-clay (Default, matches brand.json)
- *   - doomsday-parchment (Alternate, matches brand.json)
+ *   - atelier-clay (Default, Terracotta Orange emblem, matches brand.json)
+ *   - doomsday-parchment (Emerald Pine alternate, matches brand.json)
  *
  * Persian/Farsi Cursive Safety:
  *   Every text and surface color token is a 100% solid opaque 6-digit hex (#RRGGBB).
@@ -66,6 +66,10 @@
   --success: #66B18F;
   --warning: #DFB054;
   --danger: #EE6A74;
+  --logo-arc-start: #C86446;
+  --logo-arc-end: #E88D6B;
+  --logo-highlight: #FDE4C8;
+  --logo-bg: #141413;
 }
 
 /* ============================================================================
@@ -96,10 +100,14 @@
   --success: #0E3B2C;
   --warning: #82530A;
   --danger: #AF2138;
+  --logo-arc-start: #9E462C;
+  --logo-arc-end: #D97757;
+  --logo-highlight: #F5C3A6;
+  --logo-bg: #FAF8F5;
 }
 
 /* ============================================================================
- * 3. Alternate Palette — Doomsday & Parchment (Dark)
+ * 3. Alternate Palette — Emerald Pine (Dark; key: doomsday-parchment)
  * ============================================================================ */
 :root[data-palette='doomsday-parchment'],
 :root[data-palette='doomsday-parchment'][data-theme='dark'] {
@@ -126,10 +134,14 @@
   --success: #7CC474;
   --warning: #E0B155;
   --danger: #EE6A74;
+  --logo-arc-start: #10B981;
+  --logo-arc-end: #34D399;
+  --logo-highlight: #D1FAE5;
+  --logo-bg: #101614;
 }
 
 /* ============================================================================
- * 4. Alternate Palette — Doomsday & Parchment (Light)
+ * 4. Alternate Palette — Emerald Pine (Light; key: doomsday-parchment)
  * ============================================================================ */
 :root[data-palette='doomsday-parchment'][data-theme='light'] {
   color-scheme: light;
@@ -155,6 +167,10 @@
   --success: #2B6E2E;
   --warning: #82530A;
   --danger: #AF2138;
+  --logo-arc-start: #0E5A42;
+  --logo-arc-end: #10B981;
+  --logo-highlight: #6EE7B7;
+  --logo-bg: #F8F6F2;
 }
 
 /* ============================================================================

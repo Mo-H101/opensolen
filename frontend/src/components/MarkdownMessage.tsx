@@ -11,10 +11,13 @@ import {
   ExternalLink,
   Eye,
   Image as ImageIcon,
+  Loader2,
   WrapText,
 } from 'lucide-react';
+import { showAppToast } from './ui/Toast';
 import { extractProseTextFromNode, resolveBlockDir } from '../utils/bidi';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { handleExternalLinkClick } from '../utils/externalLinks';
 import {
   getExtensionForLanguage,
   highlightCodeWithShiki,
@@ -28,6 +31,103 @@ interface MarkdownMessageProps {
   isStreaming?: boolean;
   onPreviewArtifact?: (artifact: ArtifactPayload) => void;
   hasAttachedImages?: boolean;
+}
+
+export function slugifyHeading(text: string): string {
+  return (
+    (text || '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, '-')
+      .replace(/^-+|-+$/g, '') || 'section'
+  );
+}
+
+/**
+ * Deterministic Mermaid sanitizer that repairs common LLM syntax slips
+ * before passing diagram code to `mermaid.render()`.
+ */
+const MERMAID_NODE_SENSITIVE_RE = /[()\/:,+{}<>;#@=&"]/;
+const MERMAID_EDGE_SENSITIVE_RE = /[()\/:,+{};"']/;
+
+export function sanitizeMermaidCode(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .split('\n')
+    .map((line) => {
+      const trimmedLine = line.trim();
+      if (!trimmedLine || trimmedLine.startsWith('%%')) {
+        return line;
+      }
+
+      let out = line;
+      // 1. Sequence diagram arrow typos like `A-->>[label]() B` or `A-->>[label] B` -> `A-->>B: label`
+      out = out.replace(
+        /([A-Za-z0-9_.-]+)\s*(-->>|->>|-->|->)\s*\[([^\]\n]+)\]\s*(?:\(\))?\s+([A-Za-z0-9_.-]+)(?!\s*\[)/g,
+        (_m, src: string, arrow: string, label: string, dst: string) => {
+          const cleanLabel = label.trim();
+          if (arrow === '-->>' || arrow === '->>') {
+            return `${src}${arrow}${dst}: ${cleanLabel}`;
+          }
+          return `${src} ${arrow}|${cleanLabel}| ${dst}`;
+        }
+      );
+      // 2. Flowchart edge-label typo `-->[label] Node` -> `-->|label| Node`
+      out = out.replace(
+        /(-->|---|==>|-.->|->)\s*\[([^\]\n]+)\]\s*/g,
+        (_m, arrow: string, label: string) => `${arrow}|${label.trim()}| `
+      );
+      // 3. Sequence arrow dangling `-->>[label]()` without target -> `-->>`
+      out = out.replace(/(-->>|->>)\[[^\]\n]*\]\(\)/g, '$1');
+
+      // 4. Quote unquoted edge labels `|label|` containing Mermaid-sensitive characters
+      out = out.replace(
+        /(-->|---|==>|-.->|->|<-->|o--o|x--x|--x|--o)\s*\|([^|\n]+)\|/g,
+        (_m, arrow: string, rawLabel: string) => {
+          const trimmed = rawLabel.trim();
+          if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+            return `${arrow}|${trimmed}|`;
+          }
+          if (MERMAID_EDGE_SENSITIVE_RE.test(trimmed)) {
+            return `${arrow}|"${trimmed.replace(/"/g, "'")}"|`;
+          }
+          return `${arrow}|${trimmed}|`;
+        }
+      );
+
+      // 5. Quote rectangular node labels `ID[label]` containing Mermaid-sensitive characters
+      //    while excluding already-quoted `["..."]`, subroutines `[[...]]`, cylinders `[(...)]`,
+      //    and parallelograms/trapezoids `[/.../]`, `[\...\]`, `[/...\]`, `[\.../]`.
+      out = out.replace(
+        /(\b[A-Za-z0-9_]+)\[(?!\[)([^\]\n]+)\](?!\])/g,
+        (match, nodeId: string, rawLabel: string) => {
+          const trimmed = rawLabel.trim();
+          if (!trimmed) return match;
+          // Already quoted
+          if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+            return match;
+          }
+          // Cylinder syntax `ID[(label)]`
+          if (trimmed.length >= 2 && trimmed.startsWith('(') && trimmed.endsWith(')')) {
+            return match;
+          }
+          // Parallelogram / trapezoid syntax `ID[/label/]`, `ID[\label\]`, `ID[/label\]`, `ID[\label/]`
+          if (
+            trimmed.length >= 2 &&
+            (trimmed.startsWith('/') || trimmed.startsWith('\\')) &&
+            (trimmed.endsWith('/') || trimmed.endsWith('\\'))
+          ) {
+            return match;
+          }
+          if (MERMAID_NODE_SENSITIVE_RE.test(trimmed)) {
+            return `${nodeId}["${trimmed.replace(/"/g, "'")}"]`;
+          }
+          return match;
+        }
+      );
+
+      return out;
+    })
+    .join('\n');
 }
 
 function resolveArtifactLanguage(rawLang: string): ArtifactLanguage | null {
@@ -135,15 +235,24 @@ const CodeBlock: React.FC<{
   onPreviewArtifact?: (artifact: ArtifactPayload) => void;
 }> = ({ language, code, isDark, isStreaming = false, onPreviewArtifact }) => {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [downloadState, setDownloadState] = useState<'idle' | 'downloading' | 'downloaded' | 'failed'>('idle');
   const [wrapped, setWrapped] = useState(false);
   const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
+  const downloadPhaseTimerRef = useRef<number | null>(null);
+  const downloadResetTimerRef = useRef<number | null>(null);
   const previewLang = resolveArtifactLanguage(language);
 
   useEffect(() => {
     return () => {
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
+      }
+      if (downloadPhaseTimerRef.current !== null) {
+        window.clearTimeout(downloadPhaseTimerRef.current);
+      }
+      if (downloadResetTimerRef.current !== null) {
+        window.clearTimeout(downloadResetTimerRef.current);
       }
     };
   }, []);
@@ -180,16 +289,44 @@ const CodeBlock: React.FC<{
   };
 
   const handleDownload = () => {
+    if (downloadPhaseTimerRef.current !== null) {
+      window.clearTimeout(downloadPhaseTimerRef.current);
+      downloadPhaseTimerRef.current = null;
+    }
+    if (downloadResetTimerRef.current !== null) {
+      window.clearTimeout(downloadResetTimerRef.current);
+      downloadResetTimerRef.current = null;
+    }
     const ext = getExtensionForLanguage(language);
-    const blob = new Blob([code], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `opensolen-snippet.${ext}`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    const filename = ext === 'mmd' ? 'diagram.mmd' : `snippet.${ext}`;
+    setDownloadState('downloading');
+    try {
+      const blob = new Blob([code], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      downloadPhaseTimerRef.current = window.setTimeout(() => {
+        downloadPhaseTimerRef.current = null;
+        setDownloadState('downloaded');
+        showAppToast(`Downloaded ${filename}`);
+        downloadResetTimerRef.current = window.setTimeout(() => {
+          setDownloadState('idle');
+          downloadResetTimerRef.current = null;
+        }, 2200);
+      }, 120);
+    } catch {
+      setDownloadState('failed');
+      showAppToast(`Download failed (${filename})`);
+      downloadResetTimerRef.current = window.setTimeout(() => {
+        setDownloadState('idle');
+        downloadResetTimerRef.current = null;
+      }, 2200);
+    }
   };
 
   return (
@@ -239,12 +376,42 @@ const CodeBlock: React.FC<{
           <button
             type="button"
             onClick={handleDownload}
-            className="flex items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors px-2 py-0.5 rounded-md"
+            disabled={downloadState === 'downloading'}
+            aria-live="polite"
+            data-testid="code-download-btn"
+            className="flex items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors px-2 py-0.5 rounded-md disabled:opacity-75"
             title={`Download .${getExtensionForLanguage(language)}`}
-            aria-label="Download code snippet"
+            aria-label={
+              downloadState === 'downloading'
+                ? 'Downloading code snippet'
+                : downloadState === 'downloaded'
+                ? `Downloaded .${getExtensionForLanguage(language)}`
+                : 'Download code snippet'
+            }
           >
-            <Download className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Download</span>
+            {downloadState === 'downloading' ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)]" />
+                <span>Downloading…</span>
+              </>
+            ) : downloadState === 'downloaded' ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                <span className="text-emerald-500 font-medium">
+                  Downloaded .{getExtensionForLanguage(language)}
+                </span>
+              </>
+            ) : downloadState === 'failed' ? (
+              <>
+                <Download className="w-3.5 h-3.5 text-[var(--danger)]" />
+                <span className="text-[var(--danger)]">Failed</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Download</span>
+              </>
+            )}
           </button>
           <button
             type="button"
@@ -339,6 +506,15 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
     return normalizeMathDelimiters(completed);
   }, [content, isStreaming]);
 
+  // Per-render deterministic slug counter so duplicate headings match ResearchReportPane TOC IDs
+  const headingSlugCounts = new Map<string, number>();
+  const nextHeadingId = (text: string): string => {
+    const base = slugifyHeading(text);
+    const count = (headingSlugCounts.get(base) || 0) + 1;
+    headingSlugCounts.set(base, count);
+    return count === 1 ? base : `${base}-${count}`;
+  };
+
   return (
     <div
       dir="auto"
@@ -381,6 +557,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
                   href={externalImg.url}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={(e) => handleExternalLinkClick(e, externalImg.url)}
                   data-testid="external-image-chip"
                   title={externalImg.url}
                   aria-label={`Open external image on ${externalImg.hostname}: ${externalImg.url}`}
@@ -421,22 +598,30 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
               {children}
             </h1>
           ),
-          h2: ({ children }) => (
-            <h2
-              dir={resolveBlockDir(extractProseTextFromNode(children))}
-              className="text-lg font-semibold tracking-tight pt-2 text-[var(--text-primary)]"
-            >
-              {children}
-            </h2>
-          ),
-          h3: ({ children }) => (
-            <h3
-              dir={resolveBlockDir(extractProseTextFromNode(children))}
-              className="text-base font-semibold tracking-tight pt-1.5 text-[var(--text-primary)]"
-            >
-              {children}
-            </h3>
-          ),
+          h2: ({ children }) => {
+            const headingText = extractProseTextFromNode(children);
+            return (
+              <h2
+                id={nextHeadingId(headingText)}
+                dir={resolveBlockDir(headingText)}
+                className="scroll-mt-4 text-lg font-semibold tracking-tight pt-2 text-[var(--text-primary)]"
+              >
+                {children}
+              </h2>
+            );
+          },
+          h3: ({ children }) => {
+            const headingText = extractProseTextFromNode(children);
+            return (
+              <h3
+                id={nextHeadingId(headingText)}
+                dir={resolveBlockDir(headingText)}
+                className="scroll-mt-4 text-base font-semibold tracking-tight pt-1.5 text-[var(--text-primary)]"
+              >
+                {children}
+              </h3>
+            );
+          },
           h4: ({ children }) => (
             <h4
               dir={resolveBlockDir(extractProseTextFromNode(children))}
@@ -500,6 +685,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
                 href={safeHref}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => handleExternalLinkClick(e, safeHref)}
                 className="underline underline-offset-2 text-[var(--accent-text)] hover:text-[var(--text-primary)] transition-colors"
               >
                 {children}

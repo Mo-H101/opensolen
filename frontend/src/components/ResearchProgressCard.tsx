@@ -101,6 +101,16 @@ export const ResearchProgressCard: React.FC<ResearchProgressCardProps> = ({
               {progress.sources.map((src) => {
                 const safeUrl = sanitizeHref(src.url);
                 if (!safeUrl) return null;
+                const domain = (() => {
+                  try {
+                    return new URL(safeUrl).hostname.replace(/^www\./i, '');
+                  } catch {
+                    return '';
+                  }
+                })();
+                const showDomain = Boolean(
+                  domain && !String(src.title || '').toLowerCase().includes(domain.toLowerCase())
+                );
                 return (
                   <li
                     key={`${src.index}-${safeUrl}`}
@@ -115,7 +125,12 @@ export const ResearchProgressCard: React.FC<ResearchProgressCardProps> = ({
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 truncate hover:underline text-[var(--text-primary)] hover:text-[var(--accent-text)]"
                     >
-                      <span className="truncate max-w-[360px]">{src.title}</span>
+                      <span className="truncate max-w-[300px]">{src.title}</span>
+                      {showDomain && (
+                        <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                          ({domain})
+                        </span>
+                      )}
                       <ExternalLink className="w-2.5 h-2.5 shrink-0 text-[var(--text-muted)] rtl:-scale-x-100" />
                     </a>
                   </li>

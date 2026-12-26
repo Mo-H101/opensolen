@@ -1,4 +1,4 @@
-import React, { useId, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { BRAND } from '../config/brand';
 import {
   BookMarked,
@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  FileText,
   Flame,
   ImageOff,
   Loader2,
@@ -20,7 +21,15 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { ImageAttachment, NotebookSummary, ToolApprovalRequest, resolveApiUrl } from '../api/opensolen';
+import {
+  ImageAttachment,
+  NotebookSummary,
+  ResearchPlanStep,
+  ResearchReport,
+  ToolApprovalRequest,
+  resolveApiUrl,
+} from '../api/opensolen';
+import { AutoContinueBar } from './AutoContinueBar';
 import {
   DialogBackdrop,
   DialogClose,
@@ -41,6 +50,7 @@ import { AgentPlanCard } from './AgentPlanCard';
 import type { ArtifactPayload } from './ArtifactPreviewPane';
 import { MarkdownMessage } from './MarkdownMessage';
 import { ReasoningBlock } from './ReasoningBlock';
+import { ResearchPlanCard } from './ResearchPlanCard';
 import { ResearchProgressCard } from './ResearchProgressCard';
 import { SourceCitationsPills } from './SourceCitationsPills';
 import { ToolActivityPills } from './ToolActivityPills';
@@ -67,9 +77,19 @@ interface MessageBubbleProps {
   onSubmitEdit: (idx: number) => void;
   onCopy: (msgId: string, content: string) => void;
   onRegenerate: (idx: number) => void;
+  onContinue?: (msg: UIMessage) => void;
   onFeedback: (msgId: string, type: 'up' | 'down') => void;
   onApprovalDecision: (approvalId: string, approved: boolean) => Promise<void>;
   onPreviewArtifact?: (artifact: ArtifactPayload) => void;
+  onStartResearch?: (payload: {
+    planId: string;
+    messageId?: number;
+    steps: ResearchPlanStep[];
+    additionalInstructions: string;
+    depthTier: 'focused' | 'comprehensive' | 'exhaustive';
+  }) => void;
+  onOpenResearchReport?: (report: ResearchReport) => void;
+  onOpenInSideBrowser?: (url: string, title?: string) => void;
   isSpeaking?: boolean;
   isLoadingSpeech?: boolean;
   ttsSupported?: boolean;
@@ -82,6 +102,10 @@ interface MessageBubbleProps {
     notebook_id?: number | null;
     new_notebook_name?: string | null;
   }) => Promise<void>;
+  onForgetMemory?: (id: string, kind: 'fact' | 'directive') => Promise<void> | void;
+  onSuppressMemory?: (id: string) => Promise<void> | void;
+  onApproveDirective?: (id: string) => Promise<void> | void;
+  onDismissDirective?: (id: string) => Promise<void> | void;
 }
 
 export const MessageBubble: React.FC<MessageBubbleProps> = ({
@@ -104,9 +128,13 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onSubmitEdit,
   onCopy,
   onRegenerate,
+  onContinue,
   onFeedback,
   onApprovalDecision,
   onPreviewArtifact,
+  onStartResearch,
+  onOpenResearchReport,
+  onOpenInSideBrowser,
   isSpeaking = false,
   isLoadingSpeech = false,
   ttsSupported = false,
@@ -119,9 +147,42 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   const headingId = useId();
   const [lightboxImage, setLightboxImage] = useState<ImageAttachment | null>(null);
   const [failedImageIds, setFailedImageIds] = useState<Record<string, boolean>>({});
+
+  const closeLightbox = () => {
+    setLightboxImage(null);
+    if (typeof document !== 'undefined') {
+      document.body.classList.remove('overflow-hidden', 'backdrop-blur-sm');
+    }
+  };
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeLightbox();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [lightboxImage]);
   const [showSaveNbPicker, setShowSaveNbPicker] = useState(false);
   const [newNotebookName, setNewNotebookName] = useState('');
   const [savingToNotebook, setSavingToNotebook] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  useEffect(() => {
+    if (!isLastStreaming) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setElapsedSeconds(0);
+    const timerId = window.setInterval(() => {
+      setElapsedSeconds(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(timerId);
+  }, [isLastStreaming, msg.id]);
 
   const branchCount = msg.branchCount ?? 1;
   const branchIndex = msg.branchIndex ?? 1;
@@ -215,13 +276,20 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
       }`}
     >
       {isUser ? (
-        <div className="ms-auto max-w-[82%] flex flex-col items-end">
+        <div
+          className={
+            editingMsgId === msg.id
+              ? 'w-full max-w-[min(640px,85%)] ms-auto flex flex-col items-end'
+              : 'ms-auto max-w-[82%] flex flex-col items-end'
+          }
+        >
           <h2 id={headingId} className="sr-only">
             You
           </h2>
           {editingMsgId === msg.id ? (
             <div
-              className={`w-full rounded-2xl border p-3 space-y-2.5 ${
+              data-testid="edit-message-container"
+              className={`w-full max-w-[min(640px,85%)] ms-auto rounded-2xl border p-3 space-y-2.5 ${
                 isDark
                   ? 'bg-[#16161D] border-indigo-500/40'
                   : 'bg-white border-indigo-300 shadow-sm'
@@ -230,7 +298,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               <textarea
                 dir="auto"
                 aria-label="Edit message"
-                rows={3}
+                rows={4}
                 value={editingMsgDraft}
                 onChange={(e) => onEditingDraftChange(e.target.value)}
                 onKeyDown={(e) => {
@@ -242,7 +310,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     onCancelEdit();
                   }
                 }}
-                className={`w-full resize-y bg-transparent text-[14px] leading-relaxed outline-none ${
+                className={`min-h-[96px] w-full resize-y bg-transparent text-[14px] leading-relaxed outline-none ${
                   isDark ? 'text-zinc-100' : 'text-slate-900'
                 }`}
               />
@@ -320,10 +388,31 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   })}
                 </div>
               )}
+              {msg.attachedFiles && msg.attachedFiles.length > 0 && (
+                <div className="flex flex-wrap justify-end gap-1.5 mb-2">
+                  {msg.attachedFiles.map((file) => (
+                    <div
+                      key={file.source_id || file.file_id || file.filename}
+                      data-testid="user-attached-file-card"
+                      className={`inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs ${
+                        isDark
+                          ? 'bg-[#18181F] border-white/[0.12] text-zinc-100'
+                          : 'bg-white border-slate-200/90 text-slate-800 shadow-sm'
+                      }`}
+                      title={file.filename}
+                    >
+                      <FileText className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                      <span className="font-medium max-w-[240px] truncate">
+                        {file.filename}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
               {msg.content && (
                 <div
                   dir="auto"
-                  className="px-4 py-3 rounded-xl text-[var(--prose-font-size,15px)] leading-relaxed whitespace-pre-wrap border border-[var(--user-bubble-border)] bg-[var(--user-bubble-bg)] text-[var(--text-primary)]"
+                  className="px-4 py-2.5 rounded-2xl text-[var(--prose-font-size,15px)] leading-[1.6] whitespace-pre-wrap border border-[var(--user-bubble-border)] bg-[var(--user-bubble-bg)] text-[var(--text-primary)]"
                 >
                   {msg.content}
                 </div>
@@ -377,15 +466,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
         </div>
       ) : (
         <div className="flex items-start gap-3.5 w-full">
-          <div
-            className={`mt-0.5 w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border ${
-              isDark
-                ? 'bg-[#121216] border-white/[0.09]'
-                : 'bg-white border-slate-200 shadow-sm'
-            }`}
-          >
+          <div className="mt-0.5 w-7 h-7 rounded-xl flex items-center justify-center shrink-0 border border-[var(--border-subtle)] bg-[var(--bg-l1)]">
             <OpenSolenLogo
-              size={20}
+              size={18}
               variant="color"
               isThinking={isLastStreaming}
               idPrefix={`msg-${msg.id}`}
@@ -450,7 +533,19 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               </span>
             </div>
 
-            <ResearchProgressCard progress={msg.researchProgress} isDark={isDark} />
+            {!msg.researchPlan && !msg.researchReport && (
+              <ResearchProgressCard progress={msg.researchProgress} isDark={isDark} />
+            )}
+
+            {msg.researchPlan && !msg.researchReport && onStartResearch && (
+              <ResearchPlanCard
+                plan={msg.researchPlan}
+                messageDbId={msg.dbId}
+                progress={msg.researchProgress}
+                isGenerating={isGenerating}
+                onStartResearch={onStartResearch}
+              />
+            )}
 
             <AgentPlanCard steps={msg.planSteps} isDark={isDark} />
 
@@ -471,7 +566,62 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               hasFinalAnswer={Boolean(msg.content && msg.content.trim().length > 0)}
             />
 
-            {shouldShowLoadingShimmer({
+            {msg.autoWebSearched && (
+              <div
+                data-testid="auto-web-search-chip"
+                className="mb-2 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l1)] text-[var(--text-secondary)]"
+              >
+                <Sparkles className="w-3 h-3 text-[var(--accent-text)] shrink-0" />
+                <span>Searched the web</span>
+              </div>
+            )}
+
+            {msg.researchReport ? (
+              <div className="space-y-3">
+                <p className="text-[var(--text-primary)] text-[var(--prose-font-size,15px)] leading-[1.68]">
+                  {msg.researchReport.summary ||
+                    msg.content ||
+                    "I've completed your research. Feel free to ask follow-up questions or request changes."}
+                </p>
+                <div
+                  data-testid="research-report-card"
+                  className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-4 py-3.5 flex items-center justify-between gap-3 hover:border-[var(--border-interactive)] transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] flex items-center justify-center shrink-0">
+                      <FileText className="w-5 h-5 text-[var(--accent-text)]" />
+                    </div>
+                    <div className="min-w-0 text-start">
+                      <div className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                        {msg.researchReport.title}
+                      </div>
+                      <div className="text-xs text-[var(--text-secondary)] mt-0.5">
+                        {msg.timestamp} · {msg.researchReport.used_sources?.length ?? 0} sources used
+                        {(msg.researchReport.total_scanned ?? 0) > (msg.researchReport.used_sources?.length ?? 0) && (
+                          <> · {msg.researchReport.total_scanned} scanned</>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  {onOpenResearchReport && (
+                    <button
+                      type="button"
+                      data-testid="open-research-report-btn"
+                      onClick={() => onOpenResearchReport(msg.researchReport!)}
+                      className="px-4 py-1.5 rounded-full text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 transition-all shrink-0"
+                    >
+                      Open
+                    </button>
+                  )}
+                </div>
+                <SourceCitationsPills
+                  sources={msg.sources}
+                  webSources={msg.webSources || msg.researchReport.used_sources}
+                  isDark={isDark}
+                  onOpenInSideBrowser={onOpenInSideBrowser}
+                />
+              </div>
+            ) : msg.researchPlan ? null : shouldShowLoadingShimmer({
               status: streamStatus ?? (isLastStreaming ? 'streaming' : 'idle'),
               latestAssistantContent: msg.content,
               latestAssistantReasoning: msg.reasoning,
@@ -480,9 +630,16 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 data-testid="loading-shimmer"
                 className="pt-1 flex items-center gap-2 text-xs font-medium text-[var(--accent-text)]"
               >
+                <Loader2
+                  data-testid="turn-activity-spinner"
+                  aria-hidden="true"
+                  className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)] shrink-0"
+                />
                 <span className="opensolen-shimmer-text">
                   {pendingApproval
                     ? 'Waiting for your approval…'
+                    : msg.statusLabel
+                    ? msg.statusLabel
                     : msg.toolActivities?.some((t) => t.status === 'running')
                     ? 'Running tool…'
                     : msg.planSteps?.some((s) => s.status === 'in_progress')
@@ -493,9 +650,15 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     ? 'Reasoning deeply…'
                     : 'Thinking…'}
                 </span>
+                <span
+                  data-testid="turn-elapsed-timer"
+                  className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]"
+                >
+                  {elapsedSeconds}s
+                </span>
               </div>
             ) : (
-              <div className="text-[var(--text-primary)]">
+              <div className="text-[var(--text-primary)] text-[var(--prose-font-size,15px)] leading-[1.68]">
                 {msg.content && (
                   <MarkdownMessage
                     content={msg.content}
@@ -504,6 +667,60 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     onPreviewArtifact={onPreviewArtifact}
                     hasAttachedImages={Boolean(msg.images && msg.images.length > 0)}
                   />
+                )}
+                {isLastStreaming && (
+                  <div
+                    data-testid="streaming-activity-indicator"
+                    className="mt-2 flex items-center gap-2 text-xs font-medium text-[var(--accent-text)]"
+                  >
+                    <Loader2
+                      data-testid="turn-activity-spinner"
+                      aria-hidden="true"
+                      className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)] shrink-0"
+                    />
+                    <span>{msg.statusLabel || 'Generating…'}</span>
+                    <span
+                      data-testid="turn-elapsed-timer"
+                      className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]"
+                    >
+                      {elapsedSeconds}s
+                    </span>
+                  </div>
+                )}
+                {msg.modelSwitched && !isLastStreaming && (
+                  <div
+                    data-testid="model-switch-note"
+                    className="mt-2 inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]"
+                  >
+                    <Route className="w-3 h-3 text-[var(--accent-text)] shrink-0" />
+                    <span>Switched model to continue</span>
+                  </div>
+                )}
+                {!isLastStreaming && msg.incomplete && (
+                  onContinue ? (
+                    <AutoContinueBar
+                      onContinue={() => onContinue(msg)}
+                      disabled={isGenerating}
+                      durationSeconds={10}
+                      conversationKey={msg.id}
+                      reasonText={
+                        msg.incompleteReason === 'rate_limit'
+                          ? 'Paused — model rate limit reached. Your progress above was saved.'
+                          : 'Paused before completion. Your progress above was saved.'
+                      }
+                    />
+                  ) : (
+                    <div
+                      data-testid="incomplete-recovery-banner"
+                      className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] px-3.5 py-2.5 text-xs"
+                    >
+                      <span className="text-[var(--text-secondary)]">
+                        {msg.incompleteReason === 'rate_limit'
+                          ? 'Paused — model rate limit reached. Your progress above was saved.'
+                          : 'Paused before completion. Your progress above was saved.'}
+                      </span>
+                    </div>
+                  )
                 )}
                 {msg.memoryUpdates && msg.memoryUpdates.length > 0 && (
                   <div
@@ -572,7 +789,12 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     })}
                   </div>
                 )}
-                <SourceCitationsPills sources={msg.sources} isDark={isDark} />
+                <SourceCitationsPills
+                  sources={msg.sources}
+                  webSources={msg.webSources}
+                  isDark={isDark}
+                  onOpenInSideBrowser={onOpenInSideBrowser}
+                />
               </div>
             )}
 
@@ -639,7 +861,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       </PopoverPortal>
                     </PopoverRoot>
                   )}
-                <div className={`flex items-center gap-1 transition-opacity ${isSpeaking || isLoadingSpeech ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100'}`}>
+                <div className={`flex items-center gap-1 transition-opacity ${isSpeaking || isLoadingSpeech || isLatestAssistant ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100'}`}>
                 <button
                   type="button"
                   onClick={() => onCopy(msg.id, msg.content)}
@@ -746,22 +968,28 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
         </div>
       )}
 
-      {/* Image Lightbox Modal (Base UI Dialog) */}
-      <DialogRoot
-        open={Boolean(lightboxImage)}
-        onOpenChange={(open) => {
-          if (!open) setLightboxImage(null);
-        }}
-      >
-        <DialogPortal>
-          <DialogBackdrop className="bg-black/80" />
-          {lightboxImage && (
+      {/* Image Lightbox Modal (unmounts backdrop & blur overlay immediately on close) */}
+      {lightboxImage && (
+        <DialogRoot
+          open={true}
+          onOpenChange={(open) => {
+            if (!open) closeLightbox();
+          }}
+        >
+          <DialogPortal>
+            <DialogBackdrop
+              data-testid="image-lightbox-backdrop"
+              onClick={closeLightbox}
+              className="bg-black/80"
+            />
             <DialogPopup
+              data-testid="image-lightbox-modal"
               aria-label={lightboxImage.filename}
               className="max-w-[90vw] max-h-[90vh] w-auto border-0 bg-transparent shadow-none p-2 flex flex-col items-center"
             >
               <div className="w-full flex justify-end mb-2">
                 <DialogClose
+                  onClick={closeLightbox}
                   className="p-1.5 rounded-lg bg-[var(--bg-l3)] text-[var(--text-primary)] hover:bg-[var(--bg-l2)] border border-[var(--border-subtle)] transition-colors"
                   aria-label="Close image preview"
                 >
@@ -777,9 +1005,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 {lightboxImage.filename}
               </div>
             </DialogPopup>
-          )}
-        </DialogPortal>
-      </DialogRoot>
+          </DialogPortal>
+        </DialogRoot>
+      )}
     </article>
   );
 };

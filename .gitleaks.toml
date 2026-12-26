@@ -15,4 +15,5 @@ paths = [
 ]
 regexes = [
   '''freellmapi-replace-me''',
+  '''EchoLeak''',
 ]

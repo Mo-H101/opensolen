@@ -6,14 +6,23 @@ _active_generations: Dict[str, asyncio.Task] = {}
 _cancel_events: Dict[str, asyncio.Event] = {}
 
 
-def start_generation(conversation_id: str) -> asyncio.Event:
-    """Register the current asyncio task and return a cancel event for this conversation."""
-    task = asyncio.current_task()
+def start_generation(
+    conversation_id: str,
+    *,
+    task: asyncio.Task | None = None,
+) -> asyncio.Event:
+    """Register the current or provided asyncio task and return a cancel event for this conversation."""
+    resolved_task = task if task is not None else asyncio.current_task()
     cancel_event = asyncio.Event()
     _cancel_events[conversation_id] = cancel_event
-    if task is not None:
-        _active_generations[conversation_id] = task
+    if resolved_task is not None:
+        _active_generations[conversation_id] = resolved_task
     return cancel_event
+
+
+def register_generation_task(conversation_id: str, task: asyncio.Task) -> None:
+    """Associate a background asyncio.Task with an already-started generation."""
+    _active_generations[conversation_id] = task
 
 
 def finish_generation(conversation_id: str) -> None:

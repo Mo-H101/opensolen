@@ -401,8 +401,10 @@ def test_packs_manifest_contains_exact_four_tier2_packs_and_ohf_notice():
         "browser-playwright",
     }
     assert "COMMERCIAL_USE.md" in (packs["voice-fa-piper"].get("provenance_notice") or "")
-    assert "piper-helper.exe" in packs["voice-fa-piper"]["verified_executables"]
-    assert "chromium/chrome.exe" in packs["browser-playwright"]["verified_executables"]
+    fa_files = packs["voice-fa-piper"].get("files") or []
+    assert any(f.get("name") == "piper_windows_amd64.zip" and len(f.get("sha256") or "") == 64 for f in fa_files)
+    assert any(f.get("name") == "fa_IR-amir-medium.onnx" and len(f.get("sha256") or "") == 64 for f in fa_files)
+    assert packs["browser-playwright"].get("install_method") == "playwright_cli" or "chromium/chrome.exe" in packs["browser-playwright"]["verified_executables"]
 
 
 def test_pack_disk_space_guard_rejects_low_free_space(tmp_path: Path):
@@ -677,3 +679,26 @@ async def test_pack_http_range_pause_resume_completes_cleanly(tmp_path: Path):
     assert mgr.is_installed("rag-bge-small") is True
     installed_model = tmp_path / "packs" / "rag-bge-small" / "model.onnx"
     assert installed_model.read_bytes() == payload_data
+
+
+@pytest.mark.asyncio
+async def test_pack_hf_regional_cdn_host_allowed_and_lookalike_blocked():
+    from app.services.packs.download_manager import PackSecurityError, validate_pack_url
+
+    async def _public_dns(_host: str, _port: int) -> list[str]:
+        return ["52.84.125.10"]
+
+    good_host = "ea.aws.cdn.hf.co"
+    bad_host = "evil-cdn.hf.co.attacker.invalid"
+
+    scheme, host, port, ip = await validate_pack_url(
+        f"https://{good_host}/repos/test/model.onnx",
+        dns_resolver=_public_dns,
+    )
+    assert (scheme, host, port, ip) == ("https", good_host, 443, "52.84.125.10")
+
+    with pytest.raises(PackSecurityError):
+        await validate_pack_url(
+            f"https://{bad_host}/model.onnx",
+            dns_resolver=_public_dns,
+        )

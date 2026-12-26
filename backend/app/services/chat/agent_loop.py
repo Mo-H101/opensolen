@@ -29,6 +29,7 @@ from fastapi import Request
 import logging
 
 from app.core.config import settings
+from app.services.browser_live import browser_live_broker
 from app.services.chat.conversation import add_message
 from app.services.continuity.context_manager import compact_chat_history
 from app.services.files.exceptions import (
@@ -42,13 +43,19 @@ from app.services.files.service import save_image_file
 from app.services.llm.freellmapi_client import FreeLLMAPIError, freellmapi_client
 
 logger = logging.getLogger(__name__)
+from app.services.mcp.compactor import (
+    compact_playwright_output,
+    summarize_browser_tool_step,
+)
 from app.services.mcp.manager import (
     IMAGE_CAPTURED_PLACEHOLDER,
     mcp_manager,
     select_relevant_server_ids,
 )
+from app.services.chat.smart_intent import detect_smart_tool_groups
 from app.services.mcp.policy import (
     approval_broker,
+    describe_tool_action_plain_english,
     format_display_name,
     is_tool_denied,
     requires_approval,
@@ -199,6 +206,12 @@ class AgentLoopOutcome:
     tool_events: list[dict[str, Any]] = field(default_factory=list)
     plan_steps: list[dict[str, str]] = field(default_factory=list)
     captured_images: list[dict[str, Any]] = field(default_factory=list)
+    incomplete: bool = False
+    incomplete_reason: Optional[str] = None
+    resume_available: bool = False
+    accumulated_reasoning: str = ""
+    model_switches: list[dict[str, Any]] = field(default_factory=list)
+    captured_web_sources: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _normalize_plan_steps(raw_steps: Any) -> list[dict[str, str]]:
@@ -240,12 +253,166 @@ def _summarize_tool_output(output: str, max_len: int = 240) -> str:
     return compact[: max_len - 3].rstrip() + "..."
 
 
+_INTERNAL_XML_TAG_RE = re.compile(r"</?(?:untrusted_web_sources|untrusted_tool_output)[^>]*>", re.IGNORECASE)
+AGENT_MODE_MAX_HISTORY_TOKENS = 8000
+PRIOR_MESSAGE_MAX_CHARS = 2400
+
+
 def _bound_tool_output(output: str, max_chars: int = MAX_TOOL_OUTPUT_CHARS) -> str:
     text = str(output or "")
     if len(text) <= max_chars:
         return text
     omitted = len(text) - max_chars
     return f"{text[:max_chars]}\n[... truncated {omitted} characters to protect context window ...]"
+
+
+def _compact_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
+    """Compact OpenAI function tool schema descriptions to stay within free-tier TPM limits."""
+    if not isinstance(tool, dict) or tool.get("type") != "function":
+        return tool
+    fn = tool.get("function")
+    if not isinstance(fn, dict):
+        return tool
+    compact_fn: dict[str, Any] = {"name": fn.get("name", "")}
+    desc = " ".join(str(fn.get("description") or "").split()).strip()
+    if desc:
+        compact_fn["description"] = desc[:140].rstrip() + ("..." if len(desc) > 140 else "")
+    params = fn.get("parameters")
+    if isinstance(params, dict):
+        compact_params: dict[str, Any] = {"type": params.get("type", "object")}
+        props = params.get("properties")
+        if isinstance(props, dict):
+            compact_props: dict[str, Any] = {}
+            for pname, pspec in props.items():
+                if not isinstance(pspec, dict):
+                    compact_props[pname] = pspec
+                    continue
+                cp: dict[str, Any] = {}
+                for keep_k in ("type", "enum", "items"):
+                    if keep_k in pspec:
+                        cp[keep_k] = pspec[keep_k]
+                pdesc = " ".join(str(pspec.get("description") or "").split()).strip()
+                if pdesc:
+                    cp["description"] = pdesc[:80].rstrip() + ("..." if len(pdesc) > 80 else "")
+                compact_props[pname] = cp
+            compact_params["properties"] = compact_props
+        if params.get("required"):
+            compact_params["required"] = list(params["required"])
+        compact_fn["parameters"] = compact_params
+    return {"type": "function", "function": compact_fn}
+
+
+def _compact_tool_schemas(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [_compact_tool_schema(t) for t in tools]
+
+
+def _truncate_oversized_history_messages(
+    messages: list[dict[str, Any]],
+    *,
+    max_prior_chars: int = PRIOR_MESSAGE_MAX_CHARS,
+) -> list[dict[str, Any]]:
+    """
+    Truncate huge prior assistant/tool messages (such as prior Deep Research reports)
+    in conversation history so follow-up turns never exceed free-tier request-size limits.
+    Always preserves leading system messages and the latest user message verbatim.
+    """
+    if len(messages) <= 2:
+        return list(messages)
+    last_user_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx].get("role") == "user":
+            last_user_idx = idx
+            break
+    out: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        role = str(msg.get("role") or "")
+        content = msg.get("content")
+        if (
+            role in ("assistant", "tool")
+            and idx != last_user_idx
+            and isinstance(content, str)
+            and len(content) > max_prior_chars
+        ):
+            omitted = len(content) - max_prior_chars
+            trimmed = (
+                content[:max_prior_chars].rstrip()
+                + f"\n[... earlier message condensed by {omitted} chars to fit context limits ...]"
+            )
+            out.append({**msg, "content": trimmed})
+        else:
+            out.append(msg)
+    return out
+
+
+def normalize_tool_call_signature(tool_name: str, parsed_args: Any) -> tuple[str, str]:
+    """Canonical `(tool_name, sorted_json_args)` signature for duplicate-call detection."""
+    name = str(tool_name or "").strip()
+    try:
+        norm_args = json.dumps(parsed_args if parsed_args is not None else {}, sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:
+        norm_args = str(parsed_args)
+    return (name, norm_args)
+
+
+def prune_rolling_tool_history(
+    messages: list[dict[str, Any]],
+    *,
+    max_old_non_browser_chars: int = 2_500,
+) -> list[dict[str, Any]]:
+    """
+    Rolling historical tool-result pruner (Task AA):
+    - Compacts EVERY older `playwright__browser_*` (or `playwright__*`) tool message
+      (all except the single most recent browser tool message) into a crisp 1-line
+      summary so multi-step browsing never compounds huge DOM snapshots.
+    - Caps older non-browser tool messages (from earlier turns before the last user
+      message) exceeding `max_old_non_browser_chars` (default 2,500 chars) to a
+      concise summary.
+    - Keeps the single most recent browser tool result completely intact.
+    """
+    if not messages:
+        return []
+
+    last_browser_tool_idx = -1
+    last_user_idx = -1
+    for idx, msg in enumerate(messages):
+        role = str(msg.get("role") or "").lower()
+        if role == "user":
+            last_user_idx = idx
+        elif role == "tool":
+            tname = str(msg.get("name") or "").lower()
+            if tname.startswith("playwright__"):
+                last_browser_tool_idx = idx
+
+    pruned: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        role = str(msg.get("role") or "").lower()
+        if role != "tool":
+            pruned.append(msg)
+            continue
+        tname = str(msg.get("name") or "")
+        content = msg.get("content")
+        if not isinstance(content, str):
+            pruned.append(msg)
+            continue
+        if tname.lower().startswith("playwright__"):
+            if idx != last_browser_tool_idx:
+                if not content.startswith("[Earlier browser step compacted:"):
+                    summary = summarize_browser_tool_step(tname, content)
+                    pruned.append({**msg, "content": summary})
+                else:
+                    pruned.append(msg)
+            else:
+                pruned.append(msg)
+        elif idx < last_user_idx and len(content) > max_old_non_browser_chars:
+            omitted = len(content) - max_old_non_browser_chars
+            condensed = (
+                content[:max_old_non_browser_chars].rstrip()
+                + f"\n[... earlier tool result compacted ({omitted} chars omitted) ...]"
+            )
+            pruned.append({**msg, "content": condensed})
+        else:
+            pruned.append(msg)
+    return pruned
 
 
 def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
@@ -320,6 +487,76 @@ def _finalize_tool_calls(acc: dict[int, dict[str, Any]]) -> list[dict[str, Any]]
             }
         )
     return calls
+
+
+def _is_transient_rate_limit_error(err: Any) -> bool:
+    """Detect transient HTTP 429 / provider rate-limit errors suitable for failover/backoff."""
+    text = str(err or "").lower()
+    if not text:
+        return False
+    return (
+        "429" in text
+        or "rate limit" in text
+        or "rate_limit" in text
+        or "too many requests" in text
+        or "requests per minute" in text
+        or "quota" in text
+        or "cooldown" in text
+        or "free limits" in text
+    )
+
+
+def _is_handoff_eligible_error(err: Any) -> bool:
+    """Detect mid-stream or upstream errors eligible for seamless model handoff."""
+    if _is_transient_rate_limit_error(err):
+        return True
+    text = str(err or "").lower()
+    if not text:
+        return False
+    return any(
+        marker in text
+        for marker in (
+            "timeout",
+            "timed out",
+            "502",
+            "503",
+            "504",
+            "overloaded",
+            "stream error",
+            "connection",
+            "dropped",
+            "upstream",
+            "provider",
+            "temporarily unavailable",
+            "no healthy provider",
+        )
+    )
+
+
+def _strip_continuation_overlap(already_text: str, new_chunk: str) -> str:
+    """
+    If a handoff/continuation model accidentally echoes the tail of `already_text`
+    at the start of `new_chunk`, strip that duplicated prefix cleanly.
+    """
+    if not already_text or not new_chunk:
+        return new_chunk
+    # Check exact suffix-prefix overlap up to 160 chars (at least 4 chars to avoid false trims)
+    max_check = min(len(already_text), len(new_chunk), 160)
+    for overlap_len in range(max_check, 3, -1):
+        if already_text.endswith(new_chunk[:overlap_len]):
+            return new_chunk[overlap_len:]
+    # Also check whitespace-trimmed tail overlap
+    tail = already_text.rstrip()
+    lead = new_chunk.lstrip()
+    if tail and lead:
+        max_trimmed = min(len(tail), len(lead), 160)
+        for overlap_len in range(max_trimmed, 5, -1):
+            if tail.endswith(lead[:overlap_len]):
+                remainder = lead[overlap_len:]
+                if remainder and not already_text.endswith((" ", "\n")) and not remainder.startswith((" ", "\n", ".", ",", "!", "?", ":", ";")):
+                    return " " + remainder
+                return remainder
+    return new_chunk
 
 
 async def _stream_with_fallback(
@@ -405,6 +642,23 @@ async def achat_messages_with_fallback(
     raise last_exc
 
 
+def _could_be_pseudo_tool_prefix(text: str) -> bool:
+    stripped = (text or "").lstrip()
+    if not stripped:
+        return True
+    if len(stripped) > 260 or "\n\n" in stripped:
+        return False
+    low = stripped.lower()
+    return (
+        low.startswith("<")
+        or low.startswith("```")
+        or low.startswith("web_search")
+        or "web_search".startswith(low)
+        or low.startswith("search(")
+        or "search(".startswith(low)
+    )
+
+
 async def run_agentic_stream(
     *,
     conversation_id: str,
@@ -424,44 +678,106 @@ async def run_agentic_stream(
     run_id: Optional[str] = None,
     task_title: Optional[str] = None,
     approval_timeout_seconds: Optional[float] = None,
+    web_search_sources: Optional[list[dict[str, Any]]] = None,
+    web_search_query: Optional[str] = None,
+    browser_open: bool = False,
+    browser_url: Optional[str] = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """
     Yield `(event_name, payload_dict)` pairs for SSE streaming while running
     up to `settings.mcp_tool_max_rounds` (or `settings.agent_max_rounds` in
     Agent Mode) of MCP and virtual tool execution.
     """
-    candidates = list(model_candidates) if model_candidates else [model]
+    base_candidates = list(model_candidates) if model_candidates else [model]
+    # Enrich candidate pool with live cached router models for mid-stream handoff,
+    # keeping concrete live models BEFORE the generic 'auto' fallback.
+    concrete_candidates: list[str] = []
+    has_auto = False
+    for c in base_candidates:
+        if not c:
+            continue
+        if c == "auto":
+            has_auto = True
+        elif c not in concrete_candidates:
+            concrete_candidates.append(c)
+    for live_m in freellmapi_client.get_cached_model_ids():
+        if live_m and live_m != "auto" and live_m not in concrete_candidates:
+            concrete_candidates.append(live_m)
+    candidates: list[str] = list(concrete_candidates)
+    if has_auto or not candidates:
+        candidates.append("auto")
     active_model = candidates[0]
+    attempted_models: set[str] = set()
+    handoff_count = 0
+    max_handoffs_per_turn = 2
 
+    bounded_prompt = _truncate_oversized_history_messages(prompt_messages)
+    history_budget = (
+        min(int(settings.context_max_tokens), AGENT_MODE_MAX_HISTORY_TOKENS)
+        if agent_mode
+        else int(settings.context_max_tokens)
+    )
     working_messages = await compact_chat_history(
-        prompt_messages,
+        bounded_prompt,
         conversation_id=conversation_id,
         model=active_model,
+        max_tokens=history_budget,
+    )
+    smart_groups = detect_smart_tool_groups(
+        working_messages,
+        agent_mode=agent_mode,
+        browser_open=browser_open,
     )
     if "get_openai_tools" in mcp_manager.__dict__:
         active_tools = list(mcp_manager.get_openai_tools())
-    else:
+    elif agent_mode:
+        active_tools = list(mcp_manager.get_openai_tools(server_ids=None))
+    elif smart_groups["any_mcp"]:
         scoped_servers = select_relevant_server_ids(
             working_messages,
-            agent_mode=agent_mode,
+            agent_mode=False,
+            browser_open=browser_open,
         )
         active_tools = list(mcp_manager.get_openai_tools(server_ids=scoped_servers))
+    else:
+        active_tools = []
+
+    if browser_open and browser_url and str(browser_url).strip() and (agent_mode or smart_groups["playwright"]):
+        safe_browser_url = str(browser_url).strip()[:500]
+        working_messages = list(working_messages) + [
+            {
+                "role": "system",
+                "content": (
+                    f"Live embedded browser context: the user currently has the browser pane open at {safe_browser_url}. "
+                    "Use Playwright tools directly if the user asks to inspect or interact with it."
+                ),
+            }
+        ]
+
     existing_tool_names = {
         str((t.get("function") or {}).get("name") or "") for t in active_tools if isinstance(t, dict)
     }
-    for mem_schema in NATIVE_MEMORY_TOOL_SCHEMAS:
-        mname = str((mem_schema.get("function") or {}).get("name") or "")
-        if mname and mname not in existing_tool_names:
-            active_tools.append(mem_schema)
-            existing_tool_names.add(mname)
+    if agent_mode or smart_groups["memory"]:
+        for mem_schema in NATIVE_MEMORY_TOOL_SCHEMAS:
+            mname = str((mem_schema.get("function") or {}).get("name") or "")
+            if mname and mname not in existing_tool_names:
+                active_tools.append(mem_schema)
+                existing_tool_names.add(mname)
     if agent_mode:
         active_tools.append(OPENSOLEN_UPDATE_PLAN_TOOL_SCHEMA)
-    if settings.terminal_tool_enabled:
+    if settings.terminal_tool_enabled and (agent_mode or smart_groups["terminal"]):
         active_tools.append(OPENSOLEN_RUN_COMMAND_TOOL_SCHEMA)
+    if active_tools:
+        active_tools = _compact_tool_schemas(active_tools)
     max_rounds = max(
         1,
         int(settings.agent_max_rounds if agent_mode else settings.mcp_tool_max_rounds),
     )
+
+    pseudo_search_executed = False
+    active_web_sources: list[dict[str, Any]] = list(web_search_sources or [])
+    active_web_query = web_search_query or ""
+    last_succeeded_tool_sig: Optional[tuple[str, str]] = None
 
     for round_idx in range(1, max_rounds + 1):
         if cancel_event.is_set() or await _is_disconnected(request):
@@ -469,71 +785,286 @@ async def run_agentic_stream(
             return
 
         outcome.rounds = round_idx
-        payload: dict[str, Any] = {
-            "model": active_model,
-            "messages": working_messages,
-            "temperature": temperature,
-            "stream": True,
-        }
-        if active_tools:
-            payload["tools"] = active_tools
-
         round_text_parts: list[str] = []
+        buffered_pseudo_parts: list[str] = []
+        holding_pseudo_buffer = True
         tool_call_acc: dict[int, dict[str, Any]] = {}
         finish_reason: Optional[str] = None
 
-        async for used_model, chunk in _stream_with_fallback(payload, candidates):
-            active_model = used_model
-            if used_model != candidates[0] and used_model in candidates:
-                candidates = candidates[candidates.index(used_model):]
-            if cancel_event.is_set() or await _is_disconnected(request):
+        max_429_retries = 2
+        backoff_schedule = (2.0, 4.0)
+        attempt = 0
+        continuation_mode = False
+        need_overlap_trim = False
+
+        while True:
+            emitted_any_in_attempt = False
+            stream_err: Optional[str] = None
+            stream_exc: Optional[Exception] = None
+            attempted_models.add(active_model)
+
+            pruned_working = prune_rolling_tool_history(working_messages)
+            if continuation_mode and round_text_parts:
+                already_so_far = "".join(round_text_parts)
+                turn_messages = list(pruned_working) + [
+                    {"role": "assistant", "content": already_so_far},
+                    {
+                        "role": "system",
+                        "content": (
+                            "Continue seamlessly from the exact point where the previous assistant "
+                            "message stopped. Do NOT repeat text already written."
+                        ),
+                    },
+                ]
+            else:
+                turn_messages = pruned_working
+
+            payload: dict[str, Any] = {
+                "model": active_model,
+                "messages": turn_messages,
+                "temperature": temperature,
+                "stream": True,
+            }
+            if active_tools:
+                payload["tools"] = active_tools
+
+            remaining_candidates = [active_model] + [
+                c for c in candidates if c != active_model and c not in attempted_models
+            ]
+
+            try:
+                async for used_model, chunk in _stream_with_fallback(payload, remaining_candidates):
+                    if used_model != active_model:
+                        attempted_models.add(used_model)
+                        active_model = used_model
+                    if cancel_event.is_set() or await _is_disconnected(request):
+                        outcome.final_text = "".join(round_text_parts)
+                        outcome.stopped = True
+                        return
+
+                    chunk_type = chunk.get("type")
+                    if chunk_type == "meta":
+                        outcome.routed_via = chunk.get("routed_via")
+                        yield ("meta", {"routed_via": outcome.routed_via})
+                    elif chunk_type == "delta":
+                        emitted_any_in_attempt = True
+                        content = _INTERNAL_XML_TAG_RE.sub("", chunk.get("content") or "")
+                        reasoning = chunk.get("reasoning")
+                        delta_tool_calls = chunk.get("tool_calls")
+                        raw_chunk = chunk.get("chunk") or {}
+                        choices = raw_chunk.get("choices") or []
+                        if choices and isinstance(choices[0], dict):
+                            fr = choices[0].get("finish_reason")
+                            if fr:
+                                finish_reason = str(fr)
+
+                        if delta_tool_calls and isinstance(delta_tool_calls, list):
+                            _merge_tool_call_delta(tool_call_acc, delta_tool_calls)
+
+                        emit_content = ""
+                        if content:
+                            if need_overlap_trim:
+                                content = _strip_continuation_overlap("".join(round_text_parts), content)
+                                need_overlap_trim = False
+                            if content:
+                                round_text_parts.append(content)
+                                outcome.final_text = "".join(round_text_parts)
+                                if holding_pseudo_buffer:
+                                    buffered_pseudo_parts.append(content)
+                                    buffered_str = "".join(buffered_pseudo_parts)
+                                    if not _could_be_pseudo_tool_prefix(buffered_str):
+                                        emit_content = buffered_str
+                                        buffered_pseudo_parts.clear()
+                                        holding_pseudo_buffer = False
+                                else:
+                                    emit_content = content
+                        if reasoning:
+                            outcome.accumulated_reasoning += str(reasoning)
+
+                        delta_payload: dict[str, Any] = {}
+                        if emit_content:
+                            delta_payload["content"] = emit_content
+                        if reasoning:
+                            delta_payload["reasoning"] = reasoning
+                        if delta_payload:
+                            yield ("delta", delta_payload)
+                    elif chunk_type == "usage":
+                        yield ("usage", {"usage": chunk.get("usage")})
+                    elif chunk_type == "error":
+                        stream_err = str(chunk.get("error", "Stream error"))
+                        break
+            except asyncio.CancelledError:
+                outcome.final_text = "".join(round_text_parts)
                 outcome.stopped = True
-                return
+                raise
+            except FreeLLMAPIError as exc:
+                stream_err = str(exc)
+                stream_exc = exc
 
-            chunk_type = chunk.get("type")
-            if chunk_type == "meta":
-                outcome.routed_via = chunk.get("routed_via")
-                yield ("meta", {"routed_via": outcome.routed_via})
-            elif chunk_type == "delta":
-                content = chunk.get("content") or ""
-                reasoning = chunk.get("reasoning")
-                delta_tool_calls = chunk.get("tool_calls")
-                raw_chunk = chunk.get("chunk") or {}
-                choices = raw_chunk.get("choices") or []
-                if choices and isinstance(choices[0], dict):
-                    fr = choices[0].get("finish_reason")
-                    if fr:
-                        finish_reason = str(fr)
+            if stream_err is not None:
+                has_partial_progress = bool("".join(round_text_parts).strip()) or round_idx > 1
+                is_rate_limit = _is_transient_rate_limit_error(stream_err)
+                next_candidate = next(
+                    (c for c in candidates if c not in attempted_models),
+                    None,
+                )
 
-                if delta_tool_calls and isinstance(delta_tool_calls, list):
-                    _merge_tool_call_delta(tool_call_acc, delta_tool_calls)
+                # 1. Seamless mid-stream (or post-tool) model handoff when another candidate exists
+                if (
+                    _is_handoff_eligible_error(stream_err)
+                    and next_candidate is not None
+                    and handoff_count < max_handoffs_per_turn
+                ):
+                    from_model = active_model
+                    active_model = next_candidate
+                    handoff_count += 1
+                    reason_code = "rate_limit" if is_rate_limit else "provider_error"
+                    total_attempts = max(2, min(len(candidates), max_handoffs_per_turn + 1))
+                    step_num = min(handoff_count + 1, total_attempts)
+                    status_msg = f"Switching to fallback model ({step_num}/{total_attempts})…"
+                    switch_info = {
+                        "from_model": from_model,
+                        "to_model": active_model,
+                        "reason": reason_code,
+                        "attempt": step_num,
+                        "max_attempts": total_attempts,
+                        "message": status_msg,
+                    }
+                    outcome.model_switches.append(switch_info)
+                    yield ("model_switch", switch_info)
+                    yield (
+                        "status",
+                        {
+                            "stage": "model_switch",
+                            "message": status_msg,
+                            "attempt": step_num,
+                            "max_attempts": total_attempts,
+                            "to_model": active_model,
+                        },
+                    )
+                    if "".join(round_text_parts).strip():
+                        continuation_mode = True
+                        need_overlap_trim = True
+                    finish_reason = None
+                    continue
 
-                if content:
-                    round_text_parts.append(content)
+                # 2. Brief backoff retry if zero tokens emitted yet and retries remain
+                if (
+                    not emitted_any_in_attempt
+                    and not has_partial_progress
+                    and attempt < max_429_retries
+                    and is_rate_limit
+                ):
+                    delay = backoff_schedule[min(attempt, len(backoff_schedule) - 1)]
+                    attempt += 1
+                    logger.warning(
+                        "Transient 429/rate-limit on agent round %d (attempt %d/%d); retrying in %.1fs.",
+                        round_idx,
+                        attempt,
+                        max_429_retries + 1,
+                        delay,
+                    )
+                    try:
+                        await asyncio.wait_for(cancel_event.wait(), timeout=delay)
+                        outcome.final_text = "".join(round_text_parts)
+                        outcome.stopped = True
+                        return
+                    except asyncio.TimeoutError:
+                        pass
+                    if await _is_disconnected(request):
+                        outcome.final_text = "".join(round_text_parts)
+                        outcome.stopped = True
+                        return
+                    attempted_models.discard(active_model)
+                    tool_call_acc.clear()
+                    finish_reason = None
+                    continue
 
-                delta_payload: dict[str, Any] = {}
-                if content:
-                    delta_payload["content"] = content
-                if reasoning:
-                    delta_payload["reasoning"] = reasoning
-                if delta_payload:
-                    yield ("delta", delta_payload)
-            elif chunk_type == "usage":
-                yield ("usage", {"usage": chunk.get("usage")})
-            elif chunk_type == "error":
-                err_msg = redact_text(str(chunk.get("error", "Stream error")))
+                # 3. All models exhausted after partial progress -> preserve cleanly as incomplete!
+                if has_partial_progress:
+                    outcome.final_text = "".join(round_text_parts)
+                    outcome.incomplete = True
+                    outcome.incomplete_reason = "rate_limit" if is_rate_limit else "provider_error"
+                    outcome.resume_available = True
+                    return
+
+                # 4. Zero progress made and no fallback left
+                if stream_exc is not None:
+                    raise stream_exc
+                err_msg = redact_text(stream_err)
                 outcome.error = err_msg
                 yield ("error", {"error": err_msg})
                 return
+            break
 
         round_text = "".join(round_text_parts)
         tool_calls = _finalize_tool_calls(tool_call_acc)
 
-        if not tool_calls and finish_reason != "tool_calls":
-            outcome.final_text = round_text
-            return
-
         if not tool_calls:
+            from app.services.research import (
+                build_fast_web_search_context,
+                extract_pseudo_tool_query,
+                format_web_sources_payload,
+                is_raw_pseudo_tool_reply,
+                run_fast_web_search,
+                synthesize_fallback_web_answer,
+            )
+
+            if is_raw_pseudo_tool_reply(round_text):
+                extracted_q = extract_pseudo_tool_query(round_text) or active_web_query
+                if not active_web_sources and not pseudo_search_executed and extracted_q:
+                    pseudo_search_executed = True
+                    yield (
+                        "status",
+                        {
+                            "stage": "web_search",
+                            "message": "Searching the web…",
+                            "auto_web_search": True,
+                        },
+                    )
+                    try:
+                        fetched_sources, _ws_warn = await run_fast_web_search(
+                            extracted_q,
+                            cancel_event=cancel_event,
+                        )
+                        formatted_sources = format_web_sources_payload(fetched_sources, used=True)
+                        active_web_sources = formatted_sources
+                        active_web_query = extracted_q
+                        outcome.captured_web_sources = formatted_sources
+                        yield (
+                            "status",
+                            {
+                                "stage": "web_search_done",
+                                "message": "Searched the web",
+                                "auto_web_search": True,
+                                "source_count": len(formatted_sources),
+                            },
+                        )
+                        if formatted_sources:
+                            yield (
+                                "sources",
+                                {
+                                    "sources": [],
+                                    "web_sources": formatted_sources,
+                                },
+                            )
+                        ws_ctx = build_fast_web_search_context(extracted_q, fetched_sources)
+                        working_messages.append({"role": "system", "content": ws_ctx})
+                        buffered_pseudo_parts.clear()
+                        continue
+                    except Exception:
+                        logger.warning("Auto-intercepted pseudo-tool web search failed.", exc_info=True)
+
+                synthesized = synthesize_fallback_web_answer(
+                    extracted_q or active_web_query or "",
+                    active_web_sources,
+                )
+                outcome.final_text = synthesized
+                yield ("delta", {"content": synthesized})
+                return
+            if buffered_pseudo_parts:
+                yield ("delta", {"content": "".join(buffered_pseudo_parts)})
+                buffered_pseudo_parts.clear()
             outcome.final_text = round_text
             return
 
@@ -666,6 +1197,7 @@ async def run_agentic_stream(
                             "display_name": format_display_name("memory", canonical_mem_tool),
                             "arguments": parsed_args,
                             "reason": mem_reason,
+                            "summary": describe_tool_action_plain_english("memory", canonical_mem_tool, parsed_args),
                             "task_id": task_id,
                             "run_id": run_id,
                             "task_title": task_title,
@@ -890,6 +1422,7 @@ async def run_agentic_stream(
                     "display_name": "Run Terminal Command",
                     "arguments": display_args,
                     "reason": term_reason,
+                    "summary": describe_tool_action_plain_english("terminal", OPENSOLEN_RUN_COMMAND_TOOL_NAME, display_args),
                     "task_id": task_id,
                     "run_id": run_id,
                     "task_title": task_title,
@@ -1081,6 +1614,7 @@ async def run_agentic_stream(
                         "display_name": format_display_name(server_id, raw_tool_name),
                         "arguments": parsed_args,
                         "reason": approval_reason,
+                        "summary": describe_tool_action_plain_english(server_id, raw_tool_name, parsed_args),
                         "task_id": task_id,
                         "run_id": run_id,
                         "task_title": task_title,
@@ -1143,6 +1677,79 @@ async def run_agentic_stream(
                     )
                     continue
 
+            # 2a. Consecutive duplicate tool-call guard (Task AA): short-circuit identical back-to-back calls
+            call_sig = normalize_tool_call_signature(tool_name, parsed_args)
+            if last_succeeded_tool_sig is not None and call_sig == last_succeeded_tool_sig:
+                dup_hint = (
+                    f"[Duplicate tool call skipped: '{tool_name}' with identical arguments just succeeded above. "
+                    "Use the result already in context and proceed to the next step or answer the user.]"
+                )
+                yield (
+                    "tool_result",
+                    {
+                        "id": call_id,
+                        "name": tool_name,
+                        "summary": "Skipped duplicate consecutive tool call",
+                        "result_preview": dup_hint,
+                        "ok": True,
+                    },
+                )
+                working_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name,
+                        "content": dup_hint,
+                    }
+                )
+                continue
+
+            # 2b. Live Browser control handoff: ensure desktop embedded browser is open & visible, and pause cleanly if user took control
+            browser_handback_note: Optional[str] = None
+            if server_id == "playwright":
+                if browser_live_broker.has_desktop_cdp:
+                    initial_url = (
+                        str(parsed_args.get("url") or "").strip()
+                        if isinstance(parsed_args, dict)
+                        else ""
+                    )
+                    browser_live_broker.publish_frame(
+                        conversation_id,
+                        url=initial_url or None,
+                        status_text="Agent browsing…",
+                        activate=True,
+                        status="browsing",
+                        agent_browsing=True,
+                    )
+                    yield (
+                        "browser_state",
+                        browser_live_broker.get_state(conversation_id, include_frame=False),
+                    )
+                if browser_live_broker.is_user_controlled(conversation_id):
+                    yield (
+                        "status",
+                        {
+                            "stage": "browser_paused",
+                            "message": "Paused — waiting for you to hand back browser control",
+                        },
+                    )
+                    proceed, browser_handback_note = await browser_live_broker.wait_for_agent_control(
+                        conversation_id,
+                        cancel_event=cancel_event,
+                    )
+                    if not proceed or cancel_event.is_set() or await _is_disconnected(request):
+                        outcome.stopped = True
+                        return
+                else:
+                    browser_handback_note = browser_live_broker.consume_handback_note(conversation_id)
+                if browser_handback_note:
+                    working_messages.append(
+                        {
+                            "role": "system",
+                            "content": browser_handback_note,
+                        }
+                    )
+
             # 3. Approved or read-only tool: execute via MCPManager
             args_preview = redact_text(
                 json.dumps(parsed_args, default=str, ensure_ascii=False)
@@ -1184,7 +1791,12 @@ async def run_agentic_stream(
                     raw_output_text, ok, raw_tool_images = tool_res
                 else:
                     raw_output_text, ok = tool_res
-                output_text = _bound_tool_output(raw_output_text)
+                output_text = (
+                    compact_playwright_output(raw_output_text, tool_name=tool_name)
+                    if server_id == "playwright"
+                    else _bound_tool_output(raw_output_text)
+                )
+                last_succeeded_tool_sig = call_sig if ok else None
             finally:
                 if not cancel_waiter.done():
                     cancel_waiter.cancel()
@@ -1223,6 +1835,59 @@ async def run_agentic_stream(
                 tool_result_payload["images"] = saved_tool_images
             yield ("tool_result", tool_result_payload)
 
+            # 3b. Live Browser frame capture & auto-open broadcast for Playwright actions
+            if server_id == "playwright":
+                page_url, page_title = browser_live_broker.extract_page_metadata(
+                    raw_tool_name,
+                    parsed_args,
+                    raw_output_text,
+                )
+                if raw_tool_images:
+                    last_frame = raw_tool_images[-1]
+                    browser_live_broker.publish_frame(
+                        conversation_id,
+                        frame_b64=last_frame.get("data"),
+                        frame_mime=last_frame.get("mime_type") or "image/png",
+                        url=page_url,
+                        title=page_title,
+                        status_text="Agent browsing…",
+                        activate=True,
+                        status="browsing",
+                        agent_browsing=True,
+                    )
+                elif browser_live_broker.has_desktop_cdp:
+                    browser_live_broker.publish_frame(
+                        conversation_id,
+                        url=page_url,
+                        title=page_title,
+                        status_text="Agent browsing…",
+                        activate=True,
+                        status="browsing",
+                        agent_browsing=True,
+                    )
+                else:
+                    await browser_live_broker.capture_live_frame(
+                        conversation_id,
+                        timeout_seconds=4.0,
+                        fallback_url=page_url,
+                        fallback_title=page_title,
+                        status_text="Agent browsing…",
+                        broadcast=True,
+                    )
+                    browser_live_broker.publish_frame(
+                        conversation_id,
+                        url=page_url,
+                        title=page_title,
+                        status_text="Agent browsing…",
+                        activate=True,
+                        status="browsing",
+                        agent_browsing=True,
+                    )
+                yield (
+                    "browser_state",
+                    browser_live_broker.get_state(conversation_id, include_frame=False),
+                )
+
             taint_store.record_tool_result(conversation_id, server_id, raw_tool_name)
             model_tool_content = (
                 wrap_untrusted_tool_output(
@@ -1253,6 +1918,18 @@ async def run_agentic_stream(
                 }
             )
 
+        # Emit explicit post-tool synthesis status so the user sees live progress
+        if tool_calls:
+            last_raw_name = str(tool_calls[-1].get("function", {}).get("name") or "tool")
+            short_tool = last_raw_name.split("__", 1)[-1].replace("_", " ").strip().title() or "Tool"
+            yield (
+                "status",
+                {
+                    "stage": "tool_synthesis",
+                    "message": f"Generating answer after {short_tool}…",
+                },
+            )
+
         # Re-compact if tool outputs pushed the working context over budget
         working_messages = await compact_chat_history(
             working_messages,
@@ -1266,7 +1943,7 @@ async def run_agentic_stream(
         async for _used_model, chunk in _stream_with_fallback(
             {
                 "model": active_model,
-                "messages": working_messages,
+                "messages": prune_rolling_tool_history(working_messages),
                 "temperature": temperature,
                 "stream": True,
             },

@@ -1,13 +1,19 @@
 import { BarChart3, Layers, PenTool, Zap } from 'lucide-react';
 import {
   AgentPlanStep,
+  AppliedMemoryItem,
   AssistantProfile,
+  AttachedFileMeta,
   BackendMessage,
+  CapturedMemoriesSummary,
   ConversationSummary,
   ImageAttachment,
   RagSourceCitation,
+  ResearchPlan,
   ResearchProgressEvent,
+  ResearchReport,
   ToolActivityItem,
+  WebSourceCitation,
 } from '../api/opensolen';
 
 export interface UIMessage {
@@ -20,6 +26,7 @@ export interface UIMessage {
   role: 'user' | 'assistant';
   content: string;
   images?: ImageAttachment[];
+  attachedFiles?: AttachedFileMeta[];
   reasoning?: string | null;
   routedVia?: string | null;
   mode?: string | null;
@@ -28,14 +35,26 @@ export interface UIMessage {
   routingTier?: string | null;
   planSteps?: AgentPlanStep[];
   researchProgress?: ResearchProgressEvent | null;
+  researchPlan?: ResearchPlan | null;
+  researchReport?: ResearchReport | null;
   isDeepResearch?: boolean;
   toolActivities?: ToolActivityItem[];
   memoryUpdates?: Array<{ title: string; summary: string; tool?: string }>;
   sources?: RagSourceCitation[];
+  webSources?: WebSourceCitation[];
   model?: string;
   timestamp: string;
   feedback?: 'up' | 'down' | null;
   isError?: boolean;
+  statusLabel?: string | null;
+  autoWebSearched?: boolean;
+  modelSwitched?: boolean;
+  modelSwitchMessage?: string | null;
+  incomplete?: boolean;
+  incompleteReason?: string | null;
+  resumeAvailable?: boolean;
+  appliedMemories?: AppliedMemoryItem[];
+  capturedMemories?: CapturedMemoriesSummary | null;
 }
 
 export interface UIConversation {
@@ -46,6 +65,7 @@ export interface UIConversation {
   updatedAtIso?: string | null;
   assistant: string;
   notebookId?: number | null;
+  incognito?: boolean;
   messages: UIMessage[];
   loaded: boolean;
   hasMoreMessages?: boolean;
@@ -156,14 +176,22 @@ export function classifyDateGroup(iso?: string | null): 'Today' | 'Previous 7 Da
 }
 
 export function splitThinkingTags(raw: string): { content: string; reasoning: string | null } {
-  const match = raw.match(/<thinking>([\s\S]*?)<\/thinking>/i);
-  if (!match) {
-    return { content: raw, reasoning: null };
+  if (!raw) return { content: '', reasoning: null };
+  // Handle completed <thinking>...</thinking> or <think>...</think> blocks
+  const closedMatch = raw.match(/<(think|thinking)>([\s\S]*?)<\/\1>/i);
+  if (closedMatch) {
+    const reasoning = closedMatch[2].trim() || null;
+    const content = raw.replace(/<(think|thinking)>[\s\S]*?<\/\1>/i, '').trimStart();
+    return { content, reasoning };
   }
-  return {
-    reasoning: match[1].trim(),
-    content: raw.replace(/<thinking>[\s\S]*?<\/thinking>/i, '').trim(),
-  };
+  // Handle in-progress unclosed <thinking> or <think> while streaming so raw CoT never leaks into the bubble
+  const openMatch = raw.match(/<(think|thinking)>([\s\S]*)$/i);
+  if (openMatch) {
+    const before = raw.slice(0, openMatch.index ?? 0).trim();
+    const reasoning = openMatch[2].trim() || null;
+    return { content: before, reasoning };
+  }
+  return { content: raw, reasoning: null };
 }
 
 export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
@@ -181,6 +209,12 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
       pendingTools = [];
       pendingPlanSteps = [];
       pendingBranchMeta = null;
+      const metaAttached = Array.isArray(m.attached_files)
+        ? m.attached_files
+        : Array.isArray((m.metadata as { attached_files?: AttachedFileMeta[] } | undefined)?.attached_files)
+        ? ((m.metadata as { attached_files?: AttachedFileMeta[] }).attached_files || [])
+        : [];
+      const capturedMeta = (m.captured_memories ?? (m.metadata as { captured_memories?: CapturedMemoriesSummary } | undefined)?.captured_memories ?? null) as CapturedMemoriesSummary | null;
       result.push({
         id: `db-${m.id}`,
         dbId: m.id,
@@ -191,6 +225,8 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
         role: 'user',
         content: m.content || '',
         images: m.images && m.images.length > 0 ? m.images : undefined,
+        attachedFiles: metaAttached.length > 0 ? metaAttached : undefined,
+        capturedMemories: capturedMeta,
         timestamp: formatTime(m.created_at),
       });
     } else if (m.role === 'assistant' && m.tool_calls_json) {
@@ -253,6 +289,30 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
     } else if (m.role === 'assistant') {
       const parsed = splitThinkingTags(m.content || '');
       const useInherited = (m.branch_count ?? 1) <= 1 && pendingBranchMeta != null;
+      const meta = (m.metadata && typeof m.metadata === 'object' ? m.metadata : {}) as Record<string, unknown>;
+      const webSources = Array.isArray(m.web_sources)
+        ? m.web_sources
+        : Array.isArray(meta.web_sources)
+        ? (meta.web_sources as WebSourceCitation[])
+        : undefined;
+      const researchPlan = (m.research_plan ?? (meta.research_plan as ResearchPlan | undefined) ?? null) as ResearchPlan | null;
+      const researchReport = (m.research_report ?? (meta.research_report as ResearchReport | undefined) ?? null) as ResearchReport | null;
+      const metaToolCalls: ToolActivityItem[] = Array.isArray(meta.tool_calls)
+        ? (meta.tool_calls as Array<Record<string, unknown>>).map((tc, tcIdx) => ({
+            id: String(tc.id || `tool-meta-${m.id}-${tcIdx}`),
+            name: String(tc.name || 'tool'),
+            arguments:
+              tc.arguments && typeof tc.arguments === 'object'
+                ? (tc.arguments as Record<string, unknown>)
+                : {},
+            status:
+              tc.status === 'running' || tc.status === 'error' || tc.status === 'done'
+                ? tc.status
+                : 'done',
+            summary: typeof tc.summary === 'string' ? tc.summary : undefined,
+          }))
+        : [];
+      const hydratedTools = pendingTools.length > 0 ? pendingTools : metaToolCalls;
       result.push({
         id: `db-${m.id}`,
         dbId: m.id,
@@ -266,10 +326,22 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
         reasoning: parsed.reasoning,
         routedVia: m.routed_via || null,
         planSteps: pendingPlanSteps.length > 0 ? pendingPlanSteps : undefined,
-        toolActivities: pendingTools.length > 0 ? pendingTools : undefined,
+        toolActivities: hydratedTools.length > 0 ? hydratedTools : undefined,
+        webSources: webSources && webSources.length > 0 ? webSources : undefined,
+        researchPlan,
+        researchReport,
+        isDeepResearch: Boolean(researchPlan || researchReport),
+        appliedMemories: Array.isArray(m.applied_memories)
+          ? m.applied_memories
+          : Array.isArray(meta.applied_memories)
+          ? (meta.applied_memories as AppliedMemoryItem[])
+          : undefined,
         model: 'OpenSolen',
         timestamp: formatTime(m.created_at),
         feedback: null,
+        incomplete: Boolean(m.incomplete),
+        incompleteReason: m.incomplete_reason ?? null,
+        resumeAvailable: Boolean(m.resume_available ?? m.incomplete),
       });
       pendingTools = [];
       pendingPlanSteps = [];
@@ -277,6 +349,34 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
     }
   }
   return result;
+}
+
+const PLACEHOLDER_CONVERSATION_TITLES = new Set([
+  'new conversation',
+  'new chat',
+  'untitled',
+  'untitled conversation',
+]);
+
+export function isPlaceholderConversationTitle(title?: string | null): boolean {
+  const normalized = (title || '').trim().toLowerCase();
+  return !normalized || PLACEHOLDER_CONVERSATION_TITLES.has(normalized);
+}
+
+/**
+ * Preserve an existing non-placeholder/optimistic sidebar title when an
+ * intermediate refresh or SSE event still carries a generic placeholder title.
+ */
+export function mergeConversationTitle(
+  existingTitle: string | undefined,
+  incomingTitle: string | undefined
+): string {
+  const existing = (existingTitle || '').trim();
+  const incoming = (incomingTitle || '').trim();
+  if (!isPlaceholderConversationTitle(existing) && isPlaceholderConversationTitle(incoming)) {
+    return existing;
+  }
+  return incoming || existing || 'New Conversation';
 }
 
 export function mapSummary(c: ConversationSummary): UIConversation {
@@ -289,6 +389,7 @@ export function mapSummary(c: ConversationSummary): UIConversation {
     updatedAtIso: refTime || null,
     assistant: c.assistant || 'auto',
     notebookId: c.notebook_id ?? null,
+    incognito: Boolean(c.incognito),
     messages: [],
     loaded: false,
   };

@@ -11,8 +11,9 @@ import {
 } from 'lucide-react';
 
 export interface GracefulDegradationBannerProps {
-  kind: 'pdf_direct_read' | 'tts_browser_fallback';
+  kind: 'pdf_direct_read' | 'tts_browser_fallback' | 'tts_runtime_error';
   detail?: string;
+  packInstalled?: boolean;
   onInstallPack: () => void;
   onDismiss: () => void;
 }
@@ -20,18 +21,24 @@ export interface GracefulDegradationBannerProps {
 export const GracefulDegradationBanner: React.FC<GracefulDegradationBannerProps> = ({
   kind,
   detail,
+  packInstalled = false,
   onInstallPack,
   onDismiss,
 }) => {
   const isPdf = kind === 'pdf_direct_read';
+  const isTtsRuntimeError = kind === 'tts_runtime_error' || (kind === 'tts_browser_fallback' && packInstalled);
   const Icon = isPdf ? FileText : Volume2;
   const title = isPdf
     ? 'Direct PDF Read Active (<= 12k tokens)'
+    : isTtsRuntimeError
+    ? 'Neural Voice Error — Using Browser Speech'
     : 'Using Browser Speech Fallback';
   const message =
     detail ||
     (isPdf
       ? 'Document RAG pack is not installed yet — reading this PDF directly in context. Install the optional RAG pack for multi-document semantic search.'
+      : isTtsRuntimeError
+      ? 'An installed offline neural voice pack failed during synthesis — temporarily using built-in browser speechSynthesis.'
       : 'No offline neural voice pack is installed — using built-in browser speechSynthesis. Install Kokoro EN or Piper FA for offline neural speech.');
 
   return (
@@ -53,14 +60,16 @@ export const GracefulDegradationBanner: React.FC<GracefulDegradationBannerProps>
       </div>
 
       <div className="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={onInstallPack}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-all"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Install Pack</span>
-        </button>
+        {!isTtsRuntimeError && (
+          <button
+            type="button"
+            onClick={onInstallPack}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-all"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Install Pack</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={onDismiss}
@@ -79,6 +88,9 @@ export interface TerminalRecoveryCardProps {
   configuredMode: 'docker' | 'wsl' | string;
   reason?: string;
   onOpenConnectorsSettings: () => void;
+  onReprobe?: () => void;
+  reprobing?: boolean;
+  onSwitchToAuto?: () => void;
   onDismiss?: () => void;
 }
 
@@ -86,6 +98,9 @@ export const TerminalRecoveryCard: React.FC<TerminalRecoveryCardProps> = ({
   configuredMode,
   reason,
   onOpenConnectorsSettings,
+  onReprobe,
+  reprobing = false,
+  onSwitchToAuto,
   onDismiss,
 }) => {
   const modeLabel = configuredMode === 'docker' ? 'Docker Desktop' : configuredMode === 'wsl' ? 'WSL2' : configuredMode;
@@ -93,13 +108,13 @@ export const TerminalRecoveryCard: React.FC<TerminalRecoveryCardProps> = ({
     configuredMode === 'docker'
       ? [
           'Start Docker Desktop and wait until the Linux engine is running.',
-          'Verify `docker info` succeeds from a terminal.',
-          'Or switch Terminal Isolation mode in Settings → Connectors & Tools.',
+          'Verify `docker info` succeeds from a terminal, then click Re-check.',
+          'Or switch Terminal Isolation mode to Auto below.',
         ]
       : [
           'Ensure WSL2 is installed and a default distro is available (`wsl --status`).',
-          'Start your default distro once if it is stopped.',
-          'Or switch Terminal Isolation mode in Settings → Connectors & Tools.',
+          'Start your default distro once if it is stopped, then click Re-check.',
+          'Or switch Terminal Isolation mode to Auto below.',
         ];
 
   return (
@@ -148,7 +163,28 @@ export const TerminalRecoveryCard: React.FC<TerminalRecoveryCardProps> = ({
         ))}
       </ol>
 
-      <div className="flex items-center justify-end gap-2">
+      <div className="flex items-center justify-end gap-2 flex-wrap">
+        {onReprobe && (
+          <button
+            type="button"
+            disabled={reprobing}
+            onClick={onReprobe}
+            data-testid="terminal-recovery-recheck"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-[var(--border-interactive)] bg-[var(--bg-l1)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-colors"
+          >
+            <span>{reprobing ? 'Checking…' : 'Re-check'}</span>
+          </button>
+        )}
+        {onSwitchToAuto && (
+          <button
+            type="button"
+            onClick={onSwitchToAuto}
+            data-testid="terminal-recovery-switch-auto"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-[var(--accent-fill)] text-[var(--accent-text)] bg-[var(--accent-tint)] hover:brightness-105 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] transition-all"
+          >
+            <span>Switch to Auto</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={onOpenConnectorsSettings}

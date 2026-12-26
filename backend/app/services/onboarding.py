@@ -35,7 +35,11 @@ import httpx
 from app.core.config import settings
 from app.core.redaction import secret_redactor
 from app.services.mode_router import resolve_quick_model
-from app.services.settings_store import SECRET_FIELD_TO_VAULT_KEY, settings_store
+from app.services.settings_store import (
+    SECRET_FIELD_TO_VAULT_KEY,
+    settings_store,
+    validate_custom_base_url,
+)
 from app.services.terminal_tool import build_sanitized_env
 
 logger = logging.getLogger("opensolen.onboarding")
@@ -66,6 +70,13 @@ PROVIDER_PRIVACY_DISCLOSURES: dict[str, dict[str, Any]] = {
         "trains_on_free_tier": True,
         "summary": "OpenRouter :free endpoints require enabling free-model prompt logging/publication in OpenRouter Privacy Settings.",
         "privacy_settings_url": OPENROUTER_PRIVACY_SETTINGS_URL,
+    },
+    "nvidia": {
+        "provider": "nvidia",
+        "label": "NVIDIA NIM (Free Tier)",
+        "data_locality": "cloud",
+        "trains_on_free_tier": False,
+        "summary": "Prompts are sent to NVIDIA NIM API endpoints (integrate.api.nvidia.com). Review NVIDIA NIM terms in your account console.",
     },
     "local": {
         "provider": "local",
@@ -105,9 +116,10 @@ PROVIDER_PRIVACY_DISCLOSURES: dict[str, dict[str, Any]] = {
 }
 
 PROVIDER_DEFAULT_MODELS: dict[str, str] = {
-    "groq": "groq/llama-3.3-70b-versatile",
-    "google": "gemini/gemini-2.5-flash",
-    "openrouter": "openrouter/google/gemini-2.0-flash-exp:free",
+    "groq": "auto",
+    "google": "auto",
+    "openrouter": "auto",
+    "nvidia": "auto",
     "openai": "gpt-4o-mini",
     "anthropic": "claude-3-5-sonnet-latest",
     "deepseek": "deepseek/deepseek-chat",
@@ -130,6 +142,8 @@ def detect_provider_from_key(api_key: str, explicit_provider: Optional[str] = No
         return "google"
     if cleaned_key.startswith("sk-or-"):
         return "openrouter"
+    if cleaned_key.startswith("nvapi-"):
+        return "nvidia"
     if cleaned_key.startswith("sk-ant-"):
         return "anthropic"
     if cleaned_key.startswith("sk-"):
@@ -147,6 +161,28 @@ def get_privacy_disclosure(provider: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+_EMBEDDING_MODEL_MARKERS: tuple[str, ...] = (
+    "text-embedding",
+    "nomic-embed",
+    "mxbai-embed",
+    "bge-",
+    "all-minilm",
+    "snowflake-arctic-embed",
+    "e5-small",
+    "e5-base",
+    "e5-large",
+)
+
+
+def _is_embedding_model(model_id: str, model_type: Optional[str] = None) -> bool:
+    if model_type and str(model_type).strip().lower() in ("embeddings", "embedding"):
+        return True
+    lower = (model_id or "").strip().lower()
+    if not lower:
+        return True
+    return any(marker in lower for marker in _EMBEDDING_MODEL_MARKERS)
+
+
 async def probe_ollama(
     *,
     base_url: str = "http://127.0.0.1:11434",
@@ -161,11 +197,14 @@ async def probe_ollama(
         if resp.status_code == 200:
             payload = resp.json()
             raw_models = payload.get("models") if isinstance(payload, dict) else []
-            models = [
-                str(m.get("name") or m.get("model")).strip()
-                for m in (raw_models or [])
-                if isinstance(m, dict) and (m.get("name") or m.get("model"))
-            ]
+            models: list[str] = []
+            for m in raw_models or []:
+                if not isinstance(m, dict):
+                    continue
+                mid = str(m.get("name") or m.get("model") or "").strip()
+                if not mid or _is_embedding_model(mid):
+                    continue
+                models.append(mid)
             return {"available": True, "models": models, "base_url": base_url.rstrip("/")}
     except Exception:
         pass
@@ -181,26 +220,81 @@ async def probe_lmstudio(
     timeout: float = PROBE_TIMEOUT_SECONDS,
     http_client: Optional[httpx.AsyncClient] = None,
 ) -> dict[str, Any]:
-    url = f"{base_url.rstrip('/')}/models"
+    cleaned_base = base_url.rstrip("/")
+    host_base = cleaned_base[:-3] if cleaned_base.lower().endswith("/v1") else cleaned_base
+    v0_url = f"{host_base}/api/v0/models"
+    v1_url = f"{host_base}/v1/models"
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=timeout)
+    offline_result: dict[str, Any] = {
+        "available": False,
+        "models": [],
+        "model_details": [],
+        "base_url": f"{host_base}/v1",
+    }
     try:
-        resp = await asyncio.wait_for(client.get(url), timeout=timeout)
-        if resp.status_code == 200:
-            payload = resp.json()
-            raw_models = payload.get("data") if isinstance(payload, dict) else []
-            models = [
-                str(m.get("id")).strip()
-                for m in (raw_models or [])
-                if isinstance(m, dict) and m.get("id")
-            ]
-            return {"available": True, "models": models, "base_url": base_url.rstrip("/")}
+        raw_models: list[dict[str, Any]] | None = None
+        should_fallback = False
+        # Prefer LM Studio /api/v0/models (exposes `type` and `state: "loaded"`)
+        try:
+            resp_v0 = await asyncio.wait_for(client.get(v0_url), timeout=timeout)
+        except (httpx.ConnectError, httpx.TimeoutException, asyncio.TimeoutError, OSError):
+            return offline_result
+
+        if resp_v0.status_code == 200:
+            try:
+                payload = resp_v0.json()
+                data = payload.get("data") if isinstance(payload, dict) else payload
+                if isinstance(data, list):
+                    raw_models = [m for m in data if isinstance(m, dict)]
+                else:
+                    should_fallback = True
+            except ValueError:
+                should_fallback = True
+        elif resp_v0.status_code in {404, 405, 501}:
+            should_fallback = True
+
+        # Fallback to OpenAI-compatible /v1/models only when /api/v0/models is unsupported
+        if raw_models is None and should_fallback:
+            resp_v1 = await asyncio.wait_for(client.get(v1_url), timeout=timeout)
+            if resp_v1.status_code == 200:
+                payload = resp_v1.json()
+                data = payload.get("data") if isinstance(payload, dict) else []
+                if isinstance(data, list):
+                    raw_models = [m for m in data if isinstance(m, dict)]
+
+        if raw_models is not None:
+            details: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for m in raw_models:
+                mid = str(m.get("id") or "").strip()
+                mtype = str(m.get("type") or "").strip().lower() or None
+                if not mid or mid in seen or _is_embedding_model(mid, mtype):
+                    continue
+                seen.add(mid)
+                state = str(m.get("state") or "").strip().lower()
+                details.append(
+                    {
+                        "id": mid,
+                        "loaded": state == "loaded",
+                        "state": state or "available",
+                        "type": mtype or "llm",
+                    }
+                )
+            # Sort loaded models to the very top, preserving relative order otherwise
+            details.sort(key=lambda item: (0 if item["loaded"] else 1))
+            return {
+                "available": True,
+                "models": [d["id"] for d in details],
+                "model_details": details,
+                "base_url": f"{host_base}/v1",
+            }
     except Exception:
         pass
     finally:
         if owns_client:
             await client.aclose()
-    return {"available": False, "models": [], "base_url": base_url.rstrip("/")}
+    return offline_result
 
 
 async def _run_probe_subprocess(*argv: str, timeout: float = PROBE_TIMEOUT_SECONDS) -> tuple[int, str]:
@@ -476,6 +570,35 @@ async def validate_provider_key(
                 "privacy_disclosure": disclosure,
             }
 
+        if detected_provider == "nvidia":
+            resp = await client.get(
+                "https://integrate.api.nvidia.com/v1/models",
+                headers={"Authorization": f"Bearer {cleaned_key}"},
+            )
+            if resp.status_code >= 400:
+                return {
+                    "valid": False,
+                    "provider": "nvidia",
+                    "models": [],
+                    "policy_blocked": False,
+                    "message": secret_redactor.redact_provider_error(cleaned_key, resp.status_code, resp.text),
+                    "privacy_disclosure": disclosure,
+                }
+            data = resp.json()
+            models = [
+                f"nvidia/{m['id']}"
+                for m in (data.get("data") or [])
+                if isinstance(m, dict) and m.get("id")
+            ]
+            return {
+                "valid": True,
+                "provider": "nvidia",
+                "models": models[:25],
+                "policy_blocked": False,
+                "message": "NVIDIA NIM API key verified.",
+                "privacy_disclosure": disclosure,
+            }
+
         if detected_provider == "anthropic":
             resp = await client.get(
                 "https://api.anthropic.com/v1/models",
@@ -665,7 +788,7 @@ async def complete_onboarding(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("workspace_dir"):
         patch["general"]["workspace_dir"] = str(payload["workspace_dir"]).strip()
     if payload.get("custom_base_url"):
-        patch["models"]["custom_base_url"] = str(payload["custom_base_url"]).strip()
+        patch["models"]["custom_base_url"] = validate_custom_base_url(payload["custom_base_url"])
     if payload.get("custom_provider_name"):
         patch["models"]["custom_provider_name"] = str(payload["custom_provider_name"]).strip()
     if secrets_patch:

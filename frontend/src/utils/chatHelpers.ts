@@ -16,24 +16,20 @@ export interface LoadingShimmerInput {
 
 /**
  * Keeps the loading shimmer visible whenever a turn is `submitted` OR `streaming`
- * with zero non-empty text and zero non-empty reasoning content — eliminating
- * the blank gap between HTTP SSE headers and the first token.
+ * with zero non-empty visible answer text — even when hidden reasoning chunks
+ * are streaming while collapsed — eliminating the blank gap before answer tokens begin.
  */
 export function shouldShowLoadingShimmer({
   status,
   latestAssistantContent,
-  latestAssistantReasoning,
 }: LoadingShimmerInput): boolean {
   if (status === 'submitted') return true;
   if (status !== 'streaming') return false;
   const hasText = Boolean(latestAssistantContent && latestAssistantContent.trim().length > 0);
-  const hasReasoning = Boolean(
-    latestAssistantReasoning && latestAssistantReasoning.trim().length > 0
-  );
-  return !hasText && !hasReasoning;
+  return !hasText;
 }
 
-export type DateBucketLabel = 'Today' | 'Previous 7 days' | 'Older';
+export type DateBucketLabel = 'Today' | 'Yesterday' | 'Previous 7 days' | 'Older';
 
 export function classifyConversationDateBucket(
   iso?: string | null,
@@ -44,9 +40,23 @@ export function classifyConversationDateBucket(
   if (Number.isNaN(date.getTime())) return 'Today';
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   if (date >= startOfToday) return 'Today';
+  const startOfYesterday = new Date(startOfToday.getTime() - 24 * 60 * 60 * 1000);
+  if (date >= startOfYesterday) return 'Yesterday';
   const sevenDaysAgo = new Date(startOfToday.getTime() - 7 * 24 * 60 * 60 * 1000);
   if (date >= sevenDaysAgo) return 'Previous 7 days';
   return 'Older';
+}
+
+function getRecencyTimestamp(item: { updatedAtIso?: string | null }): number {
+  if (!item.updatedAtIso) return 0;
+  const ts = Date.parse(item.updatedAtIso);
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
+export function sortConversationsByRecency<
+  T extends { updatedAtIso?: string | null },
+>(items: T[]): T[] {
+  return [...items].sort((a, b) => getRecencyTimestamp(b) - getRecencyTimestamp(a));
 }
 
 export function groupConversationsByDate<
@@ -54,14 +64,19 @@ export function groupConversationsByDate<
 >(items: T[], now: Date = new Date()): Record<DateBucketLabel, T[]> {
   const buckets: Record<DateBucketLabel, T[]> = {
     Today: [],
+    Yesterday: [],
     'Previous 7 days': [],
     Older: [],
   };
 
-  for (const item of items) {
+  const sorted = sortConversationsByRecency(items);
+
+  for (const item of sorted) {
     let bucket: DateBucketLabel;
     if (item.updatedAtIso) {
       bucket = classifyConversationDateBucket(item.updatedAtIso, now);
+    } else if (item.group === 'Yesterday') {
+      bucket = 'Yesterday';
     } else if (item.group === 'Previous 7 Days' || item.group === 'Previous 7 days') {
       bucket = 'Previous 7 days';
     } else if (item.group === 'Older') {

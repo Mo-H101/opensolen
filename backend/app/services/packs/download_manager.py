@@ -42,10 +42,13 @@ import json
 import logging
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import stat
+import sys
 import tarfile
 import threading
+import time
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urljoin, urlsplit
 import zipfile
@@ -75,14 +78,42 @@ MANIFEST_PATH = Path(__file__).resolve().parent / "packs-manifest.json"
 ALLOWED_PACK_HOSTS: frozenset[str] = frozenset(
     {
         "github.com",
+        "raw.githubusercontent.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
         "huggingface.co",
         "cdn-lfs.huggingface.co",
         "cdn-lfs-us-1.huggingface.co",
+        "cdn-lfs.hf.co",
+        "cdn-lfs-us-1.hf.co",
+        "cdn-lfs-eu-1.hf.co",
         "cas-bridge.xethub.hf.co",
+        "transfer.xethub.hf.co",
+        "cdn.playwright.dev",
+        "playwright.azureedge.net",
     }
 )
+
+# Explicit trusted HuggingFace CDN suffixes (dot-prefixed so lookalikes like
+# `evil-hf.co` or `hf.co.evil.com` are always rejected).
+ALLOWED_PACK_HOST_SUFFIXES: tuple[str, ...] = (
+    ".cdn.hf.co",
+    ".xethub.hf.co",
+    ".huggingface.co",
+)
+
+
+def is_allowed_pack_host(host: str) -> bool:
+    """Return True iff *host* is an exact trusted host or a subdomain of an allowed HuggingFace CDN suffix."""
+    normalized = (host or "").strip().rstrip(".").lower()
+    if not normalized:
+        return False
+    if normalized in ALLOWED_PACK_HOSTS:
+        return True
+    for suffix in ALLOWED_PACK_HOST_SUFFIXES:
+        if normalized.endswith(suffix) and len(normalized) > len(suffix):
+            return True
+    return False
 
 MAX_REDIRECT_HOPS = 5
 _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
@@ -371,9 +402,9 @@ async def validate_pack_url(
     if not host:
         raise PackSecurityError("Pack download URL is missing a hostname.")
 
-    if host not in ALLOWED_PACK_HOSTS:
+    if not is_allowed_pack_host(host):
         raise PackSecurityError(
-            f"Blocked disallowed pack download host '{host}'. Allowed hosts: {sorted(ALLOWED_PACK_HOSTS)}"
+            f"Blocked disallowed pack download host '{host}'. Allowed hosts: {sorted(ALLOWED_PACK_HOSTS)} or suffixes {ALLOWED_PACK_HOST_SUFFIXES}"
         )
 
     port = parsed.port or 443
@@ -408,8 +439,11 @@ class PackDownloadManager:
         self._disk_usage_fn = disk_usage_fn or shutil.disk_usage
         self._state_lock = threading.RLock()
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._active_procs: dict[str, asyncio.subprocess.Process] = {}
         self._pause_flags: dict[str, asyncio.Event] = {}
         self._cancel_flags: dict[str, asyncio.Event] = {}
+        if self._explicit_packs_root is not None:
+            self.reconcile_interrupted_downloads()
 
     @property
     def packs_root(self) -> Path:
@@ -456,6 +490,59 @@ class PackDownloadManager:
             self.packs_root.mkdir(parents=True, exist_ok=True)
             encoded = json.dumps(state, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
             atomic_write_bytes(self.state_path, encoded, apply_dacl=False)
+
+    def reconcile_interrupted_downloads(self) -> list[str]:
+        """Transition any stale in-flight pack states left over from an interrupted restart."""
+        in_flight = {"queued", "downloading", "verifying", "extracting"}
+        reconciled: list[str] = []
+        with self._state_lock:
+            if not self.state_path.is_file():
+                return reconciled
+            state = self._load_state()
+            changed = False
+            for pid, entry in state.items():
+                status = str(entry.get("status") or "")
+                if status not in in_flight:
+                    continue
+                active_task = self._active_tasks.get(pid)
+                if active_task is not None and not active_task.done():
+                    continue
+                staging_dir = self.staging_root / pid
+                has_part = False
+                if staging_dir.is_dir():
+                    try:
+                        has_part = any(
+                            p.is_file() and p.name.endswith(".part") and p.stat().st_size > 0
+                            for p in staging_dir.iterdir()
+                        )
+                    except OSError:
+                        has_part = False
+                if has_part:
+                    entry["status"] = "paused"
+                    entry["error"] = None
+                    entry["status_detail"] = "Paused by restart — click Resume to continue"
+                else:
+                    entry["status"] = "failed"
+                    entry["error"] = "Download interrupted by restart — click Retry or × to dismiss"
+                    entry["status_detail"] = None
+                entry["updated_at"] = _utc_now_iso()
+                reconciled.append(pid)
+                changed = True
+            if changed:
+                self._save_state(state)
+        return reconciled
+
+    def _notify_voice_pack_changed(self, pack_id: str, spec: dict[str, Any] | None = None) -> None:
+        """Reset cached TTS engines/audio immediately when a voice pack is installed or removed."""
+        category = str((spec or {}).get("category") or "").lower()
+        if category == "voice" or pack_id.startswith("voice-"):
+            try:
+                from app.services import tts as tts_service
+
+                tts_service.reset_tts_engines()
+                tts_service.clear_tts_cache()
+            except Exception:
+                pass
 
     def _update_pack_state(self, pack_id: str, **updates: Any) -> dict[str, Any]:
         with self._state_lock:
@@ -516,11 +603,14 @@ class PackDownloadManager:
                 status = "installed"
             bytes_downloaded = int(st.get("bytes_downloaded") or 0)
             total_bytes = int(st.get("total_bytes") or spec.get("expected_bytes") or 0)
-            progress_pct = (
-                100.0
-                if status == "installed"
-                else (round(min(100.0, (bytes_downloaded / total_bytes) * 100.0), 1) if total_bytes > 0 else 0.0)
-            )
+            if status == "installed":
+                progress_pct = 100.0
+            elif total_bytes > 0:
+                raw_pct = (bytes_downloaded / total_bytes) * 100.0
+                cap = 99.0 if status == "downloading" else 100.0
+                progress_pct = round(min(cap, raw_pct), 1)
+            else:
+                progress_pct = 0.0
             items.append(
                 {
                     **spec,
@@ -529,6 +619,7 @@ class PackDownloadManager:
                     "bytes_downloaded": bytes_downloaded,
                     "total_bytes": total_bytes,
                     "progress_pct": progress_pct,
+                    "status_detail": st.get("status_detail"),
                     "error": st.get("error"),
                     "updated_at": st.get("updated_at"),
                 }
@@ -584,15 +675,31 @@ class PackDownloadManager:
         raises `PackIntegrityError` / `PackSecurityError`.
         """
         spec = self.get_pack_spec(pack_id)
+        clean_rel = _validate_archive_member_path(rel_path)
+        install_dir = (self.packs_root / pack_id).resolve()
         exe_map = dict(spec.get("verified_executables") or {})
-        expected = (expected_sha256 or exe_map.get(rel_path) or "").strip().lower()
+        marker_path = install_dir / ".installed.json"
+        if marker_path.is_file():
+            try:
+                marker_data = json.loads(marker_path.read_text(encoding="utf-8"))
+                marker_exes = marker_data.get("verified_executables")
+                if isinstance(marker_exes, dict):
+                    for mk, mv in marker_exes.items():
+                        exe_map.setdefault(str(mk), str(mv))
+            except Exception:
+                pass
+
+        expected = (
+            expected_sha256
+            or exe_map.get(rel_path)
+            or exe_map.get(clean_rel)
+            or ""
+        ).strip().lower()
         if not expected:
             raise PackIntegrityError(
                 f"No pinned SHA-256 found for executable '{rel_path}' in pack '{pack_id}'."
             )
 
-        clean_rel = _validate_archive_member_path(rel_path)
-        install_dir = (self.packs_root / pack_id).resolve()
         candidate = (install_dir / Path(*clean_rel.split("/"))).resolve()
         if not candidate.is_relative_to(install_dir):
             raise PackSecurityError(f"Executable path escapes pack directory: {rel_path!r}")
@@ -629,6 +736,9 @@ class PackDownloadManager:
         total_expected: int,
         pause_event: asyncio.Event,
         cancel_event: asyncio.Event,
+        progress_base_bytes: int = 0,
+        progress_total_bytes: int | None = None,
+        status_detail: str | None = None,
     ) -> tuple[str, int]:
         """
         Download with `follow_redirects=False` (max 5 hops), validating every hop's
@@ -641,7 +751,7 @@ class PackDownloadManager:
 
         client_kwargs: dict[str, Any] = {
             "follow_redirects": False,
-            "timeout": httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0),
+            "timeout": httpx.Timeout(connect=15.0, read=120.0, write=15.0, pool=15.0),
         }
         if self._http_transport is not None:
             client_kwargs["transport"] = self._http_transport
@@ -679,6 +789,12 @@ class PackDownloadManager:
                             f"Pack download failed with HTTP {resp.status_code}."
                         )
 
+                    content_type = (resp.headers.get("content-type") or "").lower()
+                    if "text/html" in content_type:
+                        raise PackError(
+                            "Pack download URL returned an HTML webpage instead of a downloadable model or archive."
+                        )
+
                     if resp.status_code == 200 and existing_bytes > 0:
                         # Server ignored Range header; restart cleanly from 0
                         existing_bytes = 0
@@ -691,19 +807,28 @@ class PackDownloadManager:
                     content_len_hdr = resp.headers.get("content-length")
                     if content_len_hdr and content_len_hdr.isdigit():
                         remote_len = int(content_len_hdr)
-                        total_bytes = existing_bytes + remote_len if resp.status_code == 206 else remote_len
+                        asset_total = existing_bytes + remote_len if resp.status_code == 206 else remote_len
                     else:
-                        total_bytes = total_expected
+                        asset_total = total_expected
+
+                    total_bytes = (
+                        max(progress_total_bytes, progress_base_bytes + asset_total)
+                        if progress_total_bytes is not None
+                        else asset_total
+                    )
 
                     written = existing_bytes
                     self._update_pack_state(
                         pack_id,
                         status="downloading",
-                        bytes_downloaded=written,
+                        bytes_downloaded=progress_base_bytes + written,
                         total_bytes=total_bytes,
+                        status_detail=status_detail,
                         error=None,
                     )
 
+                    last_persist_ts = time.monotonic()
+                    last_persist_bytes = written
                     with part_path.open(mode) as fh:
                         async for chunk in resp.aiter_bytes(STREAM_CHUNK_BYTES):
                             if cancel_event.is_set():
@@ -713,25 +838,372 @@ class PackDownloadManager:
                                 self._update_pack_state(
                                     pack_id,
                                     status="paused",
-                                    bytes_downloaded=written,
+                                    bytes_downloaded=progress_base_bytes + written,
                                     total_bytes=total_bytes,
+                                    status_detail=status_detail,
                                 )
                                 return "paused", written
                             if not chunk:
                                 continue
                             fh.write(chunk)
                             written += len(chunk)
-                            self._update_pack_state(
-                                pack_id,
-                                status="downloading",
-                                bytes_downloaded=written,
-                                total_bytes=total_bytes,
-                            )
+                            now_ts = time.monotonic()
+                            if (now_ts - last_persist_ts) >= 0.5 or (written - last_persist_bytes) >= 1024 * 1024:
+                                self._update_pack_state(
+                                    pack_id,
+                                    status="downloading",
+                                    bytes_downloaded=progress_base_bytes + written,
+                                    total_bytes=total_bytes,
+                                    status_detail=status_detail,
+                                )
+                                last_persist_ts = now_ts
+                                last_persist_bytes = written
                         fh.flush()
 
+                    self._update_pack_state(
+                        pack_id,
+                        status="downloading",
+                        bytes_downloaded=progress_base_bytes + written,
+                        total_bytes=total_bytes,
+                        status_detail=status_detail,
+                    )
                     return "completed", written
 
         raise PackSecurityError(f"Pack download exceeded maximum redirect hops ({MAX_REDIRECT_HOPS}).")
+
+    def _terminate_active_proc(self, pack_id: str) -> None:
+        proc = self._active_procs.pop(pack_id, None)
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _has_playwright_chromium_binary(install_dir: Path) -> bool:
+        """Verify that a real Chromium executable exists inside `install_dir`."""
+        exe_names = {"chrome.exe", "headless_shell.exe", "chrome", "chromium", "chrome-headless-shell"}
+        try:
+            for root, _dirs, files in os.walk(install_dir):
+                for fname in files:
+                    if fname.lower() in exe_names:
+                        fp = Path(root) / fname
+                        if fp.is_file() and fp.stat().st_size > 0:
+                            return True
+        except OSError:
+            return False
+        return False
+
+    @staticmethod
+    def _parse_playwright_progress_line(line: str) -> tuple[int | None, str | None]:
+        """Extract percentage (0..100) and human-readable stage detail from a Playwright CLI line."""
+        clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).strip()
+        if not clean:
+            return None, None
+        pct_match = re.search(r"(\d{1,3})\s*%", clean)
+        pct = min(99, max(0, int(pct_match.group(1)))) if pct_match else None
+        stage: str | None = None
+        low = clean.lower()
+        if any(k in low for k in ("downloading ", "extracting ", "installing ", "removing ")):
+            stage = clean[:120]
+        return pct, stage
+
+    async def _run_playwright_subprocess(
+        self,
+        pack_id: str,
+        argv: list[str],
+        env: dict[str, str],
+        expected_bytes: int,
+        pause_event: asyncio.Event,
+        cancel_event: asyncio.Event,
+    ) -> tuple[str, int, str]:
+        """Run a Playwright CLI install subprocess, streaming stdout/stderr progress into state.json."""
+        creationflags = 0x08000000 if os.name == "nt" else 0
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=creationflags,
+        )
+        self._active_procs[pack_id] = proc
+        output_tail: list[str] = []
+        best_pct = 0
+        last_stage = "Starting Playwright Chromium download…"
+        last_persist_ts = 0.0
+
+        def _record_line(raw_line: str) -> None:
+            nonlocal best_pct, last_stage, last_persist_ts
+            clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw_line).strip()
+            if not clean:
+                return
+            output_tail.append(clean)
+            if len(output_tail) > 40:
+                del output_tail[:-40]
+            pct, stage = self._parse_playwright_progress_line(clean)
+            changed = False
+            if stage and stage != last_stage:
+                last_stage = stage
+                changed = True
+            if pct is not None and pct > best_pct:
+                best_pct = pct
+                changed = True
+            now_ts = time.monotonic()
+            if changed and ((now_ts - last_persist_ts) >= 0.25 or stage is not None):
+                approx_bytes = int((expected_bytes * best_pct) / 100) if expected_bytes > 0 else 0
+                self._update_pack_state(
+                    pack_id,
+                    status="downloading",
+                    bytes_downloaded=approx_bytes,
+                    total_bytes=expected_bytes,
+                    status_detail=last_stage,
+                    error=None,
+                )
+                last_persist_ts = now_ts
+
+        async def _pump_stream(stream: asyncio.StreamReader | None) -> None:
+            if stream is None:
+                return
+            buf = ""
+            while True:
+                chunk = await stream.read(1024)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+                while True:
+                    nl_idx = buf.find("\n")
+                    cr_idx = buf.find("\r")
+                    idxs = [i for i in (nl_idx, cr_idx) if i != -1]
+                    if not idxs:
+                        break
+                    cut = min(idxs)
+                    _record_line(buf[:cut])
+                    buf = buf[cut + 1:]
+            if buf.strip():
+                _record_line(buf)
+
+        async def _watch_control() -> str | None:
+            while proc.returncode is None:
+                if cancel_event.is_set():
+                    self._terminate_active_proc(pack_id)
+                    return "cancelled"
+                if pause_event.is_set():
+                    self._terminate_active_proc(pack_id)
+                    return "paused"
+                await asyncio.sleep(0.1)
+            return None
+
+        try:
+            pump_out = asyncio.create_task(_pump_stream(proc.stdout))
+            pump_err = asyncio.create_task(_pump_stream(proc.stderr))
+            watcher = asyncio.create_task(_watch_control())
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=600.0)
+            except asyncio.TimeoutError:
+                self._terminate_active_proc(pack_id)
+                raise
+            finally:
+                if not watcher.done():
+                    watcher.cancel()
+                control_outcome = None
+                try:
+                    control_outcome = await watcher
+                except asyncio.CancelledError:
+                    pass
+                await asyncio.gather(pump_out, pump_err, return_exceptions=True)
+        finally:
+            self._active_procs.pop(pack_id, None)
+
+        if cancel_event.is_set() or control_outcome == "cancelled":
+            return "cancelled", -1, "\n".join(output_tail[-10:])
+        if pause_event.is_set() or control_outcome == "paused":
+            return "paused", -1, "\n".join(output_tail[-10:])
+        return "completed", int(proc.returncode or 0), "\n".join(output_tail[-10:])
+
+    async def _install_via_playwright_cli(self, pack_id: str, spec: dict[str, Any]) -> dict[str, Any]:
+        """Install Playwright Chromium with live stdout/stderr progress streaming and Pause/Cancel support."""
+        install_dir = (self.packs_root / pack_id).resolve()
+        install_dir.mkdir(parents=True, exist_ok=True)
+        expected_bytes = int(spec.get("expected_bytes") or 0)
+
+        pause_event = self._pause_flags.setdefault(pack_id, asyncio.Event())
+        cancel_event = self._cancel_flags.setdefault(pack_id, asyncio.Event())
+        pause_event.clear()
+        cancel_event.clear()
+
+        self._update_pack_state(
+            pack_id,
+            status="downloading",
+            bytes_downloaded=0,
+            total_bytes=expected_bytes,
+            status_detail="Starting Playwright Chromium download…",
+            error=None,
+        )
+
+        env = dict(os.environ)
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(install_dir)
+
+        try:
+            outcome, rc, err_text = await self._run_playwright_subprocess(
+                pack_id,
+                [sys.executable, "-m", "playwright", "install", "chromium"],
+                env,
+                expected_bytes,
+                pause_event,
+                cancel_event,
+            )
+        except asyncio.TimeoutError as exc:
+            raise PackError("Playwright Chromium installation timed out after 10 minutes.") from exc
+        except OSError as exc:
+            raise PackError(f"Could not launch bundled Python to install Playwright Chromium: {exc}") from exc
+
+        if outcome == "cancelled":
+            shutil.rmtree(install_dir, ignore_errors=True)
+            return self._update_pack_state(
+                pack_id,
+                status="not_installed",
+                bytes_downloaded=0,
+                status_detail=None,
+                error=None,
+            )
+        if outcome == "paused":
+            return self._update_pack_state(
+                pack_id,
+                status="paused",
+                status_detail="Paused — click Resume to restart Playwright install",
+                error=None,
+            )
+
+        if rc != 0:
+            missing_py_pw = (
+                "No module named playwright" in err_text
+                or "no module named 'playwright'" in err_text.lower()
+            )
+            npx_bin = shutil.which("npx") or shutil.which("npx.cmd")
+            if missing_py_pw and npx_bin:
+                try:
+                    npx_outcome, npx_rc, npx_err = await self._run_playwright_subprocess(
+                        pack_id,
+                        [npx_bin, "--yes", "playwright", "install", "chromium"],
+                        env,
+                        expected_bytes,
+                        pause_event,
+                        cancel_event,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise PackError("Playwright Chromium installation via npx timed out after 10 minutes.") from exc
+                except OSError as exc:
+                    raise PackError(f"Could not launch npx to install Playwright Chromium: {exc}") from exc
+
+                if npx_outcome == "cancelled":
+                    shutil.rmtree(install_dir, ignore_errors=True)
+                    return self._update_pack_state(
+                        pack_id,
+                        status="not_installed",
+                        bytes_downloaded=0,
+                        status_detail=None,
+                        error=None,
+                    )
+                if npx_outcome == "paused":
+                    return self._update_pack_state(
+                        pack_id,
+                        status="paused",
+                        status_detail="Paused — click Resume to restart Playwright install",
+                        error=None,
+                    )
+                if npx_rc != 0:
+                    short_err = npx_err.splitlines()[-1] if npx_err else f"exit code {npx_rc}"
+                    raise PackError(f"Playwright Chromium install via npx failed: {short_err}")
+            elif missing_py_pw:
+                raise PackError(
+                    "Playwright is not installed in the Python runtime and Node/npx was not found. Install Node.js or run `pip install playwright`, then retry."
+                )
+            else:
+                short_err = err_text.splitlines()[-1] if err_text else f"exit code {rc}"
+                raise PackError(f"Playwright Chromium install failed: {short_err}")
+
+        if not await asyncio.to_thread(self._has_playwright_chromium_binary, install_dir):
+            raise PackError(
+                "Playwright CLI completed but no Chromium browser binary was found in the pack directory."
+            )
+
+        marker = {
+            "pack_id": pack_id,
+            "install_method": "playwright_cli",
+            "installed_at": _utc_now_iso(),
+            "license": spec.get("license"),
+        }
+        (install_dir / ".installed.json").write_text(
+            json.dumps(marker, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        updated = self._update_pack_state(
+            pack_id,
+            status="installed",
+            bytes_downloaded=expected_bytes,
+            total_bytes=expected_bytes,
+            status_detail="Ready",
+            error=None,
+        )
+        # Immediately bring the Playwright MCP connector online when enabled
+        try:
+            from app.services.mcp.manager import mcp_manager
+
+            mcp_manager._ensure_loaded()
+            pw_server = mcp_manager._servers.get("playwright")
+            if pw_server is not None and pw_server.enabled:
+                await mcp_manager.reconnect_server("playwright")
+        except Exception as exc:
+            logger.debug("Auto-reconnect of Playwright MCP after pack install skipped: %s", exc)
+        return updated
+
+    @staticmethod
+    def _collect_extracted_executable_hashes(extracted_dir: Path) -> dict[str, str]:
+        """Compute SHA-256 digests for extracted `.exe` binaries inside *extracted_dir*."""
+        hashes: dict[str, str] = {}
+        resolved_root = extracted_dir.resolve()
+        for root, _dirs, files in os.walk(resolved_root):
+            for fname in files:
+                if fname.lower().endswith(".exe"):
+                    fp = (Path(root) / fname).resolve()
+                    if fp.is_relative_to(resolved_root):
+                        rel_posix = fp.relative_to(resolved_root).as_posix()
+                        hashes[rel_posix] = compute_file_sha256(fp)
+        return hashes
+
+    async def _extract_asset_into_dir(
+        self,
+        part_path: Path,
+        extracted_dir: Path,
+        *,
+        asset_url: str,
+        archive_format: str,
+        explicit_filename: str | None = None,
+    ) -> None:
+        url_path_lower = urlsplit(asset_url).path.lower()
+        fmt = (archive_format or "").strip().lower()
+        if fmt in ("onnx", "raw", "file") or (not fmt and url_path_lower.endswith(".onnx")):
+            filename = explicit_filename or Path(urlsplit(asset_url).path).name or "model.onnx"
+            safe_name = _validate_archive_member_path(filename)
+            dest = (extracted_dir / Path(*safe_name.split("/"))).resolve()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(shutil.move, str(part_path), str(dest))
+        elif fmt == "zip" or url_path_lower.endswith(".zip"):
+            await asyncio.to_thread(extract_pack_zip_safely, part_path, extracted_dir)
+        elif fmt.startswith("tar") or any(
+            url_path_lower.endswith(ext)
+            for ext in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")
+        ):
+            await asyncio.to_thread(extract_pack_tar_safely, part_path, extracted_dir)
+        else:
+            filename = explicit_filename or Path(urlsplit(asset_url).path).name or "model.bin"
+            safe_name = _validate_archive_member_path(filename)
+            dest = (extracted_dir / Path(*safe_name.split("/"))).resolve()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(shutil.copy2, part_path, dest)
 
     async def download_and_install(
         self,
@@ -745,10 +1217,19 @@ class PackDownloadManager:
         expected_sha256 = str(spec.get("sha256") or "").strip().lower()
         download_url = str(spec.get("download_url") or "").strip()
         archive_format = str(spec.get("archive_format") or "zip").strip().lower()
+        install_method = str(spec.get("install_method") or "").strip().lower()
         verified_exes = dict(spec.get("verified_executables") or {})
+        raw_files = spec.get("files") if isinstance(spec.get("files"), list) else None
 
         # 1. Disk-space guard BEFORE starting download
         self.check_disk_space(expected_bytes)
+
+        if install_method == "playwright_cli":
+            try:
+                return await self._install_via_playwright_cli(pack_id, spec)
+            except Exception as exc:
+                self._update_pack_state(pack_id, status="failed", status_detail=None, error=str(exc))
+                raise
 
         # 2. Prepare staging paths & control events
         staging_dir = (self.staging_root / pack_id).resolve()
@@ -765,62 +1246,120 @@ class PackDownloadManager:
             pack_id,
             status="queued",
             total_bytes=expected_bytes,
+            status_detail=None,
             error=None,
         )
 
-        try:
-            outcome, written = await self._resolve_and_stream_download(
-                pack_id,
-                download_url,
-                part_path,
-                total_expected=expected_bytes,
-                pause_event=pause_event,
-                cancel_event=cancel_event,
+        # Build unified asset list (1 asset for single-file packs, N assets for multi-file packs)
+        assets: list[dict[str, Any]] = []
+        if raw_files:
+            for idx, entry in enumerate(raw_files):
+                if not isinstance(entry, dict):
+                    continue
+                asset_url = str(entry.get("url") or "").strip()
+                if not asset_url and entry.get("relative_url"):
+                    asset_url = urljoin(download_url, str(entry["relative_url"]).strip())
+                assets.append(
+                    {
+                        "name": str(entry.get("name") or entry.get("filename") or f"asset_{idx + 1}"),
+                        "url": asset_url,
+                        "sha256": str(entry.get("sha256") or "").strip().lower(),
+                        "expected_bytes": int(entry.get("expected_bytes") or 0),
+                        "archive_format": str(entry.get("archive_format") or "raw").strip().lower(),
+                        "filename": entry.get("filename"),
+                        "part_path": staging_dir / f"asset_{idx}.part",
+                    }
+                )
+        else:
+            assets.append(
+                {
+                    "name": Path(urlsplit(download_url).path).name or pack_id,
+                    "url": download_url,
+                    "sha256": expected_sha256,
+                    "expected_bytes": expected_bytes,
+                    "archive_format": archive_format,
+                    "filename": None,
+                    "part_path": part_path,
+                }
             )
 
-            if outcome == "paused":
-                return self._update_pack_state(
+        total_expected_all = sum(int(a["expected_bytes"]) for a in assets) or expected_bytes
+        downloaded_parts: list[tuple[dict[str, Any], str, int]] = []
+
+        try:
+            cumulative_bytes = 0
+            for idx, asset in enumerate(assets):
+                a_part: Path = asset["part_path"]
+                a_detail = (
+                    f"Downloading {asset['name']} ({idx + 1}/{len(assets)})…"
+                    if len(assets) > 1
+                    else None
+                )
+                outcome, written = await self._resolve_and_stream_download(
                     pack_id,
-                    status="paused",
-                    bytes_downloaded=written,
+                    asset["url"],
+                    a_part,
+                    total_expected=int(asset["expected_bytes"]),
+                    pause_event=pause_event,
+                    cancel_event=cancel_event,
+                    progress_base_bytes=cumulative_bytes,
+                    progress_total_bytes=total_expected_all if len(assets) > 1 else None,
+                    status_detail=a_detail,
                 )
 
-            if outcome == "cancelled":
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                return self._update_pack_state(
+                if outcome == "paused":
+                    return self._update_pack_state(
+                        pack_id,
+                        status="paused",
+                        bytes_downloaded=cumulative_bytes + written,
+                        status_detail=a_detail,
+                    )
+
+                if outcome == "cancelled":
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    return self._update_pack_state(
+                        pack_id,
+                        status="cancelled",
+                        bytes_downloaded=0,
+                        status_detail=None,
+                        error=None,
+                    )
+
+                cumulative_bytes += written
+                # 3. Verify asset SHA-256 BEFORE extracting a single byte
+                self._update_pack_state(
                     pack_id,
-                    status="cancelled",
-                    bytes_downloaded=0,
-                    error=None,
+                    status="verifying",
+                    bytes_downloaded=cumulative_bytes,
+                    status_detail=f"Verifying {asset['name']}…" if len(assets) > 1 else None,
                 )
+                actual_sha256 = await asyncio.to_thread(compute_file_sha256, a_part)
+                exp_sha = str(asset["sha256"] or "").strip().lower()
+                if not exp_sha or actual_sha256 != exp_sha:
+                    try:
+                        a_part.unlink()
+                    except OSError:
+                        pass
+                    raise PackIntegrityError(
+                        f"Archive SHA-256 mismatch for pack '{pack_id}' ({asset['name']}) "
+                        f"(expected {exp_sha}, got {actual_sha256})."
+                    )
+                downloaded_parts.append((asset, actual_sha256, written))
 
-            # 3. Verify archive SHA-256 BEFORE extracting a single byte
-            self._update_pack_state(pack_id, status="verifying", bytes_downloaded=written)
-            actual_sha256 = await asyncio.to_thread(compute_file_sha256, part_path)
-            if not expected_sha256 or actual_sha256 != expected_sha256:
-                raise PackIntegrityError(
-                    f"Archive SHA-256 mismatch for pack '{pack_id}' "
-                    f"(expected {expected_sha256}, got {actual_sha256})."
-                )
-
-            # 4. Extract safely into staging/extracted
-            self._update_pack_state(pack_id, status="extracting")
+            # 4. Extract all verified assets safely into staging/extracted
+            self._update_pack_state(pack_id, status="extracting", status_detail="Extracting files…")
             if extracted_dir.exists():
                 shutil.rmtree(extracted_dir, ignore_errors=True)
             extracted_dir.mkdir(parents=True, exist_ok=True)
 
-            if archive_format == "zip" or download_url.lower().endswith(".zip"):
-                await asyncio.to_thread(extract_pack_zip_safely, part_path, extracted_dir)
-            elif archive_format.startswith("tar") or any(
-                download_url.lower().endswith(ext)
-                for ext in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")
-            ):
-                await asyncio.to_thread(extract_pack_tar_safely, part_path, extracted_dir)
-            else:
-                # Single raw model file (e.g. .onnx)
-                filename = Path(urlsplit(download_url).path).name or "model.bin"
-                safe_name = _validate_archive_member_path(filename)
-                shutil.copy2(part_path, extracted_dir / safe_name)
+            for asset, _sha, _sz in downloaded_parts:
+                await self._extract_asset_into_dir(
+                    asset["part_path"],
+                    extracted_dir,
+                    asset_url=asset["url"],
+                    archive_format=asset["archive_format"],
+                    explicit_filename=asset.get("filename"),
+                )
 
             # 5. Verify EVERY pinned executable SHA-256 BEFORE atomic install
             if verified_exes:
@@ -831,38 +1370,50 @@ class PackDownloadManager:
                     expected_map=verified_exes,
                 )
 
-            # Write install marker inside extracted_dir before atomic move
+            # Record SHA-256 of extracted executables in .installed.json for pre-spawn verification
+            discovered_exes = await asyncio.to_thread(
+                self._collect_extracted_executable_hashes, extracted_dir
+            )
+            recorded_exes = {**discovered_exes, **verified_exes}
+            primary_sha256 = downloaded_parts[0][1] if downloaded_parts else expected_sha256
+
             marker = {
                 "pack_id": pack_id,
-                "sha256": actual_sha256,
+                "sha256": primary_sha256,
+                "asset_sha256s": {a["name"]: sha for a, sha, _ in downloaded_parts},
+                "verified_executables": recorded_exes,
                 "installed_at": _utc_now_iso(),
                 "license": spec.get("license"),
             }
-            (extracted_dir / ".installed.json").write_text(
-                json.dumps(marker, indent=2, sort_keys=True),
-                encoding="utf-8",
-            )
+            marker_text = json.dumps(marker, indent=2, sort_keys=True)
+            install_dir = (self.packs_root / pack_id).resolve()
+
+            def _finalize_install_dir() -> None:
+                (extracted_dir / ".installed.json").write_text(marker_text, encoding="utf-8")
+                if install_dir.exists():
+                    shutil.rmtree(install_dir, ignore_errors=True)
+                try:
+                    os.replace(extracted_dir, install_dir)
+                except OSError:
+                    shutil.move(str(extracted_dir), str(install_dir))
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
             # 6. Atomic move into <app_data_dir>/packs/<pack_id>
-            install_dir = (self.packs_root / pack_id).resolve()
-            if install_dir.exists():
-                shutil.rmtree(install_dir, ignore_errors=True)
-            os.replace(extracted_dir, install_dir)
-
-            # Clean staging
-            shutil.rmtree(staging_dir, ignore_errors=True)
+            await asyncio.to_thread(_finalize_install_dir)
+            self._notify_voice_pack_changed(pack_id, spec)
 
             return self._update_pack_state(
                 pack_id,
                 status="installed",
-                bytes_downloaded=written,
-                total_bytes=written,
-                sha256=actual_sha256,
+                bytes_downloaded=cumulative_bytes,
+                total_bytes=cumulative_bytes,
+                sha256=primary_sha256,
+                status_detail="Ready",
                 error=None,
             )
 
         except Exception as exc:
-            # Clean extracted staging dir on failure; keep archive.part on transient non-security errors
+            # Clean extracted staging dir on failure; keep .part on transient non-security errors
             if extracted_dir.exists():
                 shutil.rmtree(extracted_dir, ignore_errors=True)
             if isinstance(exc, (PackSecurityError, PackIntegrityError)) and part_path.exists():
@@ -873,9 +1424,18 @@ class PackDownloadManager:
             self._update_pack_state(
                 pack_id,
                 status="failed",
+                status_detail=None,
                 error=str(exc),
             )
             raise
+
+    async def _run_install_task(self, pack_id: str) -> None:
+        try:
+            await self.download_and_install(pack_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Optional pack '%s' install failed: %s", pack_id, exc)
 
     def start_install(self, pack_id: str) -> dict[str, Any]:
         """Validate pack_id + disk space and launch background download task."""
@@ -889,51 +1449,65 @@ class PackDownloadManager:
             pack_id,
             status="queued",
             total_bytes=int(spec.get("expected_bytes") or 0),
+            status_detail=None,
             error=None,
         )
-        task = asyncio.create_task(self.download_and_install(pack_id))
+        task = asyncio.create_task(self._run_install_task(pack_id))
         self._active_tasks[pack_id] = task
         return state
 
     def pause(self, pack_id: str) -> dict[str, Any]:
-        self.get_pack_spec(pack_id)
+        spec = self.get_pack_spec(pack_id)
         ev = self._pause_flags.setdefault(pack_id, asyncio.Event())
         ev.set()
+        if str(spec.get("install_method") or "").strip().lower() == "playwright_cli":
+            self._terminate_active_proc(pack_id)
         return self._update_pack_state(pack_id, status="paused")
 
     def resume(self, pack_id: str) -> dict[str, Any]:
         spec = self.get_pack_spec(pack_id)
         self.check_disk_space(int(spec.get("expected_bytes") or 0))
-        ev = self._pause_flags.setdefault(pack_id, asyncio.Event())
-        ev.clear()
+        self._pause_flags.setdefault(pack_id, asyncio.Event()).clear()
+        self._cancel_flags.setdefault(pack_id, asyncio.Event()).clear()
+        existing_task = self._active_tasks.get(pack_id)
+        if existing_task is not None and existing_task.done():
+            self._active_tasks.pop(pack_id, None)
         return self.start_install(pack_id)
 
     def cancel(self, pack_id: str) -> dict[str, Any]:
-        self.get_pack_spec(pack_id)
+        spec = self.get_pack_spec(pack_id)
         ev = self._cancel_flags.setdefault(pack_id, asyncio.Event())
         ev.set()
-        task = self._active_tasks.get(pack_id)
+        self._terminate_active_proc(pack_id)
+        task = self._active_tasks.pop(pack_id, None)
         if task is not None and not task.done():
             task.cancel()
         staging_dir = (self.staging_root / pack_id).resolve()
         shutil.rmtree(staging_dir, ignore_errors=True)
+        is_playwright = str(spec.get("install_method") or "").strip().lower() == "playwright_cli"
+        if is_playwright and not self.is_installed(pack_id):
+            install_dir = (self.packs_root / pack_id).resolve()
+            shutil.rmtree(install_dir, ignore_errors=True)
         return self._update_pack_state(
             pack_id,
-            status="cancelled",
+            status="not_installed" if is_playwright else "cancelled",
             bytes_downloaded=0,
+            status_detail=None,
             error=None,
         )
 
     def uninstall(self, pack_id: str) -> dict[str, Any]:
-        self.get_pack_spec(pack_id)
+        spec = self.get_pack_spec(pack_id)
         self.cancel(pack_id)
         install_dir = (self.packs_root / pack_id).resolve()
         if install_dir.exists():
             shutil.rmtree(install_dir, ignore_errors=True)
+        self._notify_voice_pack_changed(pack_id, spec)
         return self._update_pack_state(
             pack_id,
             status="not_installed",
             bytes_downloaded=0,
+            status_detail=None,
             error=None,
         )
 

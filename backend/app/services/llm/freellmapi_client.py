@@ -58,11 +58,13 @@ class FreeLLMAPIClient:
 
     def __init__(self) -> None:
         self._client: Optional[httpx.AsyncClient] = None
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
         self._catalog_ids: list[str] = []
         self._catalog_fetched_at: float = 0.0
         self._catalog_ttl_seconds: float = 300.0
         self._discovered_router_key: str = ""
         self._discovered_router_key_db_path: str = ""
+        self._first_token_timeout_seconds: float = 20.0
 
     def get_cached_model_ids(self) -> list[str]:
         """Return cached live model IDs if fresh (within 5-min TTL), else empty list."""
@@ -96,7 +98,12 @@ class FreeLLMAPIClient:
 
     async def startup(self) -> None:
         """Create the shared pooled AsyncClient (called in FastAPI lifespan)."""
-        if self._client is None or self._client.is_closed:
+        current_loop = asyncio.get_running_loop()
+        loop_changed = (
+            self._client_loop is not None
+            and (self._client_loop is not current_loop or self._client_loop.is_closed())
+        )
+        if self._client is None or self._client.is_closed or loop_changed:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(
                     connect=10.0,
@@ -109,12 +116,23 @@ class FreeLLMAPIClient:
                     max_keepalive_connections=20,
                 ),
             )
+            self._client_loop = current_loop
 
     async def aclose(self) -> None:
         """Close the shared AsyncClient cleanly on shutdown."""
-        if self._client is not None and not self._client.is_closed:
-            await self._client.aclose()
+        client = self._client
+        client_loop = self._client_loop
         self._client = None
+        self._client_loop = None
+        if client is not None and not client.is_closed:
+            try:
+                current_loop = asyncio.get_running_loop()
+                if client_loop is None or (
+                    client_loop is current_loop and not client_loop.is_closed()
+                ):
+                    await client.aclose()
+            except RuntimeError:
+                pass
 
     async def recycle_pool(self) -> None:
         """Close stale HTTP connections and recreate the pooled AsyncClient (e.g. after sleep/hibernate)."""
@@ -122,7 +140,12 @@ class FreeLLMAPIClient:
         await self.startup()
 
     async def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
+        current_loop = asyncio.get_running_loop()
+        if (
+            self._client is None
+            or self._client.is_closed
+            or self._client_loop is not current_loop
+        ):
             await self.startup()
         assert self._client is not None
         return self._client
@@ -189,11 +212,76 @@ class FreeLLMAPIClient:
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
+    def _parse_router_error_payload(self, body: str) -> tuple[str | None, str | None]:
+        """Extract `(code, message)` from a Model Router JSON error payload if present."""
+        raw = (body or "").strip()
+        if not raw or not raw.startswith("{"):
+            return None, None
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return None, None
+        if not isinstance(parsed, dict):
+            return None, None
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, dict):
+            code = str(err_obj.get("code") or "").strip() or None
+            msg = str(err_obj.get("message") or "").strip() or None
+            return code, msg
+        if isinstance(err_obj, str) and err_obj.strip():
+            return None, err_obj.strip()
+        return None, None
+
+    @staticmethod
+    def _is_stale_model_error(status_code: int, body: str) -> bool:
+        lower = (body or "").lower()
+        return status_code in (400, 404, 502, 503) and any(
+            marker in lower
+            for marker in (
+                "model not found",
+                "removed upstream",
+                "catalog entry looks stale",
+                "model_not_found",
+                "does not exist",
+                "no healthy provider for model",
+            )
+        )
+
+    @staticmethod
+    def _is_rate_limit_or_cooldown_error(status_code: int, body: str) -> bool:
+        lower = (body or "").lower()
+        return status_code == 429 or any(
+            marker in lower
+            for marker in (
+                "paused by provider free limits",
+                "rate limit",
+                "too many requests",
+                "tokens per minute",
+                "cooldown",
+                "free limits",
+            )
+        )
+
     def _safe_error(self, status_code: int, body: str) -> str:
+        code, parsed_msg = self._parse_router_error_payload(body)
+        if code == "no_providers_configured":
+            return (
+                "No AI provider key is active in Model Router yet. "
+                "Open Settings -> AI Models & Providers to save and verify a Groq, "
+                "NVIDIA NIM, Google AI Studio, or OpenRouter API key."
+            )
+        effective_body = parsed_msg if parsed_msg else body
+        if self._is_rate_limit_or_cooldown_error(status_code, effective_body):
+            return (
+                "Your active free-tier provider hit a temporary rate limit / cooldown. "
+                "Wait a moment and retry, or add a second free provider key (such as "
+                "NVIDIA NIM, Google AI Studio, or OpenRouter) in Settings -> AI Models & Providers "
+                "for automatic failover."
+            )
         return redact_provider_error(
             self._effective_api_key() or None,
             status_code,
-            body,
+            effective_body,
         )
 
     async def ahealth_check(self) -> tuple[bool, str]:
@@ -263,17 +351,69 @@ class FreeLLMAPIClient:
         self.set_cached_model_ids([m["id"] for m in models])
         return models
 
+    @staticmethod
+    def resolve_direct_local_target(model_id: str) -> Optional[tuple[str, str, str]]:
+        """
+        Resolve `lmstudio/<id>` or `ollama/<id>` to a direct loopback OpenAI-compatible
+        endpoint, bypassing Model Router for 100% offline local inference.
+        Returns `(completions_url, upstream_model_id, routed_via)` or `None`.
+        """
+        raw = str(model_id or "").strip()
+        lower = raw.lower()
+        if lower.startswith("lmstudio/"):
+            upstream = raw[len("lmstudio/"):].strip()
+            if upstream:
+                return (
+                    "http://127.0.0.1:1234/v1/chat/completions",
+                    upstream,
+                    "lmstudio-local",
+                )
+        if lower.startswith("ollama/"):
+            upstream = raw[len("ollama/"):].strip()
+            if upstream:
+                return (
+                    "http://127.0.0.1:11434/v1/chat/completions",
+                    upstream,
+                    "ollama-local",
+                )
+        return None
+
     async def achat_messages(
         self,
         payload: dict[str, Any],
     ) -> tuple[dict[str, Any], Optional[str]]:
         """
-        Send a non-streaming OpenAI chat-completions payload to FreeLLMAPI.
+        Send a non-streaming OpenAI chat-completions payload to FreeLLMAPI
+        (or directly to local LM Studio / Ollama for `lmstudio/*` and `ollama/*`).
         Returns (response_json, routed_via).
         """
-        url = f"{settings.normalized_freellmapi_base_url}/chat/completions"
         request_payload = dict(payload)
         request_payload["stream"] = False
+        local_target = self.resolve_direct_local_target(str(request_payload.get("model") or ""))
+
+        if local_target is not None:
+            url, upstream_model, local_routed_via = local_target
+            request_payload["model"] = upstream_model
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer local",
+            }
+            try:
+                client = await self._get_client()
+                response = await client.post(url, headers=headers, json=request_payload)
+            except httpx.TimeoutException as exc:
+                raise FreeLLMAPITimeout("Local model server request timed out.") from exc
+            except httpx.HTTPError as exc:
+                raise FreeLLMAPIHTTPError(0, str(exc)) from exc
+
+            if response.status_code >= 400:
+                raise FreeLLMAPIHTTPError(
+                    response.status_code,
+                    self._safe_error(response.status_code, response.text),
+                )
+            return response.json(), local_routed_via
+
+        url = f"{settings.normalized_freellmapi_base_url}/chat/completions"
 
         try:
             client = await self._get_client()
@@ -283,6 +423,30 @@ class FreeLLMAPIClient:
                 json=request_payload,
             )
             if response.status_code == 401 and self._read_local_router_unified_key(force_refresh=True):
+                response = await client.post(
+                    url,
+                    headers=self._headers(include_content_type=True),
+                    json=request_payload,
+                )
+            if response.status_code == 503:
+                err_code, _ = self._parse_router_error_payload(response.text)
+                if err_code == "no_providers_configured":
+                    from app.services.llm.router_key_sync import sync_vault_keys_to_router
+
+                    sync_res = await asyncio.to_thread(sync_vault_keys_to_router)
+                    if sync_res.get("synced") and sync_res.get("synced_platforms"):
+                        response = await client.post(
+                            url,
+                            headers=self._headers(include_content_type=True),
+                            json=request_payload,
+                        )
+            if (
+                response.status_code >= 400
+                and str(request_payload.get("model") or "").strip().lower() != "auto"
+                and self._is_stale_model_error(response.status_code, response.text)
+            ):
+                self.reset_model_catalog_cache()
+                request_payload = {**request_payload, "model": "auto"}
                 response = await client.post(
                     url,
                     headers=self._headers(include_content_type=True),
@@ -307,7 +471,8 @@ class FreeLLMAPIClient:
         payload: dict[str, Any],
     ) -> AsyncIterator[dict[str, Any]]:
         """
-        Stream an OpenAI chat-completions payload from FreeLLMAPI.
+        Stream an OpenAI chat-completions payload from FreeLLMAPI
+        (or directly from local LM Studio / Ollama for `lmstudio/*` and `ollama/*`).
 
         Yields structured dicts:
         - {"type": "meta", "routed_via": str} (when X-Routed-Via header is present)
@@ -315,88 +480,153 @@ class FreeLLMAPIClient:
         - {"type": "usage", "usage": dict}
         - {"type": "error", "error": str}
         """
-        url = f"{settings.normalized_freellmapi_base_url}/chat/completions"
         request_payload = dict(payload)
         request_payload["stream"] = True
+        local_target = self.resolve_direct_local_target(str(request_payload.get("model") or ""))
+        if local_target is not None:
+            url, upstream_model, local_routed_via = local_target
+            request_payload["model"] = upstream_model
+            is_direct_local = True
+        else:
+            url = f"{settings.normalized_freellmapi_base_url}/chat/completions"
+            local_routed_via = None
+            is_direct_local = False
+
+        first_byte_timeout = max(5.0, float(self._first_token_timeout_seconds))
+        stream_timeout = httpx.Timeout(
+            connect=10.0,
+            read=min(float(settings.request_timeout), max(30.0, first_byte_timeout * 2.0)),
+            write=20.0,
+            pool=10.0,
+        )
 
         try:
             client = await self._get_client()
-            async with client.stream(
-                "POST",
-                url,
-                headers=self._headers(include_content_type=True),
-                json=request_payload,
-            ) as response:
-                if response.status_code >= 400:
-                    err_body = await _stream_error_text_async(response)
-                    raise FreeLLMAPIHTTPError(
-                        response.status_code,
-                        self._safe_error(response.status_code, err_body),
-                    )
+            max_attempts = 1 if is_direct_local else 2
+            for attempt in range(max_attempts):
+                retry_after_sync = False
+                req_headers = (
+                    {"Content-Type": "application/json", "Authorization": "Bearer local"}
+                    if is_direct_local
+                    else self._headers(include_content_type=True)
+                )
+                async with client.stream(
+                    "POST",
+                    url,
+                    headers=req_headers,
+                    json=request_payload,
+                    timeout=stream_timeout,
+                ) as response:
+                    if response.status_code >= 400:
+                        err_body = await _stream_error_text_async(response)
+                        if not is_direct_local and attempt == 0 and response.status_code == 401 and self._read_local_router_unified_key(force_refresh=True):
+                            retry_after_sync = True
+                        elif not is_direct_local and attempt == 0 and response.status_code == 503:
+                            err_code, _ = self._parse_router_error_payload(err_body)
+                            if err_code == "no_providers_configured":
+                                from app.services.llm.router_key_sync import sync_vault_keys_to_router
 
-                routed_via = response.headers.get("x-routed-via")
-                if routed_via:
-                    yield {"type": "meta", "routed_via": routed_via.strip()}
+                                sync_res = await asyncio.to_thread(sync_vault_keys_to_router)
+                                if sync_res.get("synced") and sync_res.get("synced_platforms"):
+                                    retry_after_sync = True
+                        elif (
+                            not is_direct_local
+                            and attempt == 0
+                            and str(request_payload.get("model") or "").strip().lower() != "auto"
+                            and self._is_stale_model_error(response.status_code, err_body)
+                        ):
+                            self.reset_model_catalog_cache()
+                            request_payload = {**request_payload, "model": "auto"}
+                            retry_after_sync = True
+                        if not retry_after_sync:
+                            raise FreeLLMAPIHTTPError(
+                                response.status_code,
+                                self._safe_error(response.status_code, err_body),
+                            )
+                    else:
+                        routed_via = response.headers.get("x-routed-via") or local_routed_via
+                        if routed_via:
+                            yield {"type": "meta", "routed_via": routed_via.strip()}
 
-                async for line in response.aiter_lines():
-                    if not line:
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if not data_str:
-                        continue
-                    if data_str == "[DONE]":
-                        break
+                        lines_iter = response.aiter_lines().__aiter__()
+                        received_first_event = False
+                        while True:
+                            try:
+                                if not received_first_event:
+                                    line = await asyncio.wait_for(
+                                        lines_iter.__anext__(),
+                                        timeout=first_byte_timeout,
+                                    )
+                                else:
+                                    line = await lines_iter.__anext__()
+                            except StopAsyncIteration:
+                                break
+                            except asyncio.TimeoutError as exc:
+                                raise FreeLLMAPITimeout(
+                                    f"Model Router timed out waiting for first token ({int(first_byte_timeout)}s)."
+                                ) from exc
+                            if not line:
+                                continue
+                            if not line.startswith("data:"):
+                                continue
+                            received_first_event = True
+                            data_str = line[5:].strip()
+                            if not data_str:
+                                continue
+                            if data_str == "[DONE]":
+                                break
 
-                    try:
-                        chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
 
-                    if not isinstance(chunk, dict):
-                        continue
+                            if not isinstance(chunk, dict):
+                                continue
 
-                    # Handle mid-stream error chunks cleanly
-                    if "error" in chunk and chunk["error"]:
-                        err_obj = chunk["error"]
-                        if isinstance(err_obj, dict):
-                            err_msg = err_obj.get("message") or str(err_obj)
-                        else:
-                            err_msg = str(err_obj)
-                        yield {
-                            "type": "error",
-                            "error": self._safe_error(500, err_msg),
-                        }
-                        break
+                            # Handle mid-stream error chunks cleanly
+                            if "error" in chunk and chunk["error"]:
+                                err_obj = chunk["error"]
+                                if isinstance(err_obj, dict):
+                                    err_msg = err_obj.get("message") or str(err_obj)
+                                else:
+                                    err_msg = str(err_obj)
+                                yield {
+                                    "type": "error",
+                                    "error": self._safe_error(500, err_msg),
+                                }
+                                break
 
-                    # Handle usage chunks (final or standalone)
-                    if chunk.get("usage"):
-                        yield {"type": "usage", "usage": chunk["usage"]}
+                            # Handle usage chunks (final or standalone)
+                            if chunk.get("usage"):
+                                yield {"type": "usage", "usage": chunk["usage"]}
 
-                    choices = chunk.get("choices")
-                    if not choices or not isinstance(choices, list):
-                        continue
+                            choices = chunk.get("choices")
+                            if not choices or not isinstance(choices, list):
+                                continue
 
-                    delta = choices[0].get("delta") or {}
-                    finish_reason = choices[0].get("finish_reason") or None
-                    content = delta.get("content") or ""
-                    reasoning = (
-                        delta.get("reasoning_content")
-                        or delta.get("reasoning")
-                        or None
-                    )
-                    tool_calls = delta.get("tool_calls") or None
+                            delta = choices[0].get("delta") or {}
+                            finish_reason = choices[0].get("finish_reason") or None
+                            content = delta.get("content") or ""
+                            reasoning = (
+                                delta.get("reasoning_content")
+                                or delta.get("reasoning")
+                                or None
+                            )
+                            tool_calls = delta.get("tool_calls") or None
 
-                    if content or reasoning or tool_calls or finish_reason:
-                        yield {
-                            "type": "delta",
-                            "content": content,
-                            "reasoning": reasoning,
-                            "tool_calls": tool_calls,
-                            "finish_reason": finish_reason,
-                            "chunk": chunk,
-                        }
+                            if content or reasoning or tool_calls or finish_reason:
+                                yield {
+                                    "type": "delta",
+                                    "content": content,
+                                    "reasoning": reasoning,
+                                    "tool_calls": tool_calls,
+                                    "finish_reason": finish_reason,
+                                    "chunk": chunk,
+                                }
+                        return
+                if not retry_after_sync:
+                    return
 
         except asyncio.CancelledError:
             # Propagate cancellation cleanly on client disconnect or stop request

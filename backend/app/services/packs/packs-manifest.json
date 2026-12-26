@@ -4,47 +4,75 @@
     {
       "id": "voice-en-kokoro",
       "name": "Offline Neural Voice EN (Kokoro-82M)",
-      "description": "100% offline English neural text-to-speech powered by Kokoro-82M int8 via sherpa-onnx (zero espeak-ng).",
+      "description": "100% offline English neural text-to-speech powered by Kokoro-82M int8 via sherpa-onnx (model, voices, tokens, and phoneme data included).",
       "category": "voice",
       "license": "Apache-2.0",
-      "expected_bytes": 125829120,
-      "unpacked_bytes": 157286400,
+      "expected_bytes": 132353410,
+      "unpacked_bytes": 268435456,
       "archive_format": "tar.bz2",
-      "download_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2",
-      "sha256": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+      "download_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2",
+      "sha256": "72c347230107ef8a31098ec4d468a605244beef5f1ed00db97efa13518800653",
       "verified_executables": {},
-      "license_notice": "Kokoro-82M weights and sherpa-onnx runtime are distributed under Apache-2.0.",
+      "license_notice": "Kokoro-82M v1.0 weights (with built-in US/GB English lexicons) and sherpa-onnx runtime are distributed under Apache-2.0.",
       "model_card": {
         "model_id": "hexgrad/Kokoro-82M",
         "license": "Apache-2.0",
         "quantization": "int8",
-        "languages": ["en-US", "en-GB"],
+        "languages": [
+          "en-US",
+          "en-GB"
+        ],
         "commercial_use": "Permitted under Apache-2.0"
       }
     },
     {
       "id": "voice-fa-piper",
       "name": "Offline Neural Voice FA (Piper Isolated)",
-      "description": "Optional offline Persian neural TTS running in a process-isolated piper-helper.exe (--stdio) binary with fa_IR-amir-medium weights.",
+      "description": "Optional offline Persian neural TTS running in a process-isolated standalone Piper binary with fa_IR-amir-medium weights.",
       "category": "voice",
       "license": "GPL-3.0 (isolated helper binary) + MIT/CC voice weights",
-      "expected_bytes": 89128960,
-      "unpacked_bytes": 115343360,
-      "archive_format": "zip",
-      "download_url": "https://github.com/rhasspy/piper/releases",
-      "sha256": "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3",
-      "verified_executables": {
-        "piper-helper.exe": "c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
-      },
-      "license_notice": "piper-helper.exe is an optional, user-downloaded GPL-3.0 isolated subprocess communicating strictly over stdin/stdout pipes. OpenSolen core remains 100% Apache-2.0.",
+      "expected_bytes": 86813701,
+      "unpacked_bytes": 167772160,
+      "archive_format": "multi",
+      "download_url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/fa/fa_IR/amir/medium/fa_IR-amir-medium.onnx",
+      "sha256": "e8c2f4c8381bec787bec81cedf6d0b32ddeb5eaeb136cc1c554014614eefe443",
+      "files": [
+        {
+          "name": "piper_windows_amd64.zip",
+          "url": "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip",
+          "sha256": "f3c58906402b24f3a96d92145f58acba6d86c9b5db896d207f78dc80811efcea",
+          "expected_bytes": 23585650,
+          "archive_format": "zip"
+        },
+        {
+          "name": "fa_IR-amir-medium.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/fa/fa_IR/amir/medium/fa_IR-amir-medium.onnx",
+          "sha256": "e8c2f4c8381bec787bec81cedf6d0b32ddeb5eaeb136cc1c554014614eefe443",
+          "expected_bytes": 63221984,
+          "archive_format": "raw",
+          "filename": "fa_IR-amir-medium.onnx"
+        },
+        {
+          "name": "fa_IR-amir-medium.onnx.json",
+          "relative_url": "fa_IR-amir-medium.onnx.json",
+          "sha256": "fd8f253ea8b1233416d13fecc224ac72aede19e6eaf10a8ec9002dae46969130",
+          "expected_bytes": 6067,
+          "archive_format": "raw",
+          "filename": "fa_IR-amir-medium.onnx.json"
+        }
+      ],
+      "verified_executables": {},
+      "license_notice": "Standalone piper.exe is an optional, user-downloaded GPL-3.0 isolated subprocess communicating strictly over stdin/stdout pipes. OpenSolen core remains 100% Apache-2.0.",
       "provenance_notice": "fa_IR-amir-medium is sourced from Open Home Foundation (OHF) Piper voices. See OHF COMMERCIAL_USE.md: third-party voice dataset provenance varies by speaker; review OHF COMMERCIAL_USE.md before commercial redistribution.",
       "model_card": {
         "model_id": "rhasspy/piper-voices/fa/fa_IR/amir/medium",
         "model_card_url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/fa/fa_IR/amir/medium/MODEL_CARD",
         "license": "MIT / OHF voice model card (review OHF COMMERCIAL_USE.md)",
         "ohf_commercial_use_status": "Review OHF COMMERCIAL_USE.md; optional user-initiated download only",
-        "isolation": "Separate process (piper-helper.exe --stdio), zero in-process linking",
-        "languages": ["fa-IR"]
+        "isolation": "Separate process (isolated piper.exe / piper-helper.exe), zero in-process linking",
+        "languages": [
+          "fa-IR"
+        ]
       }
     },
     {
@@ -53,11 +81,11 @@
       "description": "Local semantic embedding model for multi-document PDF & Notebook RAG vector search.",
       "category": "rag",
       "license": "MIT",
-      "expected_bytes": 136314880,
+      "expected_bytes": 133093490,
       "unpacked_bytes": 167772160,
-      "archive_format": "zip",
-      "download_url": "https://huggingface.co/BAAI/bge-small-en-v1.5",
-      "sha256": "d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5",
+      "archive_format": "onnx",
+      "download_url": "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/main/onnx/model.onnx",
+      "sha256": "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35",
       "verified_executables": {},
       "license_notice": "BAAI/bge-small-en-v1.5 is licensed under the MIT License.",
       "model_card": {
@@ -65,7 +93,9 @@
         "model_card_url": "https://huggingface.co/BAAI/bge-small-en-v1.5",
         "license": "MIT",
         "embedding_dim": 384,
-        "languages": ["en"],
+        "languages": [
+          "en"
+        ],
         "commercial_use": "Permitted under MIT"
       }
     },
@@ -77,12 +107,11 @@
       "license": "Apache-2.0",
       "expected_bytes": 188743680,
       "unpacked_bytes": 314572800,
+      "install_method": "playwright_cli",
       "archive_format": "zip",
       "download_url": "https://github.com/microsoft/playwright",
-      "sha256": "e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6",
-      "verified_executables": {
-        "chromium/chrome.exe": "f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1"
-      },
+      "sha256": "",
+      "verified_executables": {},
       "license_notice": "Playwright is licensed under Apache-2.0; Chromium components are distributed under BSD-3-Clause and compatible open-source licenses.",
       "model_card": {
         "runtime": "Playwright Chromium (isolated profile + SSRF proxy)",

@@ -10,6 +10,10 @@ export { initDesktopBootstrap } from './desktopIpc';
 export interface ModelItem {
   id: string;
   owned_by: string;
+  name?: string;
+  provider?: string;
+  provider_label?: string;
+  loaded?: boolean;
 }
 
 export interface ModelsResponse {
@@ -43,6 +47,88 @@ export interface MemoryNoteSummary {
 
 export interface MemoryNoteDetail extends MemoryNoteSummary {
   content: string;
+}
+
+export interface AppliedMemoryItem {
+  id: string;
+  kind: 'fact' | 'directive' | string;
+  statement: string;
+  provenance: 'user_declared' | 'user_inferred' | string;
+  confirmed_date?: string;
+  category?: string;
+  dimension?: string;
+  target_persona?: string;
+}
+
+export interface PersonalMemoryFact {
+  id: string;
+  category: string;
+  entity_key: string;
+  statement: string;
+  scope: 'global' | 'workspace' | string;
+  workspace_id?: string | null;
+  provenance: 'user_declared' | 'user_inferred' | string;
+  trust_tier: number;
+  confidence: number;
+  evidence_quote?: string;
+  is_pinned: boolean;
+  importance: number;
+  reinforcement_count: number;
+  status: string;
+  source_conversation_id?: string | null;
+  has_embedding?: boolean;
+  created_at: string;
+  last_confirmed_at: string;
+}
+
+export interface PersonalDirective {
+  id: string;
+  target_persona: string;
+  dimension: string;
+  rule: string;
+  trigger_condition?: string;
+  signal_type: string;
+  provenance: 'user_declared' | 'user_inferred' | string;
+  confidence: number;
+  evidence_quote?: string;
+  reinforcement_count: number;
+  status: 'active' | 'pending_approval' | 'superseded' | 'dismissed' | string;
+  source_conversation_id?: string | null;
+  created_at: string;
+  last_confirmed_at: string;
+}
+
+export interface PersonalMemorySnapshot {
+  id: string;
+  label: string;
+  fact_count: number;
+  directive_count: number;
+  created_at: string;
+}
+
+export interface PersonalMemoryState {
+  facts: PersonalMemoryFact[];
+  directives: PersonalDirective[];
+  pending_directives: PersonalDirective[];
+  snapshots: PersonalMemorySnapshot[];
+  settings: {
+    cross_chat_memory_enabled: boolean;
+    personal_intelligence_enabled: boolean;
+    memory_workspace_strict: boolean;
+  };
+}
+
+export interface CapturedMemoriesSummary {
+  captured_facts: PersonalMemoryFact[];
+  pending_directives: PersonalDirective[];
+  active_directives: PersonalDirective[];
+}
+
+export interface DerivedMemoriesResponse {
+  conversation_id: string;
+  facts: PersonalMemoryFact[];
+  directives: PersonalDirective[];
+  total_count: number;
 }
 
 export interface KnowledgeSource {
@@ -105,6 +191,77 @@ export interface RagSourceCitation {
   chunks: number;
 }
 
+export interface WebSourceCitation {
+  index?: number;
+  title: string;
+  url: string;
+  domain: string;
+  snippet?: string;
+  used?: boolean;
+}
+
+export interface ResearchBudgetSummary {
+  tier: 'focused' | 'comprehensive' | 'exhaustive';
+  label: string;
+  description?: string;
+  reason: string;
+  target_sources: number;
+  max_waves: number;
+  queries_per_wave: number;
+  max_synthesis_sources: number;
+  min_output_sections?: number;
+  max_output_sections: number;
+  max_excerpt_pages?: number;
+  max_excerpt_chars?: number;
+  section_word_target_min?: number;
+  section_word_target_max?: number;
+  section_max_tokens?: number;
+  gap_filling_wave?: boolean;
+  active_providers_count: number;
+  has_dedicated_search: boolean;
+  has_paid_byok?: boolean;
+  has_local_model?: boolean;
+  recommended_tier?: 'focused' | 'comprehensive' | 'exhaustive';
+}
+
+export interface ResearchPlanStep {
+  id: string;
+  title: string;
+  queries: string[];
+}
+
+export interface ResearchPlan {
+  plan_id: string;
+  conversation_id?: string | null;
+  original_prompt: string;
+  title: string;
+  overview: string;
+  steps: ResearchPlanStep[];
+  budget: ResearchBudgetSummary;
+  status: 'awaiting_approval' | 'running' | 'completed';
+  created_at?: string;
+}
+
+export interface ResearchReportHeading {
+  id: string;
+  level: number;
+  text: string;
+}
+
+export interface ResearchReport {
+  plan_id?: string | null;
+  title: string;
+  summary: string;
+  markdown: string;
+  used_sources: WebSourceCitation[];
+  browsed_sources: WebSourceCitation[];
+  total_scanned?: number;
+  budget?: ResearchBudgetSummary;
+  completed_at?: string;
+  headings: ResearchReportHeading[];
+  warnings?: string[];
+}
+
 export interface ToolActivityItem {
   id: string;
   name: string;
@@ -132,6 +289,13 @@ export interface ChainProviderStatus {
   last_error: string | null;
 }
 
+export interface QuarantinedToolPin {
+  server_id: string;
+  tool_name: string;
+  reason?: string;
+  quarantined_at?: string;
+}
+
 export interface ToolServerInfo {
   id: string;
   label?: string;
@@ -141,6 +305,8 @@ export interface ToolServerInfo {
   connected: boolean;
   tool_count: number;
   blocked_tool_count: number;
+  quarantined_count?: number;
+  quarantined_tools?: QuarantinedToolPin[];
   last_error: string | null;
   tools: ToolServerTool[];
   providers?: ChainProviderStatus[];
@@ -154,6 +320,7 @@ export interface ToolApprovalRequest {
   display_name: string;
   arguments: Record<string, unknown>;
   reason: string;
+  summary?: string;
   task_id?: string | null;
   run_id?: string | null;
   task_title?: string | null;
@@ -212,6 +379,7 @@ export interface ConversationSummary {
   last_activity_at?: string;
   notebook_id?: number | null;
   message_count?: number;
+  incognito?: boolean;
 }
 
 export interface ImageAttachment {
@@ -221,6 +389,14 @@ export interface ImageAttachment {
   size: number;
   url: string;
   previewUrl?: string;
+}
+
+export interface AttachedFileMeta {
+  file_id: string;
+  source_id?: string;
+  filename: string;
+  size_bytes?: number;
+  mime_type?: string;
 }
 
 export interface MemoryExtractionProposal {
@@ -245,15 +421,26 @@ export interface BackendMessage {
   routed_via?: string | null;
   created_at?: string | null;
   images?: ImageAttachment[];
+  attached_files?: AttachedFileMeta[];
   parent_id?: number | null;
   branch_index?: number;
   branch_count?: number;
   sibling_ids?: number[];
+  incomplete?: boolean;
+  incomplete_reason?: string | null;
+  resume_available?: boolean;
+  web_sources?: WebSourceCitation[];
+  research_plan?: ResearchPlan | null;
+  research_report?: ResearchReport | null;
+  applied_memories?: AppliedMemoryItem[];
+  captured_memories?: CapturedMemoriesSummary | null;
+  metadata?: Record<string, unknown>;
 }
 
 export interface ResearchSourceItem {
   index: number;
   title: string;
+  domain?: string;
   url: string;
   snippet?: string;
 }
@@ -264,6 +451,9 @@ export interface ResearchProgressEvent {
   queries: string[];
   sources: ResearchSourceItem[];
   source_count: number;
+  wave?: number;
+  max_waves?: number;
+  scanned_count?: number;
   warnings?: string[];
 }
 
@@ -314,6 +504,7 @@ export interface StreamCallbacks {
     user_message_id: number;
     notebook_id?: number | null;
     images?: ImageAttachment[];
+    attached_files?: AttachedFileMeta[];
   }) => void;
   onNewThreadCreated?: (data: {
     conversation_id: string;
@@ -327,7 +518,9 @@ export interface StreamCallbacks {
     title: string;
     summary: string;
   }) => void;
-  onSources?: (data: { sources: RagSourceCitation[] }) => void;
+  onMemoryApplied?: (data: { memories: AppliedMemoryItem[]; token_estimate?: number }) => void;
+  onMemoryCaptured?: (data: CapturedMemoriesSummary & { conversation_id?: string; user_message_id?: number | null }) => void;
+  onSources?: (data: { sources: RagSourceCitation[]; web_sources?: WebSourceCitation[] }) => void;
   onMeta?: (data: {
     routed_via?: string | null;
     mode?: string;
@@ -339,6 +532,9 @@ export interface StreamCallbacks {
   onDelta?: (data: { content?: string; reasoning?: string }) => void;
   onPlanUpdate?: (data: { steps: AgentPlanStep[] }) => void;
   onResearchProgress?: (data: ResearchProgressEvent) => void;
+  onResearchPlan?: (data: ResearchPlan) => void;
+  onResearchReport?: (data: ResearchReport) => void;
+  onBrowserState?: (data: BrowserLiveState) => void;
   onToolApprovalRequired?: (data: ToolApprovalRequest) => void;
   onToolStart?: (data: {
     id: string;
@@ -356,6 +552,25 @@ export interface StreamCallbacks {
     denied?: boolean;
     images?: ImageAttachment[];
   }) => void;
+  onStatus?: (data: {
+    stage?: string;
+    message?: string;
+    auto_web_search?: boolean;
+    source_count?: number;
+  }) => void;
+  onModelSwitch?: (data: {
+    from_model?: string;
+    to_model?: string;
+    reason?: string;
+    message?: string;
+  }) => void;
+  onPartialSaved?: (data: {
+    conversation_id: string;
+    message_id: number | null;
+    incomplete: boolean;
+    incomplete_reason?: string | null;
+    resume_available?: boolean;
+  }) => void;
   onTitle?: (data: { conversation_id: string; title: string }) => void;
   onDone?: (data: {
     conversation_id: string;
@@ -364,6 +579,9 @@ export interface StreamCallbacks {
     mode?: string;
     auto_mode?: boolean;
     stopped: boolean;
+    incomplete?: boolean;
+    incomplete_reason?: string | null;
+    resume_available?: boolean;
     images?: ImageAttachment[];
   }) => void;
   onError?: (error: string) => void;
@@ -534,8 +752,8 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function fetchModels(): Promise<ModelsResponse> {
-  const res = await apiFetch('/api/models');
+export async function fetchModels(refresh = false): Promise<ModelsResponse> {
+  const res = await apiFetch(refresh ? '/api/models?refresh=true' : '/api/models');
   return parseJsonResponse<ModelsResponse>(res);
 }
 
@@ -591,6 +809,150 @@ export async function deleteMemoryNote(notePath: string): Promise<void> {
     method: 'DELETE',
   });
   await parseJsonResponse<{ deleted: boolean }>(res);
+}
+
+// Task Q: Personal Intelligence & Cross-Chat Memory API
+export async function fetchPersonalMemories(params?: {
+  q?: string;
+  category?: string;
+  scope?: string;
+}): Promise<PersonalMemoryState> {
+  const qs = new URLSearchParams();
+  if (params?.q?.trim()) qs.set('q', params.q.trim());
+  if (params?.category?.trim()) qs.set('category', params.category.trim());
+  if (params?.scope?.trim()) qs.set('scope', params.scope.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiFetch(`/api/memories/personal${suffix}`);
+  return parseJsonResponse<PersonalMemoryState>(res);
+}
+
+export async function createPersonalFact(payload: {
+  statement: string;
+  category?: string;
+  entity_key?: string;
+  scope?: string;
+  workspace_id?: string | null;
+  is_pinned?: boolean;
+}): Promise<PersonalMemoryFact> {
+  const res = await apiFetch('/api/memories/personal/facts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<PersonalMemoryFact>(res);
+}
+
+export async function updatePersonalFact(
+  factId: string,
+  payload: Partial<Pick<PersonalMemoryFact, 'statement' | 'category' | 'entity_key' | 'scope' | 'is_pinned' | 'importance'>>
+): Promise<PersonalMemoryFact> {
+  const res = await apiFetch(`/api/memories/personal/facts/${encodeURIComponent(factId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<PersonalMemoryFact>(res);
+}
+
+export async function deletePersonalFact(factId: string): Promise<void> {
+  const res = await apiFetch(`/api/memories/personal/facts/${encodeURIComponent(factId)}`, {
+    method: 'DELETE',
+  });
+  await parseJsonResponse<{ deleted: boolean }>(res);
+}
+
+export async function createPersonalDirective(payload: {
+  rule: string;
+  target_persona?: string;
+  dimension?: string;
+  trigger_condition?: string;
+  signal_type?: string;
+}): Promise<PersonalDirective> {
+  const res = await apiFetch('/api/memories/personal/directives', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<PersonalDirective>(res);
+}
+
+export async function approvePersonalDirective(directiveId: string): Promise<PersonalDirective> {
+  const res = await apiFetch(
+    `/api/memories/personal/directives/${encodeURIComponent(directiveId)}/approve`,
+    { method: 'POST' }
+  );
+  return parseJsonResponse<PersonalDirective>(res);
+}
+
+export async function dismissPersonalDirective(directiveId: string): Promise<PersonalDirective> {
+  const res = await apiFetch(
+    `/api/memories/personal/directives/${encodeURIComponent(directiveId)}/dismiss`,
+    { method: 'POST' }
+  );
+  return parseJsonResponse<PersonalDirective>(res);
+}
+
+export async function updatePersonalDirective(
+  directiveId: string,
+  payload: Partial<Pick<PersonalDirective, 'rule' | 'target_persona' | 'dimension' | 'trigger_condition' | 'status'>>
+): Promise<PersonalDirective> {
+  const res = await apiFetch(`/api/memories/personal/directives/${encodeURIComponent(directiveId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<PersonalDirective>(res);
+}
+
+export async function deletePersonalDirective(directiveId: string): Promise<void> {
+  const res = await apiFetch(`/api/memories/personal/directives/${encodeURIComponent(directiveId)}`, {
+    method: 'DELETE',
+  });
+  await parseJsonResponse<{ deleted: boolean }>(res);
+}
+
+export async function resetPersonaDirectives(targetPersona: string): Promise<{ deleted_count: number }> {
+  const res = await apiFetch(
+    `/api/memories/personal/personas/${encodeURIComponent(targetPersona)}/reset`,
+    { method: 'POST' }
+  );
+  return parseJsonResponse<{ deleted_count: number }>(res);
+}
+
+export async function restorePersonalSnapshot(
+  snapshotId: string
+): Promise<{ restored: boolean; fact_count: number; directive_count: number }> {
+  const res = await apiFetch(
+    `/api/memories/personal/snapshots/restore/${encodeURIComponent(snapshotId)}`,
+    { method: 'POST' }
+  );
+  return parseJsonResponse<{ restored: boolean; fact_count: number; directive_count: number }>(res);
+}
+
+export async function clearAllPersonalMemories(): Promise<{
+  cleared: boolean;
+  deleted_facts: number;
+  deleted_directives: number;
+}> {
+  const res = await apiFetch('/api/memories/personal', { method: 'DELETE' });
+  return parseJsonResponse<{ cleared: boolean; deleted_facts: number; deleted_directives: number }>(res);
+}
+
+export async function fetchDerivedMemories(conversationId: string): Promise<DerivedMemoriesResponse> {
+  const res = await apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/derived-memories`);
+  return parseJsonResponse<DerivedMemoriesResponse>(res);
+}
+
+export async function suppressMemoryForConversation(
+  conversationId: string,
+  memoryId: string
+): Promise<{ suppressed_memory_ids: string[] }> {
+  const res = await apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/suppress-memory`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ memory_id: memoryId }),
+  });
+  return parseJsonResponse<{ suppressed_memory_ids: string[] }>(res);
 }
 
 // Phase 3 & 5: Knowledge & File Vault API
@@ -1007,8 +1369,12 @@ export async function renameConversation(
   return parseJsonResponse<ConversationSummary>(res);
 }
 
-export async function deleteConversation(id: string): Promise<void> {
-  const res = await apiFetch(`/api/conversations/${encodeURIComponent(id)}`, {
+export async function deleteConversation(
+  id: string,
+  opts?: { deleteDerivedMemories?: boolean }
+): Promise<void> {
+  const qs = opts?.deleteDerivedMemories ? '?delete_derived_memories=true' : '';
+  const res = await apiFetch(`/api/conversations/${encodeURIComponent(id)}${qs}`, {
     method: 'DELETE',
   });
   await parseJsonResponse<{ deleted: boolean }>(res);
@@ -1067,14 +1433,26 @@ async function consumeSSE(
           user_message_id: number;
           notebook_id?: number | null;
           images?: ImageAttachment[];
+          attached_files?: AttachedFileMeta[];
         }
       );
     } else if (eventName === 'sources') {
-      if (Array.isArray(parsed.sources)) {
-        callbacks.onSources?.({
-          sources: parsed.sources as RagSourceCitation[],
-        });
-      }
+      const ragList = Array.isArray(parsed.sources)
+        ? (parsed.sources as RagSourceCitation[]).filter(
+            (s) => s && typeof (s as unknown as Record<string, unknown>).source_id === 'string'
+          )
+        : [];
+      const webList = Array.isArray(parsed.web_sources)
+        ? (parsed.web_sources as WebSourceCitation[])
+        : Array.isArray(parsed.sources)
+        ? (parsed.sources as unknown as WebSourceCitation[]).filter(
+            (s) => s && typeof s.url === 'string' && !('source_id' in s)
+          )
+        : [];
+      callbacks.onSources?.({
+        sources: ragList,
+        web_sources: webList.length > 0 ? webList : undefined,
+      });
     } else if (eventName === 'meta') {
       callbacks.onMeta?.({
         routed_via: typeof parsed.routed_via === 'string' ? parsed.routed_via : null,
@@ -1097,9 +1475,37 @@ async function consumeSSE(
         queries: Array.isArray(parsed.queries) ? (parsed.queries as string[]) : [],
         sources: Array.isArray(parsed.sources) ? (parsed.sources as ResearchSourceItem[]) : [],
         source_count: typeof parsed.source_count === 'number' ? parsed.source_count : 0,
+        wave: typeof parsed.wave === 'number' ? parsed.wave : undefined,
+        max_waves: typeof parsed.max_waves === 'number' ? parsed.max_waves : undefined,
+        scanned_count: typeof parsed.scanned_count === 'number' ? parsed.scanned_count : undefined,
         warnings: Array.isArray(parsed.warnings) ? (parsed.warnings as string[]) : undefined,
       });
-    } else if (eventName === 'tool_approval_required') {
+    } else if (eventName === 'research_plan') {
+      callbacks.onResearchPlan?.(parsed as unknown as ResearchPlan);
+    } else if (eventName === 'research_report') {
+      callbacks.onResearchReport?.(parsed as unknown as ResearchReport);
+    } else if (eventName === 'browser_state') {
+      callbacks.onBrowserState?.(parsed as unknown as BrowserLiveState);
+    } else if (eventName === 'memory_applied') {
+      callbacks.onMemoryApplied?.({
+        memories: Array.isArray(parsed.memories) ? (parsed.memories as AppliedMemoryItem[]) : [],
+        token_estimate: typeof parsed.token_estimate === 'number' ? parsed.token_estimate : undefined,
+      });
+    } else if (eventName === 'memory_captured') {
+      callbacks.onMemoryCaptured?.({
+        conversation_id: typeof parsed.conversation_id === 'string' ? parsed.conversation_id : undefined,
+        user_message_id: typeof parsed.user_message_id === 'number' ? parsed.user_message_id : null,
+        captured_facts: Array.isArray(parsed.captured_facts)
+          ? (parsed.captured_facts as CapturedMemoriesSummary['captured_facts'])
+          : [],
+        pending_directives: Array.isArray(parsed.pending_directives)
+          ? (parsed.pending_directives as CapturedMemoriesSummary['pending_directives'])
+          : [],
+        active_directives: Array.isArray(parsed.active_directives)
+          ? (parsed.active_directives as CapturedMemoriesSummary['active_directives'])
+          : [],
+      });
+    } else if (eventName === 'tool_approval_required' || eventName === 'approval_required') {
       callbacks.onToolApprovalRequired?.({
         approval_id: String(parsed.approval_id || ''),
         tool_call_id: String(parsed.tool_call_id || ''),
@@ -1111,10 +1517,34 @@ async function consumeSSE(
             ? (parsed.arguments as Record<string, unknown>)
             : {},
         reason: String(parsed.reason || 'Requires confirmation before executing.'),
+        summary: typeof parsed.summary === 'string' ? parsed.summary : undefined,
         isolation_backend:
           typeof parsed.isolation_backend === 'string' ? parsed.isolation_backend : undefined,
         docker_network:
           typeof parsed.docker_network === 'string' ? parsed.docker_network : undefined,
+      });
+    } else if (eventName === 'status') {
+      callbacks.onStatus?.({
+        stage: typeof parsed.stage === 'string' ? parsed.stage : undefined,
+        message: typeof parsed.message === 'string' ? parsed.message : undefined,
+        auto_web_search: Boolean(parsed.auto_web_search),
+        source_count: typeof parsed.source_count === 'number' ? parsed.source_count : undefined,
+      });
+    } else if (eventName === 'model_switch') {
+      callbacks.onModelSwitch?.({
+        from_model: typeof parsed.from_model === 'string' ? parsed.from_model : undefined,
+        to_model: typeof parsed.to_model === 'string' ? parsed.to_model : undefined,
+        reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+        message: typeof parsed.message === 'string' ? parsed.message : undefined,
+      });
+    } else if (eventName === 'partial_saved') {
+      callbacks.onPartialSaved?.({
+        conversation_id: String(parsed.conversation_id || ''),
+        message_id: typeof parsed.message_id === 'number' ? parsed.message_id : null,
+        incomplete: Boolean(parsed.incomplete),
+        incomplete_reason:
+          typeof parsed.incomplete_reason === 'string' ? parsed.incomplete_reason : null,
+        resume_available: Boolean(parsed.resume_available ?? parsed.incomplete),
       });
     } else if (eventName === 'tool_start') {
       callbacks.onToolStart?.({
@@ -1169,6 +1599,9 @@ async function consumeSSE(
           mode?: string;
           auto_mode?: boolean;
           stopped: boolean;
+          incomplete?: boolean;
+          incomplete_reason?: string | null;
+          resume_available?: boolean;
           images?: ImageAttachment[];
         }
       );
@@ -1198,6 +1631,51 @@ async function consumeSSE(
   if (buffer.trim()) {
     dispatchBlock(buffer);
   }
+}
+
+export async function fetchActiveStreamIds(): Promise<string[]> {
+  try {
+    const res = await apiFetch('/api/chat/streams/active');
+    if (!res.ok) return [];
+    const data = await parseJsonResponse<{ active_conversation_ids?: string[] }>(res);
+    return Array.isArray(data.active_conversation_ids) ? data.active_conversation_ids : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchConversationPendingApprovals(
+  conversationId: string
+): Promise<ToolApprovalRequest[]> {
+  try {
+    const res = await apiFetch(
+      `/api/tasks/pending-approvals?conversation_id=${encodeURIComponent(conversationId)}`
+    );
+    if (!res.ok) return [];
+    const data = await parseJsonResponse<{ approvals?: ToolApprovalRequest[] }>(res);
+    return Array.isArray(data.approvals) ? data.approvals : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function streamContinueMessage(
+  payload: {
+    conversation_id: string;
+    message_id?: number | null;
+    model?: string;
+    assistant?: string;
+  },
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await apiFetch('/api/chat/continue', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  await consumeSSE(res, callbacks);
 }
 
 export async function resumeChatStream(
@@ -1341,11 +1819,17 @@ export async function streamChat(
     assistant?: string;
     deep_think?: boolean;
     agent_mode?: boolean;
+    web_search?: boolean;
     deep_research?: boolean;
+    deep_research_plan_only?: boolean;
     escalate?: boolean;
     knowledge_source_ids?: string[];
+    attached_files?: AttachedFileMeta[];
     search_all_documents?: boolean;
     image_file_ids?: string[];
+    incognito?: boolean;
+    browser_open?: boolean;
+    browser_url?: string;
   },
   callbacks: StreamCallbacks,
   signal?: AbortSignal
@@ -1357,6 +1841,56 @@ export async function streamChat(
     signal,
   });
   await consumeSSE(res, callbacks);
+}
+
+export async function streamExecuteResearchPlan(
+  payload: {
+    conversation_id: string;
+    plan_id: string;
+    message_id?: number | null;
+    steps?: ResearchPlanStep[];
+    additional_instructions?: string;
+    depth_tier?: 'focused' | 'comprehensive' | 'exhaustive';
+    model?: string;
+    escalate?: boolean;
+  },
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await apiFetch('/api/research/execute', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  await consumeSSE(res, callbacks);
+}
+
+export async function exportResearchReport(payload: {
+  title: string;
+  markdown: string;
+  used_sources?: WebSourceCitation[];
+  browsed_sources?: WebSourceCitation[];
+  completed_at?: string;
+  budget?: ResearchBudgetSummary;
+  format: 'md' | 'txt' | 'html';
+  pdf_mode?: boolean;
+}): Promise<{ content: string; filename: string; contentType: string }> {
+  const res = await apiFetch('/api/research/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to export research report (${res.status})`);
+  }
+  const content = await res.text();
+  const fallbackExt = payload.format === 'html' ? 'pdf' : payload.format;
+  const filename =
+    res.headers.get('X-OpenSolen-Export-Filename') ||
+    `opensolen-research-report.${fallbackExt}`;
+  const contentType = res.headers.get('Content-Type') || 'text/plain; charset=utf-8';
+  return { content, filename, contentType };
 }
 
 export async function streamRegenerate(
@@ -1628,6 +2162,7 @@ export interface PackItem {
   bytes_downloaded: number;
   total_bytes: number;
   progress_pct: number;
+  status_detail?: string | null;
   error?: string | null;
   updated_at?: string | null;
 }
@@ -1705,18 +2240,22 @@ export async function verifyPack(packId: string): Promise<{
 export interface MaskedSecretStatus {
   configured: boolean;
   last4: string | null;
+  key_count?: number;
 }
 
 export interface SettingsPayload {
   schema_version?: number;
+  user_display_name?: string;
   general: {
     theme: 'dark' | 'light' | 'system' | string;
     palette?: 'atelier-clay' | 'doomsday-parchment' | string;
     density: 'comfortable' | 'compact' | string;
     language: 'auto' | 'ltr' | 'rtl' | string;
+    user_display_name?: string;
     simplify_chat_controls?: boolean;
     developer_mode?: boolean;
     workspace_dir: string;
+    recent_workspace_folders?: string[];
     onboarding_completed: boolean;
     skipped_demo: boolean;
     onboarding_path: string;
@@ -1767,6 +2306,9 @@ export interface SettingsPayload {
     telemetry_enabled: boolean;
     catalog_sync_disabled: boolean;
     free_tier_reminders?: boolean;
+    cross_chat_memory_enabled?: boolean;
+    personal_intelligence_enabled?: boolean;
+    memory_workspace_strict?: boolean;
   };
   data: {
     chat_attachment_ttl_days: number;
@@ -1780,6 +2322,36 @@ export interface SettingsPayload {
     telemetry_enabled: boolean;
   };
   secrets: Record<string, MaskedSecretStatus>;
+  router_sync?: {
+    available: boolean;
+    platforms: string[];
+    platform_counts?: Record<string, number>;
+  };
+}
+
+export interface ImportKeyPreviewItem {
+  provider: string;
+  provider_label?: string;
+  masked_key: string;
+  status: 'ready' | 'imported' | string;
+}
+
+export interface ImportKeysResponse {
+  dry_run: boolean;
+  imported_count: number;
+  detected_count: number;
+  providers: string[];
+  items: ImportKeyPreviewItem[];
+  skipped: Array<{ source: string; reason: string }>;
+  router_sync?: {
+    synced: boolean;
+    synced_platforms?: string[];
+    synced_key_counts?: Record<string, number>;
+    removed_platforms?: string[];
+    reason?: string;
+    detail?: string;
+  } | null;
+  settings?: SettingsPayload;
 }
 
 export interface PatchSettingsResponse {
@@ -1787,6 +2359,14 @@ export interface PatchSettingsResponse {
   restart_required: boolean;
   restart_reasons: string[];
   settings: SettingsPayload;
+  router_sync?: {
+    synced: boolean;
+    synced_platforms?: string[];
+    synced_key_counts?: Record<string, number>;
+    removed_platforms?: string[];
+    reason?: string;
+    detail?: string;
+  };
 }
 
 export interface TestSearchResponse {
@@ -1841,6 +2421,35 @@ export async function patchSettings(
   return parseJsonResponse<PatchSettingsResponse>(res);
 }
 
+export async function importKeys(
+  content: string,
+  dryRun = false
+): Promise<ImportKeysResponse> {
+  const res = await apiFetch('/api/settings/import-keys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content, dry_run: dryRun }),
+  });
+  return parseJsonResponse<ImportKeysResponse>(res);
+}
+
+export async function listQuarantinedToolPins(): Promise<{ quarantined: QuarantinedToolPin[] }> {
+  const res = await apiFetch('/api/tools/pins/quarantined');
+  return parseJsonResponse<{ quarantined: QuarantinedToolPin[] }>(res);
+}
+
+export async function approveToolPin(
+  serverId: string,
+  toolName: string
+): Promise<{ approved: boolean }> {
+  const res = await apiFetch('/api/tools/pins/approve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ server_id: serverId, tool_name: toolName }),
+  });
+  return parseJsonResponse<{ approved: boolean }>(res);
+}
+
 export async function getDiagnosticsBundle(): Promise<Record<string, unknown>> {
   const res = await apiFetch('/api/settings/diagnostics');
   return parseJsonResponse<Record<string, unknown>>(res);
@@ -1870,6 +2479,49 @@ export async function logoutAllRemoteDevices(): Promise<{ ok?: boolean; revoked?
     method: 'POST',
   });
   return parseJsonResponse<{ ok?: boolean; revoked?: number }>(res);
+}
+
+export interface RemoteAccessNetworkInfo {
+  remote_access_enabled: boolean;
+  passphrase_configured: boolean;
+  bind_host: string;
+  configured_bind_host?: string;
+  port: number;
+  restart_required_for_bind: boolean;
+  tailscale: {
+    installed: boolean;
+    connected: boolean;
+    ip: string | null;
+    ip_url: string | null;
+    dns_name: string | null;
+    https_url: string | null;
+    serve_active: boolean;
+  };
+  lan: {
+    ip: string | null;
+    url: string | null;
+  };
+  primary_url: string | null;
+}
+
+export interface TailscaleServeResponse {
+  ok: boolean;
+  https_url: string | null;
+  serve_active?: boolean;
+  message: string;
+  guidance?: string | null;
+}
+
+export async function fetchRemoteAccessInfo(): Promise<RemoteAccessNetworkInfo> {
+  const res = await apiFetch('/api/network/remote-access');
+  return parseJsonResponse<RemoteAccessNetworkInfo>(res);
+}
+
+export async function enableTailscaleServe(): Promise<TailscaleServeResponse> {
+  const res = await apiFetch('/api/network/tailscale-serve', {
+    method: 'POST',
+  });
+  return parseJsonResponse<TailscaleServeResponse>(res);
 }
 
 // --- Starter Personas & Custom Profiles ---
@@ -1979,4 +2631,161 @@ export async function importEnvToVault(envPath?: string): Promise<Record<string,
     body: JSON.stringify(envPath ? { env_path: envPath } : {}),
   });
   return parseJsonResponse<Record<string, unknown>>(res);
+}
+
+// --- Task P: Live Resizable Playwright Browser Split-Pane ---
+
+export type BrowserControlMode = 'agent' | 'user';
+
+export interface BrowserLiveState {
+  conversation_id: string;
+  active: boolean;
+  url: string;
+  title: string;
+  viewport_width: number;
+  viewport_height: number;
+  control_mode: BrowserControlMode;
+  status?: 'idle' | 'browsing';
+  agent_browsing?: boolean;
+  last_frame_b64?: string | null;
+  last_frame_mime?: string;
+  has_frame?: boolean;
+  status_text: string;
+  updated_at: string;
+}
+
+export interface BrowserInputPayload {
+  conversation_id: string;
+  action: 'navigate' | 'back' | 'forward' | 'reload' | 'click' | 'type' | 'key' | 'scroll';
+  url?: string;
+  x_ratio?: number;
+  y_ratio?: number;
+  text?: string;
+  submit?: boolean;
+  key?: string;
+  delta_x?: number;
+  delta_y?: number;
+  standalone?: boolean;
+}
+
+export async function fetchBrowserState(
+  conversationId: string,
+  signal?: AbortSignal
+): Promise<BrowserLiveState> {
+  const res = await apiFetch(
+    `/api/browser/state?conversation_id=${encodeURIComponent(conversationId)}`,
+    { signal }
+  );
+  return parseJsonResponse<BrowserLiveState>(res);
+}
+
+export async function setBrowserControl(
+  conversationId: string,
+  mode: BrowserControlMode
+): Promise<{ ok: boolean; state: BrowserLiveState }> {
+  const res = await apiFetch('/api/browser/control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conversation_id: conversationId, mode }),
+  });
+  return parseJsonResponse<{ ok: boolean; state: BrowserLiveState }>(res);
+}
+
+export async function sendBrowserInput(
+  payload: BrowserInputPayload
+): Promise<{ ok: boolean; message?: string; state: BrowserLiveState }> {
+  const res = await apiFetch('/api/browser/input', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<{ ok: boolean; message?: string; state: BrowserLiveState }>(res);
+}
+
+export async function closeBrowserLive(
+  conversationId: string
+): Promise<{ ok: boolean; state: BrowserLiveState }> {
+  const res = await apiFetch('/api/browser/close', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conversation_id: conversationId }),
+  });
+  return parseJsonResponse<{ ok: boolean; state: BrowserLiveState }>(res);
+}
+
+export async function registerBrowserCdp(
+  cdpUrl: string
+): Promise<{ ok: boolean; cdp_url: string }> {
+  const res = await apiFetch('/api/browser/register-cdp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cdp_url: cdpUrl }),
+  });
+  return parseJsonResponse<{ ok: boolean; cdp_url: string }>(res);
+}
+
+export async function streamBrowserEvents(
+  conversationId: string,
+  handlers: {
+    onFrame?: (state: BrowserLiveState) => void;
+    onControl?: (state: BrowserLiveState) => void;
+    onClosed?: (state: BrowserLiveState) => void;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await apiFetch(
+    `/api/browser/stream?conversation_id=${encodeURIComponent(conversationId)}`,
+    {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      signal,
+    }
+  );
+  if (!res.ok || !res.body) {
+    throw new Error(`Browser stream unavailable (${res.status})`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const dispatch = (block: string) => {
+    const lines = block.split(/\r?\n/);
+    let eventName = 'frame';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+    try {
+      const parsed = JSON.parse(dataLines.join('\n')) as BrowserLiveState;
+      if (eventName === 'frame') {
+        handlers.onFrame?.(parsed);
+      } else if (eventName === 'control') {
+        handlers.onControl?.(parsed);
+      } else if (eventName === 'closed') {
+        handlers.onClosed?.(parsed);
+      }
+    } catch {
+      // Ignore malformed SSE payloads
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || '';
+      for (const block of blocks) {
+        if (block.trim()) dispatch(block);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }

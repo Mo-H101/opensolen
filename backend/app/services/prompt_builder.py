@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
@@ -26,8 +27,13 @@ You have access to the user's built-in persistent Markdown memory vault via 4 na
 TOOL_EXECUTION_GUIDANCE_BLOCK = """
 ## Tool Execution & Screenshot Rules
 - **Invoke tools directly:** Never output raw tool-call syntax or pseudo-code (e.g., `[tool_name(...)]`) for the user to copy/paste or run—the user cannot execute MCP tools directly.
+- **Always call real Playwright browser tools:** When asked to open a website or interact with a webpage (e.g., "open amazon.com"), ALWAYS call the real Playwright MCP browser tools (`playwright__browser_navigate`, `playwright__browser_snapshot`, `playwright__browser_click`, `playwright__browser_type`, etc.) rather than writing placeholder text like `[Amazon homepage screenshot]`.
+- **Single-shot site open (no wasted snapshots):** If the user only asks to open or visit a site (e.g., "open amazon.com", "go to github.com"), call `playwright__browser_navigate` ONCE and confirm immediately — do **NOT** call `playwright__browser_snapshot` afterwards unless reading, searching, or clicking on the page is actually required.
+- **Clean single-shot search & accurate reading:** When searching on a website, type into the search box ONCE with `submit: true` (or type once + press `Enter` once) — never repeat identical `browser_type` or `browser_snapshot` calls. Always read the latest post-action snapshot carefully (including result counts, titles, prices, and ratings) before answering.
+- **No redundant confirmation turns:** When the user asks you to browse a site, take a screenshot, or read/write workspace files and the matching tool is available in your active tool list, call the tool directly without asking *"Just to confirm, would you like me to..."*—OpenSolen's approval card handles user confirmation automatically when required.
+- **Use available search and browser tools appropriately:** When the user asks to search the web or check websites for information, answer directly using your Web Search context or `web_search__*` tools. Only attempt live browser automation or screenshots when `playwright__*` tools are actually present in your active tool list. Never claim that the Playwright browser connector is offline when answering a general web search request or when Web Search results are available.
 - **Self-correct parameter errors:** If an MCP tool returns a schema or argument validation error, read the error message, correct the parameters, and retry the tool call immediately rather than giving up.
-- **Playwright screenshots:** When calling `playwright__browser_take_screenshot`, capture the viewport or pass `fullPage: true` without passing a URL as an element/target selector. Do NOT embed Markdown image syntax (`![...](...)`) referencing local screenshot filenames like `page-*.png`—captured screenshots are automatically rendered inline below your message.
+- **Playwright screenshots:** When the live embedded browser is already visible to the user on desktop, do **NOT** call `playwright__browser_take_screenshot` unless the user explicitly asks for a screenshot. When a screenshot is explicitly requested, capture the viewport and avoid `fullPage: true` unless explicitly requested so screenshots remain readable in chat (and never pass a URL as an element/target selector). Do NOT embed Markdown image syntax (`![...](...)`) referencing local screenshot filenames like `page-*.png`—captured screenshots are automatically rendered inline below your message.
 """.strip()
 
 
@@ -182,6 +188,8 @@ def build_messages(
     notebook: Optional[dict[str, Any]] = None,
     agent_mode: bool = False,
     history_multimodal_map: Optional[dict[int, str | list[dict[str, Any]]]] = None,
+    web_search_context: str = "",
+    personal_memory_context: str = "",
 ) -> list[dict[str, Any]]:
     """
     Build the final OpenAI-compatible message list sent to FreeLLMAPI.
@@ -193,12 +201,22 @@ def build_messages(
     3. Notebook instructions (when the conversation belongs to a Notebook)
     4. Basic Memory Protocol (scoped to `notebooks/<slug>/` when in a Notebook)
     5. Retrieved Document Context (when RAG chunks are present)
+
+    OWASP ASI06 Invariant: `personal_memory_context` (`<user_memory_context trust="untrusted_reference_data">`)
+    is NEVER injected into the `system` prompt; it is placed immediately ahead of the user's message.
     """
     sections: list[str] = []
 
     core_voice = load_core_voice()
     if core_voice:
         sections.append(core_voice)
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    sections.append(
+        f"Current date: {today_str}. Never quote, mention, or explain internal XML delimiter tags "
+        "or policy blocks such as <untrusted_web_sources> or <usage_policy> "
+        "in your final response. When asked what you remember, list only the user's actual saved facts and preferences cleanly."
+    )
 
     mode_overlay = (profile.get("system_prompt") or "").strip()
     if mode_overlay:
@@ -218,6 +236,8 @@ def build_messages(
 
     if memory_connected:
         sections.append(_build_memory_protocol(notebook))
+
+    if memory_connected or agent_mode:
         sections.append(TOOL_EXECUTION_GUIDANCE_BLOCK)
 
     if agent_mode:
@@ -253,13 +273,39 @@ def build_messages(
             }
         )
 
+    cleaned_web = (web_search_context or "").strip()
+    if cleaned_web:
+        prompt.append(
+            {
+                "role": "system",
+                "content": cleaned_web,
+            }
+        )
+
     mm_map = history_multimodal_map or {}
     for item in messages:
         msg_id = item.get("id")
         override_content = mm_map.get(int(msg_id)) if msg_id is not None else None
         prompt.append(_sanitize_history_message(item, multimodal_content=override_content))
 
+    cleaned_memory = (personal_memory_context or "").strip()
     if message is not None:
-        prompt.append({"role": "user", "content": message})
+        if cleaned_memory:
+            if isinstance(message, list):
+                prompt.append(
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": cleaned_memory}, *message],
+                    }
+                )
+            else:
+                prompt.append(
+                    {
+                        "role": "user",
+                        "content": f"{cleaned_memory}\n\n{message}",
+                    }
+                )
+        else:
+            prompt.append({"role": "user", "content": message})
 
     return prompt

@@ -11,11 +11,10 @@ import {
   FileText,
   FolderInput,
   FolderOpen,
-  Home,
   Loader2,
   Lock,
-  MessageSquare,
   Moon,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
@@ -26,7 +25,7 @@ import {
   Settings,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
+  SquarePen,
   Sun,
   Trash2,
   Upload,
@@ -42,6 +41,13 @@ import {
   ToolServerInfo,
 } from '../api/opensolen';
 import { DownloadsPill } from './DownloadsPill';
+import {
+  DrawerBackdrop,
+  DrawerPopup,
+  DrawerPortal,
+  DrawerRoot,
+  DrawerTitle,
+} from './ui/Drawer';
 import {
   MenuGroup,
   MenuGroupLabel,
@@ -71,7 +77,6 @@ interface SidebarProps {
   onCloseMobileDrawer: () => void;
   isGenerating: boolean;
   routerOnline: boolean;
-  onOpenLogoModal: () => void;
   onOpenDashboard?: () => void;
   onToggleTheme: () => void;
   onNewChat: () => void;
@@ -90,8 +95,8 @@ interface SidebarProps {
   hasActiveBackgroundTasks: boolean;
   onOpenTasksDrawer: () => void;
   // Search & collapsible sections
-  searchQuery: string;
-  onSearchQueryChange: (q: string) => void;
+  searchQuery?: string;
+  onSearchQueryChange?: (q: string) => void;
   notebooksSectionOpen: boolean;
   onToggleNotebooksSection: () => void;
   chatsSectionOpen: boolean;
@@ -112,6 +117,7 @@ interface SidebarProps {
   onDeleteKnowledgeSource: (sourceId: string) => void;
   // Conversations
   activeConvId: string | null;
+  activeStreamIds?: string[];
   filteredConvs: UIConversation[];
   groupedConvs: Record<string, UIConversation[]>;
   onSelectConversation: (convId: string) => void;
@@ -164,7 +170,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobileDrawer,
   isGenerating,
   routerOnline,
-  onOpenLogoModal,
   onOpenDashboard,
   onToggleTheme,
   onNewChat,
@@ -181,8 +186,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   taskPendingApprovals,
   hasActiveBackgroundTasks,
   onOpenTasksDrawer,
-  searchQuery,
-  onSearchQueryChange,
   notebooksSectionOpen,
   onToggleNotebooksSection,
   chatsSectionOpen,
@@ -201,6 +204,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onLinkSourceToNotebook,
   onDeleteKnowledgeSource,
   activeConvId,
+  activeStreamIds = [],
   filteredConvs,
   groupedConvs,
   onSelectConversation,
@@ -221,7 +225,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [renameDraft, setRenameDraft] = useState('');
   const [moveMenuConvId, setMoveMenuConvId] = useState<string | null>(null);
   const [linkDocMenuOpen, setLinkDocMenuOpen] = useState(false);
-  const [sidebarWidth, setSidebarWidth] = useState<number>(268);
+  const [allNotebooksOpen, setAllNotebooksOpen] = useState(false);
+  const [notebookFilter, setNotebookFilter] = useState('');
+  const [sidebarWidth, setSidebarWidth] = useState<number>(264);
   const resizingRef = useRef(false);
   const notebookFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -255,299 +261,120 @@ export const Sidebar: React.FC<SidebarProps> = ({
     await onRenameConversation(convId, trimmed);
   };
 
+  const connectedConnectorsCount = toolServers.filter((s) => s.connected).length;
+  const activeTaskBadgeCount =
+    taskPendingApprovals.length > 0
+      ? taskPendingApprovals.length
+      : tasks.filter((t) => t.status === 'running' || t.status === 'waiting_approval').length ||
+        tasks.length;
+  const memoryCount = typeof memoryStatus?.note_count === 'number' ? memoryStatus.note_count : 0;
+
+  // Inline Notebooks: most-recently-updated first, max 2 shown between
+  // `+ New notebook` and `All notebooks`, always including the active notebook if outside top 2.
+  const orderedNotebooks = [...notebooks].sort((a, b) => {
+    const aTime = a.updated_at || a.created_at || '';
+    const bTime = b.updated_at || b.created_at || '';
+    return bTime.localeCompare(aTime);
+  });
+  let visibleNotebooks = orderedNotebooks.slice(0, 2);
+  if (
+    activeNotebookId != null &&
+    !visibleNotebooks.some((nb) => nb.id === activeNotebookId)
+  ) {
+    const activeNb = orderedNotebooks.find((nb) => nb.id === activeNotebookId);
+    if (activeNb) {
+      visibleNotebooks = orderedNotebooks.length > 1 ? [orderedNotebooks[0], activeNb] : [activeNb];
+    }
+  }
+  const filteredDrawerNotebooks = orderedNotebooks.filter((nb) => {
+    const q = notebookFilter.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      nb.name.toLowerCase().includes(q) ||
+      (nb.description || '').toLowerCase().includes(q)
+    );
+  });
+
   const renderSidebarContent = () => (
     <div className="flex flex-col h-full">
       {/* Brand Header */}
-      <div className="flex items-center justify-between px-4 pt-4 pb-3">
+      <div className="flex items-center justify-between px-3.5 pt-3.5 pb-2.5">
         <button
-          onClick={onOpenDashboard ?? onOpenLogoModal}
-          className="flex items-center gap-2.5 group focus:outline-none"
-          title={onOpenDashboard ? `Return to ${BRAND.display_name} Home Dashboard` : `Inspect ${BRAND.display_name} Logo & Brand`}
+          type="button"
+          onClick={onOpenDashboard ?? onNewChat}
+          className="flex items-center gap-2.5 group rounded-lg px-1 py-0.5 transition-colors hover:bg-[var(--bg-l2)]"
+          title={onOpenDashboard ? `Open ${BRAND.display_name} Home` : `Start new chat`}
         >
-          <div className="relative">
-            <OpenSolenLogo
-              size={30}
-              variant="color"
-              isThinking={isGenerating}
-              idPrefix="sidebar"
-              className="group-hover:scale-105"
-            />
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="text-[17px] font-semibold tracking-tight">{BRAND.display_name}</span>
-            <span
-              className={`text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-md border ${
-                isDark
-                  ? 'bg-indigo-500/10 border-indigo-500/20 text-indigo-300'
-                  : 'bg-indigo-50 border-indigo-200 text-indigo-700'
-              }`}
-            >
-              AI
-            </span>
-          </div>
+          <OpenSolenLogo
+            size={26}
+            variant="color"
+            isThinking={isGenerating}
+            idPrefix="sidebar"
+            className="transition-transform group-hover:scale-105"
+          />
+          <span className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+            {BRAND.display_name}
+          </span>
         </button>
 
         <button
+          type="button"
           onClick={() => {
             onCloseSidebar();
             onCloseMobileDrawer();
           }}
-          className={`p-1.5 rounded-lg transition-colors ${
-            isDark
-              ? 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
-              : 'text-slate-500 hover:text-slate-900 hover:bg-slate-900/[0.05]'
-          }`}
+          className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
           aria-label="Collapse sidebar"
+          title="Collapse sidebar"
         >
-          <PanelLeftClose className="w-4 h-4 rtl:-scale-x-100" />
+          <PanelLeftClose className="w-4 h-4 rtl:-scale-x-100" strokeWidth={1.7} />
         </button>
       </div>
 
-      {/* New Chat, Dashboard & Command Palette Buttons */}
-      <div className="px-3 mb-3 flex items-center gap-1.5">
+      {/* Primary Action Block: New Chat + Single Search Trigger */}
+      <div className="px-2.5 pb-2 space-y-1">
         <button
+          type="button"
           onClick={onNewChat}
-          className={`flex-1 flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-all border ${
-            isDark
-              ? 'bg-white/[0.05] hover:bg-white/[0.09] border-white/[0.08] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
-              : 'bg-white hover:bg-slate-50 border-slate-200/90 text-slate-900 shadow-sm'
-          }`}
+          className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-[13.5px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] hover:bg-[var(--bg-l3)] text-[var(--text-primary)] transition-all shadow-[0_1px_2px_rgba(0,0,0,0.08)]"
         >
-          <span className="flex items-center gap-2">
-            <Plus className="w-4 h-4 text-indigo-400" />
-            <span>New Chat</span>
+          <span className="flex items-center gap-2.5">
+            <SquarePen className="w-4 h-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.75} />
+            <span>New chat</span>
           </span>
+          <kbd className="hidden md:inline-flex text-[10px] font-mono text-[var(--text-muted)]">
+            Ctrl+N
+          </kbd>
         </button>
-        {onOpenDashboard && (
-          <button
-            type="button"
-            onClick={onOpenDashboard}
-            className={`p-2.5 rounded-xl border transition-all ${
-              activeConvId === null && activeNotebookId === null
-                ? isDark
-                  ? 'bg-indigo-500/15 border-indigo-500/35 text-indigo-300'
-                  : 'bg-indigo-50 border-indigo-200 text-indigo-700'
-                : isDark
-                ? 'bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-zinc-400 hover:text-white'
-                : 'bg-white hover:bg-slate-50 border-slate-200/90 text-slate-500 hover:text-slate-900 shadow-sm'
-            }`}
-            title="Home / Dashboard"
-            aria-label="Open Dashboard"
-          >
-            <Home className="w-4 h-4" />
-          </button>
-        )}
+
         <button
           type="button"
           onClick={onOpenCommandPalette}
-          className={`hidden md:inline-flex px-2.5 py-2.5 rounded-xl border text-[11px] font-mono transition-all ${
-            isDark
-              ? 'bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-zinc-400 hover:text-white'
-              : 'bg-white hover:bg-slate-50 border-slate-200/90 text-slate-500 hover:text-slate-900 shadow-sm'
-          }`}
-          title="Command Palette & Full-Text Search (Ctrl+K)"
-          aria-label="Open Command Palette"
+          aria-label="Search chats (Open Command Palette)"
+          title="Search chats & commands (Ctrl+K)"
+          className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
         >
-          Ctrl K
+          <span className="flex items-center gap-2.5">
+            <Search className="w-4 h-4 text-[var(--text-muted)] shrink-0" strokeWidth={1.7} />
+            <span>Search chats</span>
+          </span>
+          <kbd className="hidden md:inline-flex text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--bg-l2)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
+            Ctrl+K
+          </kbd>
         </button>
       </div>
 
-      {/* Memory, Files, Connectors & Tasks Drawer Triggers */}
-      <div className="px-3 mb-3 space-y-1.5">
-        <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={onOpenMemoryDrawer}
-            className={`flex items-center justify-between px-2.5 py-2 rounded-xl text-xs font-medium transition-all border ${
-              isDark
-                ? 'bg-white/[0.02] hover:bg-white/[0.06] border-white/[0.06] text-zinc-300'
-                : 'bg-white/70 hover:bg-white border-slate-200/80 text-slate-700'
-            }`}
-            title={
-              memoryStatus?.connected
-                ? 'Basic Memory MCP connected'
-                : 'Basic Memory MCP offline'
-            }
-          >
-            <span className="flex items-center gap-1.5 min-w-0">
-              <BookOpen className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-              <span className="truncate">Memory</span>
-            </span>
-            <span className="flex items-center gap-1 shrink-0">
-              {typeof memoryStatus?.note_count === 'number' && (
-                <span
-                  className={`text-[10px] font-mono ${
-                    isDark ? 'text-zinc-500' : 'text-slate-400'
-                  }`}
-                >
-                  {memoryStatus.note_count}
-                </span>
-              )}
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  memoryStatus?.connected
-                    ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.65)]'
-                    : 'bg-amber-400/90'
-                }`}
-              />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenKnowledgeDrawer}
-            className={`flex items-center justify-between px-2.5 py-2 rounded-xl text-xs font-medium transition-all border ${
-              attachedSourceIds.length > 0 || searchAllDocs
-                ? isDark
-                  ? 'bg-indigo-500/10 hover:bg-indigo-500/15 border-indigo-500/30 text-indigo-200'
-                  : 'bg-indigo-50 hover:bg-indigo-100/80 border-indigo-200 text-indigo-700'
-                : isDark
-                ? 'bg-white/[0.02] hover:bg-white/[0.06] border-white/[0.06] text-zinc-300'
-                : 'bg-white/70 hover:bg-white border-slate-200/80 text-slate-700'
-            }`}
-            title="Knowledge & Files (ChromaDB RAG)"
-          >
-            <span className="flex items-center gap-1.5 min-w-0">
-              <FolderOpen className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-              <span className="truncate">Files</span>
-            </span>
-            <span
-              className={`text-[10px] font-mono shrink-0 ${
-                isDark ? 'text-zinc-500' : 'text-slate-400'
-              }`}
-            >
-              {knowledgeSources.length}
-            </span>
-          </button>
-        </div>
-
-        <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={onOpenConnectorsDrawer}
-            className={`flex items-center justify-between gap-1 px-2 py-2 rounded-xl text-[11px] font-medium transition-all border ${
-              isDark
-                ? 'bg-white/[0.02] hover:bg-white/[0.06] border-white/[0.06] text-zinc-300'
-                : 'bg-white/70 hover:bg-white border-slate-200/80 text-slate-700'
-            }`}
-            title="Manage MCP v2 Connectors & Tool Policy"
-          >
-            <span className="flex items-center gap-1 min-w-0">
-              <Plug className="w-3 h-3 text-emerald-400 shrink-0" />
-              <span className="whitespace-nowrap">Connectors</span>
-            </span>
-            <span
-              className={`text-[10px] font-mono shrink-0 ${
-                toolServers.some((s) => s.connected)
-                  ? 'text-emerald-400'
-                  : isDark
-                  ? 'text-zinc-500'
-                  : 'text-slate-400'
-              }`}
-            >
-              {toolServers.filter((s) => s.connected).length}/{toolServers.length}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenTasksDrawer}
-            className={`flex items-center justify-between px-2.5 py-2 rounded-xl text-xs font-medium transition-all border ${
-              taskPendingApprovals.length > 0
-                ? isDark
-                  ? 'bg-amber-500/10 hover:bg-amber-500/15 border-amber-500/35 text-amber-200'
-                  : 'bg-amber-50 hover:bg-amber-100/80 border-amber-300 text-amber-800'
-                : hasActiveBackgroundTasks
-                ? isDark
-                  ? 'bg-sky-500/10 hover:bg-sky-500/15 border-sky-500/30 text-sky-200'
-                  : 'bg-sky-50 hover:bg-sky-100/80 border-sky-200 text-sky-700'
-                : isDark
-                ? 'bg-white/[0.02] hover:bg-white/[0.06] border-white/[0.06] text-zinc-300'
-                : 'bg-white/70 hover:bg-white border-slate-200/80 text-slate-700'
-            }`}
-            title="Background & Scheduled Tasks"
-          >
-            <span className="flex items-center gap-1.5 min-w-0">
-              <CalendarClock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-              <span className="truncate">Tasks</span>
-            </span>
-            <span className="flex items-center gap-1 shrink-0">
-              {tasks.length > 0 && (
-                <span
-                  className={`text-[10px] font-mono ${
-                    isDark ? 'text-zinc-500' : 'text-slate-400'
-                  }`}
-                >
-                  {taskPendingApprovals.length > 0
-                    ? taskPendingApprovals.length
-                    : tasks.filter(
-                        (t) => t.status === 'running' || t.status === 'waiting_approval'
-                      ).length || tasks.length}
-                </span>
-              )}
-              {(hasActiveBackgroundTasks || taskPendingApprovals.length > 0) && (
-                <span
-                  className={`w-1.5 h-1.5 rounded-full animate-pulse ${
-                    taskPendingApprovals.length > 0
-                      ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.75)]'
-                      : 'bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.75)]'
-                  }`}
-                />
-              )}
-            </span>
-          </button>
-        </div>
-      </div>
-
-      {/* Search Filter */}
-      <div className="px-3 mb-3">
-        <div
-          className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-xs transition-colors ${
-            isDark
-              ? 'bg-white/[0.02] border-white/[0.06] focus-within:border-white/[0.15] text-zinc-300'
-              : 'bg-slate-900/[0.03] border-slate-200/80 focus-within:border-slate-300 text-slate-700'
-          }`}
-        >
-          <Search className="w-3.5 h-3.5 opacity-50 shrink-0" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => onSearchQueryChange(e.target.value)}
-            placeholder="Filter conversations..."
-            className="w-full bg-transparent outline-none placeholder:opacity-50"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => onSearchQueryChange('')}
-              className="opacity-50 hover:opacity-100"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Notebooks & Conversation List */}
-      <div className="flex-1 overflow-y-auto px-3 space-y-4 opensolen-scrollbar">
+      {/* Scrollable Workspace Nav + Notebooks + Chat History */}
+      <div className="flex-1 overflow-y-auto px-2.5 pb-3 opensolen-scrollbar">
         {activeNotebookId != null && currentNotebook ? (
-          <div className="space-y-3">
-            {/* Notebook Workspace Header */}
-            <div
-              className={`p-2.5 rounded-xl border space-y-2 ${
-                isDark
-                  ? 'bg-indigo-500/[0.06] border-indigo-500/20'
-                  : 'bg-indigo-50/70 border-indigo-200/80'
-              }`}
-            >
+          <div className="space-y-3 mb-4 pt-1">
+            {/* Active Notebook Workspace Header */}
+            <div className="p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] space-y-2">
               <div className="flex items-center justify-between gap-1.5">
                 <button
                   type="button"
                   onClick={() => onSelectNotebook(null)}
-                  className={`inline-flex items-center gap-1 text-[11px] font-medium px-1.5 py-0.5 rounded-md transition-colors ${
-                    isDark
-                      ? 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
-                      : 'text-slate-500 hover:text-slate-900 hover:bg-white/80'
-                  }`}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium px-1.5 py-0.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors"
                 >
                   <ArrowLeft className="w-3 h-3 rtl:-scale-x-100" />
                   <span>All Chats</span>
@@ -556,11 +383,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <button
                     type="button"
                     onClick={() => onExportNotebook(currentNotebook.id, 'md')}
-                    className={`inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded-md transition-colors ${
-                      isDark
-                        ? 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
-                        : 'text-slate-600 hover:text-slate-900 hover:bg-white/80'
-                    }`}
+                    className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors"
                     title="Export Notebook as Markdown"
                   >
                     <Download className="w-2.5 h-2.5" />
@@ -569,11 +392,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <button
                     type="button"
                     onClick={() => onExportNotebook(currentNotebook.id, 'pdf')}
-                    className={`inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded-md transition-colors ${
-                      isDark
-                        ? 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
-                        : 'text-slate-600 hover:text-slate-900 hover:bg-white/80'
-                    }`}
+                    className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors"
                     title="Export Notebook as PDF"
                   >
                     <Download className="w-2.5 h-2.5" />
@@ -582,12 +401,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <button
                     type="button"
                     onClick={() => onEditNotebook(currentNotebook)}
-                    className={`inline-flex items-center gap-1 text-[11px] font-medium px-1.5 py-0.5 rounded-md transition-colors ${
-                      isDark
-                        ? 'text-indigo-300 hover:bg-indigo-500/20'
-                        : 'text-indigo-700 hover:bg-indigo-100'
-                    }`}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium px-1.5 py-0.5 rounded-md text-[var(--accent-text)] hover:bg-[var(--accent-tint)] transition-colors"
                     title="Edit Notebook name & instructions"
+                    aria-label="Edit Notebook settings"
                   >
                     <SlidersHorizontal className="w-3 h-3" />
                   </button>
@@ -595,17 +411,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
 
               <div className="flex items-start gap-2">
-                <BookMarked className="w-4 h-4 text-indigo-400 mt-0.5 shrink-0" />
+                <BookMarked className="w-4 h-4 text-[var(--accent-text)] mt-0.5 shrink-0" />
                 <div className="min-w-0">
-                  <div className="text-xs font-semibold truncate">
+                  <div className="text-xs font-semibold truncate text-[var(--text-primary)]">
                     {currentNotebook.name}
                   </div>
                   {currentNotebook.description && (
-                    <div
-                      className={`text-[11px] line-clamp-2 mt-0.5 ${
-                        isDark ? 'text-zinc-400' : 'text-slate-600'
-                      }`}
-                    >
+                    <div className="text-[11px] line-clamp-2 mt-0.5 text-[var(--text-secondary)]">
                       {currentNotebook.description}
                     </div>
                   )}
@@ -615,11 +427,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <button
                 type="button"
                 onClick={() => onNewChatInNotebook(currentNotebook.id)}
-                className={`w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg text-xs font-medium transition-all ${
-                  isDark
-                    ? 'bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 border border-indigo-400/30'
-                    : 'bg-indigo-600 hover:bg-indigo-700 text-white'
-                }`}
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg text-xs font-medium bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 transition-all"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>New Chat in Notebook</span>
@@ -627,21 +435,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
 
             {/* Notebook Permanent Files Panel */}
-            <div
-              className={`p-2.5 rounded-xl border space-y-2 ${
-                isDark
-                  ? 'bg-white/[0.02] border-white/[0.07]'
-                  : 'bg-white/80 border-slate-200/80'
-              }`}
-            >
+            <div className="p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span
-                  className={`text-[10px] font-semibold uppercase tracking-wider flex items-center gap-1 ${
-                    isDark ? 'text-zinc-400' : 'text-slate-500'
-                  }`}
-                >
-                  <ShieldCheck className="w-3 h-3 text-emerald-400" />
-                  <span>Notebook Files (Permanent)</span>
+                <span className="text-[10px] font-semibold uppercase tracking-wider flex items-center gap-1 text-[var(--text-muted)]">
+                  <ShieldCheck className="w-3 h-3 text-[var(--success)]" />
+                  <span>Notebook Files</span>
                 </span>
                 <input
                   ref={notebookFileInputRef}
@@ -664,7 +462,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       onOpenChange={setLinkDocMenuOpen}
                     >
                       <PopoverTrigger
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium transition-colors bg-[var(--bg-l3)] hover:bg-[var(--accent-tint)] text-[var(--text-secondary)] hover:text-[var(--accent-text)] data-[popup-open]:bg-[var(--accent-tint)] data-[popup-open]:text-[var(--accent-text)]"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium transition-colors bg-[var(--bg-l3)] hover:bg-[var(--accent-tint)] text-[var(--text-secondary)] hover:text-[var(--accent-text)]"
                         title="Link an existing Library document into this Notebook"
                       >
                         <Paperclip className="w-2.5 h-2.5" />
@@ -701,11 +499,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     type="button"
                     disabled={uploadingNotebookFile}
                     onClick={() => notebookFileInputRef.current?.click()}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium transition-colors ${
-                      isDark
-                        ? 'bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                    }`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-[var(--bg-l3)] hover:bg-[var(--accent-tint)] text-[var(--text-primary)] transition-colors"
                     title="Upload permanent document to this Notebook"
                   >
                     {uploadingNotebookFile ? (
@@ -719,26 +513,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
 
               {currentNotebookSources.length === 0 ? (
-                <p
-                  className={`text-[11px] ${
-                    isDark ? 'text-zinc-500' : 'text-slate-400'
-                  }`}
-                >
-                  No permanent files yet. Upload or link Library docs to auto-ground every chat here.
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  No permanent files yet. Upload or link docs to auto-ground chats here.
                 </p>
               ) : (
                 <div className="space-y-1 max-h-32 overflow-y-auto opensolen-scrollbar">
                   {currentNotebookSources.map((src) => (
                     <div
                       key={src.id}
-                      className={`group flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg text-[11px] ${
-                        isDark
-                          ? 'bg-white/[0.03] text-zinc-300'
-                          : 'bg-slate-50 text-slate-700'
-                      }`}
+                      className="group flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg text-[11px] bg-[var(--bg-l1)] text-[var(--text-secondary)]"
                     >
                       <span className="flex items-center gap-1.5 min-w-0">
-                        <FileText className="w-3 h-3 text-emerald-400 shrink-0" />
+                        <FileText className="w-3 h-3 text-[var(--success)] shrink-0" />
                         <span className="truncate" title={src.display_name}>
                           {src.display_name}
                         </span>
@@ -746,8 +532,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <button
                         type="button"
                         onClick={() => onDeleteKnowledgeSource(src.id)}
-                        className="opacity-0 group-hover:opacity-100 p-0.5 text-zinc-400 hover:text-rose-400 transition-opacity"
+                        className="opacity-0 group-hover:opacity-100 p-0.5 text-[var(--text-muted)] hover:text-[var(--danger)] transition-opacity"
                         title="Remove file"
+                        aria-label={`Remove ${src.display_name}`}
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
@@ -758,162 +545,239 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
         ) : (
-          /* Notebooks Section in Sidebar */
-          <div>
-            <div className="flex items-center justify-between px-1.5 mb-1.5">
-              <button
-                type="button"
-                onClick={onToggleNotebooksSection}
-                aria-expanded={notebooksSectionOpen}
-                className={`flex items-center gap-1.5 px-1 py-0.5 rounded-md text-[11px] font-medium uppercase tracking-wider transition-colors ${
-                  isDark
-                    ? 'text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.05]'
-                    : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/60'
-                }`}
-              >
-                <ChevronRight
-                  className={`w-3 h-3 transition-transform duration-150 rtl:-scale-x-100 ${
-                    notebooksSectionOpen ? 'rotate-90 rtl:-rotate-90' : ''
+          <>
+            {/* Compact Borderless Workspace Navigation (Stable Top Tools) */}
+            <nav aria-label="Workspace" data-testid="sidebar-workspace-section" className="mb-2">
+              <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
+                Workspace
+              </div>
+              <div className="space-y-0.5">
+                <button
+                  type="button"
+                  onClick={onOpenMemoryDrawer}
+                  title={
+                    memoryStatus?.connected
+                      ? 'Basic Memory MCP connected'
+                      : 'Basic Memory MCP offline'
+                  }
+                  className="w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <BookOpen className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+                    <span className="truncate">Memory</span>
+                  </span>
+                  {memoryCount > 0 && (
+                    <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
+                      {memoryCount}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenKnowledgeDrawer}
+                  title="Knowledge & Files"
+                  className={`w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium transition-colors ${
+                    attachedSourceIds.length > 0 || searchAllDocs
+                      ? 'bg-[var(--accent-tint)] text-[var(--accent-text)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)]'
                   }`}
-                />
-                <span>Notebooks</span>
-                {notebooks.length > 0 && (
-                  <span
-                    className={`text-[10px] font-mono px-1 rounded ${
-                      isDark
-                        ? 'bg-white/[0.06] text-zinc-400'
-                        : 'bg-slate-200/70 text-slate-500'
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <FolderOpen className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+                    <span className="truncate">Files</span>
+                  </span>
+                  {knowledgeSources.length > 0 && (
+                    <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
+                      {knowledgeSources.length}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenConnectorsDrawer}
+                  title="Manage MCP Connectors & Tools"
+                  className="w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Plug className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+                    <span className="truncate">Connectors</span>
+                  </span>
+                  {connectedConnectorsCount > 0 && (
+                    <span className="text-[11px] font-mono tabular-nums text-[var(--success)] shrink-0">
+                      {connectedConnectorsCount}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenTasksDrawer}
+                  title="Background & Scheduled Tasks"
+                  className={`w-full flex items-center justify-between h-[33px] px-2.5 rounded-lg text-[13px] font-medium transition-colors ${
+                    taskPendingApprovals.length > 0
+                      ? 'bg-[var(--accent-tint)] text-[var(--warning)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <CalendarClock className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+                    <span className="truncate">Tasks</span>
+                  </span>
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    {activeTaskBadgeCount > 0 && (
+                      <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]">
+                        {activeTaskBadgeCount}
+                      </span>
+                    )}
+                    {(hasActiveBackgroundTasks || taskPendingApprovals.length > 0) && (
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full animate-pulse ${
+                          taskPendingApprovals.length > 0 ? 'bg-[var(--warning)]' : 'bg-[var(--accent-fill)]'
+                        }`}
+                      />
+                    )}
+                  </span>
+                </button>
+              </div>
+            </nav>
+
+            {/* Gemini-Style Notebooks Section (Below Workspace, Above Chats, Max 3 Inline) */}
+            <section aria-label="Notebooks" data-testid="sidebar-notebooks-section" className="mb-2 pt-1">
+              <div className="flex items-center justify-between px-1.5 pb-0.5">
+                <button
+                  type="button"
+                  onClick={onToggleNotebooksSection}
+                  aria-expanded={notebooksSectionOpen}
+                  className="flex items-center gap-1 px-1 py-1 rounded-md text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+                >
+                  <ChevronRight
+                    className={`w-3 h-3 transition-transform duration-150 rtl:-scale-x-100 ${
+                      notebooksSectionOpen ? 'rotate-90 rtl:-rotate-90' : ''
                     }`}
-                  >
+                  />
+                  <span>Notebooks</span>
+                </button>
+                {notebooks.length > 0 && (
+                  <span className="px-1 text-[10px] font-mono tabular-nums text-[var(--text-muted)]">
                     {notebooks.length}
                   </span>
                 )}
-              </button>
-              <button
-                type="button"
-                onClick={onCreateNotebook}
-                className={`p-0.5 rounded-md transition-colors ${
-                  isDark
-                    ? 'text-zinc-400 hover:text-white hover:bg-white/[0.08]'
-                    : 'text-slate-500 hover:text-slate-900 hover:bg-slate-200/70'
-                }`}
-                title="Create new Notebook"
-                aria-label="Create new Notebook"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <CollapsibleSection isOpen={notebooksSectionOpen}>
-              {notebooks.length === 0 ? (
+              </div>
+
+              <div className="space-y-0.5">
                 <button
                   type="button"
                   onClick={onCreateNotebook}
-                  className={`w-full text-start px-2.5 py-2 rounded-xl border border-dashed text-[11px] transition-colors ${
-                    isDark
-                      ? 'border-white/[0.08] text-zinc-500 hover:text-zinc-300 hover:border-white/[0.16]'
-                      : 'border-slate-300/80 text-slate-500 hover:text-slate-700 hover:border-slate-400'
-                  }`}
+                  aria-label="Create new Notebook"
+                  title="Create new Notebook"
+                  data-testid="sidebar-new-notebook-btn"
+                  className="w-full flex items-center gap-2.5 h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
                 >
-                  + New Notebook (permanent files &amp; memory)
+                  <Plus className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.7} />
+                  <span className="truncate">New notebook</span>
                 </button>
-              ) : (
-                <div className="space-y-0.5">
-                  {notebooks.map((nb) => (
-                    <button
-                      key={nb.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectNotebook(nb.id);
-                        onCloseMobileDrawer();
-                      }}
-                      className={`w-full text-start group flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] cursor-pointer transition-all ${
-                        isDark
-                          ? 'text-zinc-300 hover:text-white hover:bg-white/[0.05]'
-                          : 'text-slate-700 hover:text-slate-900 hover:bg-slate-900/[0.04]'
-                      }`}
+
+                <CollapsibleSection isOpen={notebooksSectionOpen}>
+                  {visibleNotebooks.length > 0 && (
+                    <div className="space-y-0.5" data-testid="sidebar-notebooks-inline-list">
+                      {visibleNotebooks.map((nb) => (
+                        <button
+                          key={nb.id}
+                          type="button"
+                          data-testid={`sidebar-notebook-item-${nb.id}`}
+                          onClick={() => {
+                            onSelectNotebook(nb.id);
+                            onCloseMobileDrawer();
+                          }}
+                          className="w-full text-start flex items-center justify-between gap-2 h-[33px] px-2.5 rounded-lg text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <BookMarked className="w-[14px] h-[14px] text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+                            <span className="truncate">{nb.name}</span>
+                          </span>
+                          {(nb.conversation_count > 0 || nb.file_count > 0) && (
+                            <span className="text-[10px] font-mono text-[var(--text-muted)] shrink-0">
+                              {nb.conversation_count}c · {nb.file_count}f
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </CollapsibleSection>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotebookFilter('');
+                    setAllNotebooksOpen(true);
+                  }}
+                  data-testid="sidebar-all-notebooks-btn"
+                  className="w-full flex items-center justify-between gap-2 h-[33px] px-2.5 rounded-lg text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <MoreHorizontal className="w-[15px] h-[15px] text-[var(--text-muted)] shrink-0" strokeWidth={1.7} />
+                    <span className="truncate">All notebooks</span>
+                  </span>
+                  {notebooks.length > 0 && (
+                    <span
+                      data-testid="sidebar-all-notebooks-count"
+                      className="px-1.5 py-0.5 rounded-full text-[10px] font-mono tabular-nums bg-[var(--bg-l2)] text-[var(--text-muted)] shrink-0"
                     >
-                      <span className="flex items-center gap-2 min-w-0">
-                        <BookMarked className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                        <span className="truncate font-medium">{nb.name}</span>
-                      </span>
-                      <span
-                        className={`text-[10px] font-mono shrink-0 ${
-                          isDark ? 'text-zinc-500' : 'text-slate-400'
-                        }`}
-                      >
-                        {nb.conversation_count}c · {nb.file_count}f
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </CollapsibleSection>
-          </div>
+                      {notebooks.length}
+                    </span>
+                  )}
+                </button>
+              </div>
+            </section>
+          </>
         )}
 
-        {/* Chats List (Notebook chats or Standalone Recent Chats) */}
-        <div>
-          <div className="flex items-center justify-between px-1.5 mb-1.5">
+        {/* Chats List (Date-Grouped Recency History) */}
+        <div className="pt-1">
+          <div className="flex items-center justify-between px-1.5">
             <button
               type="button"
               onClick={onToggleChatsSection}
-              aria-expanded={chatsSectionOpen || Boolean(searchQuery.trim())}
-              className={`flex items-center gap-1.5 px-1 py-0.5 rounded-md text-[11px] font-medium uppercase tracking-wider transition-colors ${
-                isDark
-                  ? 'text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.05]'
-                  : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/60'
-              }`}
+              aria-expanded={chatsSectionOpen}
+              className="flex items-center gap-1 px-1 py-1 rounded-md text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
             >
               <ChevronRight
                 className={`w-3 h-3 transition-transform duration-150 rtl:-scale-x-100 ${
-                  chatsSectionOpen || Boolean(searchQuery.trim()) ? 'rotate-90 rtl:-rotate-90' : ''
+                  chatsSectionOpen ? 'rotate-90 rtl:-rotate-90' : ''
                 }`}
               />
               <span>{activeNotebookId != null ? 'Notebook Chats' : 'Chats'}</span>
-              {filteredConvs.length > 0 && (
-                <span
-                  className={`text-[10px] font-mono px-1 rounded ${
-                    isDark
-                      ? 'bg-white/[0.06] text-zinc-400'
-                      : 'bg-slate-200/70 text-slate-500'
-                  }`}
-                >
-                  {filteredConvs.length}
-                </span>
-              )}
             </button>
           </div>
-          <CollapsibleSection isOpen={chatsSectionOpen || Boolean(searchQuery.trim())}>
+
+          <CollapsibleSection isOpen={chatsSectionOpen}>
             {filteredConvs.length === 0 ? (
-              <div
-                className={`px-3 py-5 text-center text-xs ${
-                  isDark ? 'text-zinc-500' : 'text-slate-400'
-                }`}
-              >
+              <div className="px-3 py-5 text-center text-xs text-[var(--text-muted)]">
                 {activeNotebookId != null
                   ? 'No chats in this Notebook yet.'
-                  : 'No standalone conversations yet. Start a chat to save it locally in SQLite.'}
+                  : 'No conversations yet. Start a new chat above.'}
               </div>
             ) : (
-              <div className="space-y-4">
+              <div>
                 {Object.entries(groupedConvs).map(([groupName, items]) => {
                   if (items.length === 0) return null;
                   return (
                     <div key={groupName}>
-                      <div
-                        className={`px-2 mb-1.5 text-[11px] font-medium uppercase tracking-wider ${
-                          isDark ? 'text-zinc-500' : 'text-slate-400'
-                        }`}
-                      >
+                      <div className="text-[11px] font-medium text-[var(--text-muted)] px-2.5 pt-4 pb-1.5">
                         {groupName}
                       </div>
                       <div className="space-y-0.5">
                         {items.map((conv) => {
                           const isActive = conv.id === activeConvId;
+                          const isStreamingRow =
+                            activeStreamIds.includes(conv.id) || (isGenerating && isActive);
                           const isEditing = renamingConvId === conv.id;
                           const isMoveOpen = moveMenuConvId === conv.id;
                           return (
-                            <div key={conv.id} className="relative">
+                            <div key={conv.id} className="relative group">
                               <div
                                 role="button"
                                 tabIndex={0}
@@ -924,22 +788,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                     onSelectConversation(conv.id);
                                   }
                                 }}
-                                className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] cursor-pointer transition-all ${
+                                className={`relative flex items-center gap-2 px-2.5 py-2 rounded-lg text-[13.5px] leading-5 cursor-pointer transition-colors ${
                                   isActive
-                                    ? isDark
-                                      ? 'bg-white/[0.08] text-white font-medium shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
-                                      : 'bg-white text-slate-900 font-medium shadow-sm border border-slate-200/70'
-                                    : isDark
-                                    ? 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
-                                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-900/[0.04]'
+                                    ? 'bg-[var(--bg-l2)] text-[var(--text-primary)] font-medium'
+                                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)]'
                                 }`}
                               >
-                                <div className="flex items-center gap-2 min-w-0 flex-1">
-                                  <MessageSquare
-                                    className={`w-3.5 h-3.5 shrink-0 ${
-                                      isActive ? 'text-indigo-400' : 'opacity-40'
-                                    }`}
+                                {isActive && (
+                                  <span
+                                    aria-hidden="true"
+                                    className="w-[3px] h-4 rounded-full bg-[var(--accent-fill)] shrink-0"
                                   />
+                                )}
+                                <div className="min-w-0 flex-1">
                                   {isEditing ? (
                                     <input
                                       type="text"
@@ -952,18 +813,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                         if (e.key === 'Enter') void commitRenameChat(conv.id);
                                         if (e.key === 'Escape') setRenamingConvId(null);
                                       }}
-                                      className={`w-full bg-transparent outline-none border-b text-[13px] ${
-                                        isDark
-                                          ? 'border-indigo-400 text-white'
-                                          : 'border-indigo-500 text-slate-900'
-                                      }`}
+                                      className="w-full bg-transparent outline-none border-b border-[var(--accent-fill)] text-[13.5px] text-[var(--text-primary)]"
                                     />
                                   ) : (
-                                    <span className="truncate">{conv.title}</span>
+                                    <span className="block truncate">{conv.title}</span>
                                   )}
                                 </div>
+                                {isStreamingRow && !isEditing && (
+                                  <Loader2
+                                    data-testid={`sidebar-spinner-${conv.id}`}
+                                    aria-label="Generating response"
+                                    className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)] shrink-0"
+                                  />
+                                )}
+
                                 {!isEditing && (
-                                  <div className="flex items-center gap-0.5 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
+                                  <div
+                                    className={`absolute inset-y-0 end-1 flex items-center gap-0.5 ps-6 pe-1 rounded-e-lg transition-opacity opacity-0 group-hover:opacity-100 focus-within:opacity-100 ${
+                                      isActive
+                                        ? 'bg-gradient-to-l from-[var(--bg-l2)] via-[var(--bg-l2)] to-transparent'
+                                        : 'bg-gradient-to-l from-[var(--bg-l2)] via-[var(--bg-l2)] to-transparent'
+                                    }`}
+                                  >
                                     <MenuRoot
                                       modal={false}
                                       open={isMoveOpen}
@@ -973,15 +844,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                     >
                                       <MenuTrigger
                                         onClick={(e) => e.stopPropagation()}
-                                        className={`p-1 rounded-md transition-all ${
-                                          isDark
-                                            ? 'hover:bg-white/10 text-zinc-400 hover:text-indigo-300'
-                                            : 'hover:bg-slate-200/70 text-slate-400 hover:text-indigo-600'
-                                        }`}
+                                        className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors"
                                         aria-label="Move to Notebook"
                                         title="Move to Notebook"
                                       >
-                                        <FolderInput className="w-3 h-3" />
+                                        <FolderInput className="w-3.5 h-3.5" />
                                       </MenuTrigger>
                                       <MenuPortal>
                                         <MenuPositioner side="bottom" align="end">
@@ -1034,15 +901,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                         e.stopPropagation();
                                         startRenameChat(e, conv);
                                       }}
-                                      className={`p-1 rounded-md transition-all ${
-                                        isDark
-                                          ? 'hover:bg-white/10 text-zinc-400 hover:text-white'
-                                          : 'hover:bg-slate-200/70 text-slate-400 hover:text-slate-800'
-                                      }`}
+                                      className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors"
                                       aria-label="Rename conversation"
                                       title="Rename"
                                     >
-                                      <Pencil className="w-3 h-3" />
+                                      <Pencil className="w-3.5 h-3.5" />
                                     </button>
                                     <button
                                       type="button"
@@ -1050,11 +913,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                         e.stopPropagation();
                                         onDeleteConversation(e, conv.id);
                                       }}
-                                      className={`p-1 rounded-md transition-all ${
-                                        isDark
-                                          ? 'hover:bg-white/10 text-zinc-400 hover:text-rose-400'
-                                          : 'hover:bg-slate-200/70 text-slate-400 hover:text-rose-600'
-                                      }`}
+                                      className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--danger)] hover:bg-[var(--bg-l3)] transition-colors"
                                       aria-label="Delete conversation"
                                       title="Delete"
                                     >
@@ -1088,43 +947,42 @@ export const Sidebar: React.FC<SidebarProps> = ({
         />
       )}
 
-      {/* Sidebar Footer */}
-      <div
-        className={`p-3 mt-2 border-t space-y-2 ${
-          isDark ? 'border-white/[0.07]' : 'border-slate-200/80'
-        }`}
-      >
-        <div className="grid grid-cols-2 gap-1.5">
+      {/* Clean Bottom-Left Utility Footer: Theme Toggle + Settings */}
+      <div className="p-2.5 border-t border-[var(--border-subtle)] space-y-1.5">
+        {!routerOnline && (
+          <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-l2)] text-[11px] text-[var(--warning)]">
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--warning)] shrink-0" />
+            <span className="truncate">Model Router offline</span>
+          </div>
+        )}
+
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={onToggleTheme}
-            className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-xs font-medium border transition-colors ${
-              isDark
-                ? 'bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.06] text-zinc-300'
-                : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
-            }`}
+            onClick={onOpenSettings}
+            aria-label="Open Settings"
+            title="Settings (Ctrl+,)"
+            className="flex-1 flex items-center justify-between px-3 py-2 rounded-xl text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-l2)] border border-transparent hover:border-[var(--border-subtle)] transition-colors"
           >
-            {isDark ? (
-              <Sun className="w-3.5 h-3.5 text-amber-300" />
-            ) : (
-              <Moon className="w-3.5 h-3.5 text-indigo-600" />
-            )}
-            <span>{isDark ? 'Light' : 'Dark'}</span>
+            <span className="flex items-center gap-2.5">
+              <Settings className="w-4 h-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.7} />
+              <span>Settings</span>
+            </span>
+            <kbd className="hidden md:inline-flex text-[10px] font-mono text-[var(--text-muted)]">Ctrl+,</kbd>
           </button>
 
           <button
             type="button"
-            onClick={onOpenSettings ?? onOpenLogoModal}
-            aria-label="Open Settings"
-            title="Settings (Ctrl+,)"
-            className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-xs font-medium border transition-colors ${
-              isDark
-                ? 'bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.06] text-zinc-300'
-                : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
-            }`}
+            onClick={onToggleTheme}
+            aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+            title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+            className="flex items-center justify-center w-9 h-9 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] border border-transparent hover:border-[var(--border-subtle)] transition-colors shrink-0"
           >
-            <Settings className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-            <span>Settings</span>
+            {isDark ? (
+              <Sun className="w-4 h-4 text-[var(--warning)]" strokeWidth={1.7} />
+            ) : (
+              <Moon className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.7} />
+            )}
           </button>
         </div>
 
@@ -1132,43 +990,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             onClick={onLogout}
-            className={`w-full flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-xs font-medium border transition-colors ${
-              isDark
-                ? 'bg-white/[0.03] hover:bg-rose-500/15 border-white/[0.06] hover:border-rose-500/30 text-zinc-300 hover:text-rose-200'
-                : 'bg-white hover:bg-rose-50 border-slate-200 hover:border-rose-200 text-slate-700 hover:text-rose-700'
-            }`}
+            className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-xl text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] hover:text-[var(--danger)] text-[var(--text-secondary)] transition-colors"
             title={`Lock ${BRAND.display_name} & sign out of this session`}
           >
             <Lock className="w-3.5 h-3.5" />
             <span>Lock / Sign Out</span>
           </button>
         )}
-
-        {/* Local Workspace Status Row */}
-        <div
-          className={`flex items-center gap-2.5 px-2.5 py-2 rounded-xl ${
-            isDark ? 'bg-white/[0.02]' : 'bg-slate-900/[0.03]'
-          }`}
-        >
-          <div className="w-7 h-7 rounded-full bg-gradient-to-tr from-blue-500 via-indigo-500 to-purple-500 flex items-center justify-center text-[11px] font-semibold text-white shrink-0">
-            OS
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-medium truncate">{BRAND.display_name} Local</div>
-            <div
-              className={`text-[10px] truncate ${
-                isDark ? 'text-zinc-500' : 'text-slate-500'
-              }`}
-            >
-              {routerOnline ? 'Model Router Connected' : 'Model Router Offline'}
-            </div>
-          </div>
-          <ShieldCheck
-            className={`w-3.5 h-3.5 shrink-0 ${
-              routerOnline ? 'text-emerald-400/80' : 'text-amber-400/80'
-            }`}
-          />
-        </div>
       </div>
     </div>
   );
@@ -1176,7 +1004,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const renderSlimRail = () => (
     <div
       data-testid="sidebar-slim-rail"
-      className="flex flex-col items-center h-full w-12 py-3 gap-2 select-none"
+      className="flex flex-col items-center h-full w-[56px] py-3 gap-1.5 select-none"
     >
       {onOpenSidebar && (
         <button
@@ -1186,7 +1014,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           aria-label="Expand sidebar"
           title="Expand sidebar"
         >
-          <PanelLeftOpen className="w-4 h-4 rtl:-scale-x-100" />
+          <PanelLeftOpen className="w-[18px] h-[18px] rtl:-scale-x-100" strokeWidth={1.7} />
         </button>
       )}
       <button
@@ -1194,32 +1022,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
         onClick={onNewChat}
         className="p-2 rounded-xl bg-[var(--bg-l2)] hover:bg-[var(--bg-l3)] border border-[var(--border-subtle)] text-[var(--accent-text)] transition-colors"
         aria-label="New Chat"
-        title="New Chat"
+        title="New Chat (Ctrl+N)"
       >
-        <Plus className="w-4 h-4" />
+        <SquarePen className="w-[17px] h-[17px]" strokeWidth={1.75} />
       </button>
       <button
         type="button"
         onClick={onOpenCommandPalette}
         className="p-2 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
         aria-label="Search (Ctrl+K)"
-        title="Search (Ctrl+K)"
+        title="Search chats (Ctrl+K)"
       >
-        <Search className="w-4 h-4" />
+        <Search className="w-[17px] h-[17px]" strokeWidth={1.7} />
       </button>
-      <button
-        type="button"
-        onClick={() => {
-          onOpenSidebar?.();
-          if (!notebooksSectionOpen) onToggleNotebooksSection();
-        }}
-        className="p-2 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
-        aria-label="Notebooks"
-        title="Notebooks"
-      >
-        <BookMarked className="w-4 h-4" />
-      </button>
-      <div className="w-5 h-px bg-[var(--border-subtle)] my-1" />
+
+      <div className="w-6 h-px bg-[var(--border-subtle)] my-1.5" />
+
       <button
         type="button"
         onClick={onOpenMemoryDrawer}
@@ -1227,7 +1045,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         aria-label="Memory"
         title="Memory"
       >
-        <BookOpen className="w-4 h-4" />
+        <BookOpen className="w-[17px] h-[17px]" strokeWidth={1.6} />
       </button>
       <button
         type="button"
@@ -1236,7 +1054,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         aria-label="Files"
         title="Files"
       >
-        <FolderOpen className="w-4 h-4" />
+        <FolderOpen className="w-[17px] h-[17px]" strokeWidth={1.6} />
       </button>
       <button
         type="button"
@@ -1245,7 +1063,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         aria-label="Connectors"
         title="Connectors"
       >
-        <Plug className="w-4 h-4" />
+        <Plug className="w-[17px] h-[17px]" strokeWidth={1.6} />
       </button>
       <button
         type="button"
@@ -1254,7 +1072,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
         aria-label="Tasks"
         title="Tasks"
       >
-        <CalendarClock className="w-4 h-4" />
+        <CalendarClock className="w-[17px] h-[17px]" strokeWidth={1.6} />
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setNotebookFilter('');
+          setAllNotebooksOpen(true);
+        }}
+        className="p-2 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
+        aria-label="Notebooks"
+        title="Notebooks"
+      >
+        <BookMarked className="w-[17px] h-[17px]" strokeWidth={1.6} />
       </button>
 
       <div className="mt-auto flex flex-col items-center gap-1.5">
@@ -1265,16 +1095,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
           aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
           title={isDark ? 'Light theme' : 'Dark theme'}
         >
-          {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          {isDark ? (
+            <Sun className="w-[17px] h-[17px] text-[var(--warning)]" strokeWidth={1.7} />
+          ) : (
+            <Moon className="w-[17px] h-[17px]" strokeWidth={1.7} />
+          )}
         </button>
         <button
           type="button"
-          onClick={onOpenLogoModal}
+          onClick={onOpenSettings}
           className="p-2 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)] transition-colors"
-          aria-label="Settings & Brand"
-          title="Settings & Brand"
+          aria-label="Open Settings"
+          title="Settings (Ctrl+,)"
         >
-          <SlidersHorizontal className="w-4 h-4" />
+          <Settings className="w-[17px] h-[17px] text-[var(--accent-text)]" strokeWidth={1.7} />
         </button>
       </div>
     </div>
@@ -1282,9 +1116,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <>
-      {/* Desktop Left Sidebar (Expanded 240-360px OR 48px Slim Icon Rail) */}
+      {/* Desktop Left Sidebar (Expanded 240-360px OR 56px Slim Icon Rail) */}
       <aside
-        style={{ width: sidebarOpen ? `${sidebarWidth}px` : '48px' }}
+        style={{ width: sidebarOpen ? `${sidebarWidth}px` : '56px' }}
         className="hidden md:flex shrink-0 border-e border-[var(--border-subtle)] bg-[var(--bg-l1)] text-[var(--text-primary)] transition-[width] duration-200 ease-out overflow-hidden relative"
       >
         {sidebarOpen ? (
@@ -1303,7 +1137,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 e.preventDefault();
                 resizingRef.current = true;
               }}
-              onDoubleClick={() => setSidebarWidth(268)}
+              onDoubleClick={() => setSidebarWidth(264)}
               onKeyDown={(e) => {
                 if (e.key === 'ArrowRight') {
                   e.preventDefault();
@@ -1338,6 +1172,106 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </aside>
         </div>
       )}
+
+      {/* All Notebooks Drawer */}
+      <DrawerRoot open={allNotebooksOpen} onOpenChange={setAllNotebooksOpen}>
+        <DrawerPortal>
+          <DrawerBackdrop />
+          <DrawerPopup className="max-w-md" data-testid="all-notebooks-drawer">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border-subtle)]">
+              <div className="flex items-center gap-2.5">
+                <BookMarked className="w-4 h-4 text-[var(--accent-text)]" />
+                <DrawerTitle className="text-sm font-semibold text-[var(--text-primary)]">
+                  All Notebooks ({notebooks.length})
+                </DrawerTitle>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAllNotebooksOpen(false);
+                    onCreateNotebook();
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>New</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAllNotebooksOpen(false)}
+                  aria-label="Close all notebooks drawer"
+                  className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l2)]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-4 space-y-3 flex-1 overflow-y-auto opensolen-scrollbar">
+              <input
+                type="search"
+                value={notebookFilter}
+                onChange={(e) => setNotebookFilter(e.target.value)}
+                placeholder="Filter notebooks…"
+                aria-label="Filter notebooks"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+              />
+
+              {filteredDrawerNotebooks.length === 0 ? (
+                <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+                  {notebooks.length === 0
+                    ? 'No notebooks yet. Create your first notebook to group chats and permanent files.'
+                    : 'No notebooks match your filter.'}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {filteredDrawerNotebooks.map((nb) => (
+                    <div
+                      key={nb.id}
+                      className="flex items-center justify-between gap-2 p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] hover:bg-[var(--bg-l3)] transition-colors"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAllNotebooksOpen(false);
+                          onSelectNotebook(nb.id);
+                          onCloseMobileDrawer();
+                        }}
+                        className="flex-1 min-w-0 text-start"
+                      >
+                        <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                          {nb.name}
+                        </div>
+                        {nb.description && (
+                          <div className="text-[11px] text-[var(--text-secondary)] line-clamp-1 mt-0.5">
+                            {nb.description}
+                          </div>
+                        )}
+                        <div className="text-[10px] font-mono text-[var(--text-muted)] mt-1">
+                          {nb.conversation_count} chats · {nb.file_count} files
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAllNotebooksOpen(false);
+                          onEditNotebook(nb);
+                        }}
+                        aria-label={`Edit ${nb.name}`}
+                        title="Edit notebook"
+                        className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l1)] shrink-0"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </DrawerPopup>
+        </DrawerPortal>
+      </DrawerRoot>
     </>
   );
 };

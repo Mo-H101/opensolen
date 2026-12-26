@@ -1,94 +1,100 @@
-# OpenSolen (`v2.0.0`)
+<div align="center">
 
-**OpenSolen** is a local-first, **Apache-2.0** Windows AI desktop workbench designed for speed, privacy, and everyday depth. It pairs a warm *Atelier Clay* editorial interface with native Markdown memory, free multi-provider routing, local model support, and defense-in-depth desktop security.
+<img src="frontend/public/icons/icon.svg" alt="OpenSolen logo" width="88" height="88" />
 
-## Highlights
+# OpenSolen
 
-- **Warm *Atelier Clay* Editorial UI:** Accessible, zero-CDN desktop interface with bundled offline variable fonts (`Inter`, `JetBrains Mono`, `Vazirmatn`), comfortable/compact density, and full **bilingual English & Persian (RTL)** layout support.
-- **Native Markdown Memory (`[[wikilinks]]`):** Built-in local memory engine backed by plain `.md` files, Persian/English SQLite FTS5 full-text search, and optional ChromaDB vector retrieval — no external memory server required.
-- **Built-In Free Multi-Provider Router + Local Models:** Ships with an isolated FreeLLMAPI router supporting Groq, Google AI Studio, OpenRouter, OpenAI, Anthropic, DeepSeek, and local **Ollama / LM Studio** endpoints.
-- **Zero-Loopback-Trust Security & Windows DPAPI Vault:** Per-session CSPRNG IPC tokens (`X-OpenSolen-IPC-Token`), HMAC-SHA256 health proofs (`X-OpenSolen-Health-Proof`), Windows `CryptProtectData` (DPAPI) secret encryption at rest, strict WebView2 CSP, MCP tool schema pinning, and SSRF-filtered browser automation.
-- **Notebooks, Agent Mode & PDF Export:** Organize project files and PDFs into RAG-indexed notebooks, run policy-gated tools with human-in-the-loop approval, and export mixed EN/FA + KaTeX + Mermaid conversations via native WebView2 `PrintToPdf`.
+**A calm, local-first AI desktop workbench for Windows — multi-model routing, private memory, Deep Research Studio, and live browser automation.**
 
----
+`Apache-2.0` · `Windows 10 / 11 x64` · `v2.0.0` · `Zero Telemetry`
 
-## Zero Telemetry & Privacy Guarantee
+[Download Latest Release](https://github.com/Mo-H101/opensolen/releases/latest) · [Architecture](./docs/ARCHITECTURE.md) · [Development](./docs/DEVELOPMENT.md) · [Privacy](./PRIVACY.md) · [Security](./SECURITY.md)
 
-- **Telemetry: Disabled.** OpenSolen collects zero analytics, crash reports, usage metrics, or device identifiers.
-- **Zero Unsolicited Background Requests:** `CATALOG_SYNC_DISABLED=1` is enforced by default; all UI fonts and assets are bundled offline.
-- **Full Transparency:** Review our [Privacy Policy](./PRIVACY.md), [Security Policy](./SECURITY.md), [Code Signing Policy](./CODE_SIGNING_POLICY.md), and [Disclaimer](./DISCLAIMER.md).
-
-Free code signing provided by SignPath.io, certificate by SignPath Foundation.
+</div>
 
 ---
 
-## Installation (Windows 10 / 11 x64)
+## Visual Overview
 
-### 1. Windows Installer (`< 200 MB`, Recommended)
-Download `OpenSolen-Setup.exe` from the [GitHub Releases](https://github.com/Mo-H101/opensolen/releases/latest) page and run it. No Python, Node.js, or Visual C++ Redistributable installation is required.
+<!-- Drop PNG screenshots into docs/images/ and uncomment when ready:
+<p align="center">
+  <img src="docs/images/opensolen-workbench.png" alt="OpenSolen Chat & Workspace" width="820" />
+</p>
+<p align="center">
+  <img src="docs/images/opensolen-deep-research.png" alt="OpenSolen Deep Research Studio" width="405" />
+  <img src="docs/images/opensolen-live-browser.png" alt="OpenSolen Live Browser Agent" width="405" />
+</p>
+-->
 
-### 2. Portable `.zip` (USB / Zero-Install)
-Download `OpenSolen-v2.0.0-Portable.zip` from [GitHub Releases](https://github.com/Mo-H101/opensolen/releases/latest), extract anywhere, and run `OpenSolen.exe`. All app data stays inside `portable-data/` beside the executable.
-
-### 3. `winget`
-```powershell
-winget install OpenSolen.OpenSolen
+```mermaid
+flowchart LR
+    Prompt["Chat & Task Workspace<br/>EN · FA RTL · PDF/Image Drop"] --> Router["Multi-Provider Router<br/>BYOK Cloud + Local Ollama"]
+    Prompt --> Research["Deep Research Studio<br/>Plan -> Sources -> PDF Report"]
+    Prompt --> Browser["Live Browser Agent<br/>Take Over / Hand Back Control"]
+    Prompt <--> Memory["Private Markdown Memory<br/>Editable · [[wikilinks]] · Incognito"]
+    Router --> Vault["100% Local Data & DPAPI Vault<br/>Zero Telemetry"]
+    Research --> Vault
+    Browser --> Vault
+    Memory --> Vault
 ```
 
-### 4. Official Scoop Bucket
-```powershell
-scoop bucket add opensolen https://github.com/Mo-H101/scoop-opensolen
-scoop install opensolen/opensolen
-```
+---
 
-### Day-1 `v2.0.0` SHA-256 Verification (Before SignPath Signing Graduates in `v2.0.1`)
-Before running `OpenSolen-Setup.exe` (or `OpenSolen-v2.0.0-Portable.zip`), verify its SHA-256 digest against `SHA256SUMS.txt` from the release page in PowerShell:
+## Why OpenSolen
+
+- **Local-First & Private:** Zero telemetry, zero background pings (`CATALOG_SYNC_DISABLED=1`), offline bundled fonts, Windows DPAPI secret encryption, and plain-text Markdown memory stored strictly on your device.
+- **Multi-Provider Auto Router & BYOK + Local Ollama:** Route across Groq, Google AI Studio, OpenRouter, OpenAI, Anthropic, and DeepSeek with your own keys, or run 100% offline with local **Ollama / LM Studio** models.
+- **Deep Research Studio:** Turn complex questions into structured multi-wave investigations (`Plan -> Verified Sources -> Split-Pane Report`) complete with inline source citations and native PDF export.
+- **Live Resizable Browser Agent:** Watch Playwright browse in real time inside a split pane, click **Take over control** for logins or manual steps, and **Hand back control** when ready — protected by an SSRF-filtering proxy.
+- **Chat & Task Workspace Modes:** Work in a clean chat or switch to Task mode with a sandboxed folder picker, drag-and-drop PDF/image analysis, human-in-the-loop tool approvals, and interactive Mermaid diagram zoom/pan.
+- **Personal Intelligence & Cross-Chat Memory:** Transparent, editable Markdown memory (`[[wikilinks]]`) with OWASP ASI06 safeguards and one-click **Incognito mode** whenever you want a clean slate.
+- **Bilingual English & Persian RTL + Offline Neural Voices:** First-class English and Persian (`Vazirmatn`) bidirectional layout paired with opt-in offline neural TTS (**Kokoro-82M** English & isolated **Piper** Persian).
+- **Crafted Themes:** Switch effortlessly between **Atelier Clay** and **Emerald Pine** in both Dark and Light surfaces.
+
+---
+
+## Quick Install (Windows 10 / 11 x64)
+
+- **Direct Download (Recommended):** Grab `OpenSolen-Setup.exe` (`< 200 MB`, no Python/Node install required) or `OpenSolen-v2.0.0-Portable.zip` from [GitHub Releases](https://github.com/Mo-H101/opensolen/releases/latest).
+- **winget:**
+  ```powershell
+  winget install OpenSolen.OpenSolen
+  ```
+- **Scoop:**
+  ```powershell
+  scoop bucket add opensolen https://github.com/Mo-H101/scoop-opensolen
+  scoop install opensolen/opensolen
+  ```
+
+<details>
+<summary>Verify SHA-256 checksum (PowerShell)</summary>
+
+Before running `OpenSolen-Setup.exe` (or `OpenSolen-v2.0.0-Portable.zip`), verify its SHA-256 digest against `SHA256SUMS.txt` from the release page:
 
 ```powershell
 $file = "OpenSolen-Setup.exe"; $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant(); $expected = (Select-String -Path .\SHA256SUMS.txt -Pattern ([regex]::Escape($file))).Line.Split()[0].ToLowerInvariant(); if ($actual -eq $expected) { Write-Host "SHA-256 VERIFIED: $actual" -ForegroundColor Green } else { throw "HASH MISMATCH: expected $expected, got $actual" }
 ```
 
----
-
-## Optional Feature Packs (100% Opt-In Post-Install)
-
-Core installation stays lean (`< 200 MB`) and zero-copyleft. Optional packs can be downloaded on demand from **Settings -> Packs & Runtimes** (every download is SHA-256 verified):
-
-| Pack | Purpose | Notes |
-| --- | --- | --- |
-| **Kokoro-82M (English TTS)** | Offline neural English voice synthesis via `sherpa-onnx` | Apache-2.0; runs locally on CPU |
-| **Persian Piper Helper (`fa_IR`)** | Process-isolated offline Persian neural TTS (`piper-helper.exe --stdio`) | Strictly opt-in; never bundled in core installer |
-| **`bge-small-en-v1.5` RAG Pack** | Local dense embeddings for PDF/Markdown Notebook RAG & semantic memory | MIT; runs offline via ONNX/sentence-transformers |
-| **Playwright Browser Agent** | Isolated web automation MCP routed through OpenSolen's SSRF-filtering proxy | Blocks private/loopback/metadata IP ranges |
+</details>
 
 ---
 
-## Local Development & Testing
+## Documentation & Policies
 
-Prerequisites: **Windows 10/11**, **Python 3.12+**, **Node.js 24 LTS**, and **Rust stable** (with Tauri CLI v2).
-
-```powershell
-# 1. Configure environment (optional; provider keys are stored in the encrypted DPAPI vault)
-Copy-Item backend\env.example backend\.env
-
-# 2. Backend tests & zero-copyleft wheel gate
-Set-Location backend; .\.venv\Scripts\pytest -v
-Set-Location backend; .\.venv\Scripts\python ..\scripts\check_python_wheels.py
-
-# 3. Frontend accessibility lint, unit tests & production build
-Set-Location frontend; npm run lint:a11y
-Set-Location frontend; npm test -- --run
-Set-Location frontend; npm run build
-
-# 4. Rust Tauri shell tests
-Set-Location desktop\src-tauri; cargo test
-
-# 5. Regenerate & verify compliance notices (THIRD_PARTY_LICENSES.txt, NOTICE, licenses.json)
-Set-Location backend; .\.venv\Scripts\python ..\scripts\build_notices.py --verify-clean
-```
+| Document | Description |
+| --- | --- |
+| [Architecture](./docs/ARCHITECTURE.md) | Tauri v2 + FastAPI system architecture, Mermaid diagram, Tier 1/Tier 2 packs, SQLite WAL/FTS5, and security invariants |
+| [Development & Release Guide](./docs/DEVELOPMENT.md) | Local dev setup, test & compliance gates, performance benchmarks, 5-job release pipeline, and winget/Scoop packaging |
+| [Privacy Policy](./PRIVACY.md) | Zero-telemetry pledge, on-device vs. outbound data flows, and free-tier provider notices |
+| [Security Policy](./SECURITY.md) | Private vulnerability reporting, DPAPI vault, IPC auth, CSP/EchoLeak defense, and threat scope |
+| [Code Signing Policy](./CODE_SIGNING_POLICY.md) | SignPath Foundation OSS signing scope, governance, and third-party binary rules |
+| [Contributing](./CONTRIBUTING.md) | Contribution workflow and DCO (`Signed-off-by:`) requirement |
+| [Disclaimer](./DISCLAIMER.md) & [Remote Access](./REMOTE_ACCESS.md) | Usage disclaimers and optional LAN/mobile PWA access guide |
 
 ---
 
-## License
+## License & Attribution
 
-OpenSolen is licensed under the **Apache License, Version 2.0**. See [LICENSE](./LICENSE), [NOTICE](./NOTICE), and [THIRD_PARTY_LICENSES.txt](./THIRD_PARTY_LICENSES.txt). Contributions require a `Signed-off-by:` DCO trailer — see [CONTRIBUTING.md](./CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md).
+OpenSolen is open-source software licensed under the **Apache License, Version 2.0** — see [LICENSE](./LICENSE), [NOTICE](./NOTICE), [THIRD_PARTY_LICENSES.txt](./THIRD_PARTY_LICENSES.txt), and [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md).
+
+Free code signing provided by SignPath.io, certificate by SignPath Foundation.

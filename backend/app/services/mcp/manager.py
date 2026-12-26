@@ -26,6 +26,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import tempfile
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -155,6 +157,63 @@ def _resolve_backend_dir(raw_path: str, base_dir: Optional[Path] = None) -> Path
     return resolved
 
 
+def _discover_playwright_chromium_executable(packs_dir: Optional[Path] = None) -> Optional[Path]:
+    """Locate the Chromium executable installed by the `browser-playwright` optional pack."""
+    pw_root = ((packs_dir or settings.packs_path) / "browser-playwright").resolve()
+    if not pw_root.is_dir():
+        return None
+    exe_names = (
+        ("chrome.exe", "chrome-headless-shell.exe", "headless_shell.exe")
+        if os.name == "nt"
+        else ("chrome", "chromium", "chrome-headless-shell", "headless_shell")
+    )
+    for target_name in exe_names:
+        try:
+            for candidate in sorted(pw_root.rglob(target_name)):
+                if candidate.is_file():
+                    return candidate.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_stdio_command(command: str) -> str:
+    """Resolve bundled Node/npx binaries when not installed globally on PATH."""
+    cleaned = (command or "").strip()
+    if not cleaned:
+        return cleaned
+    if os.name == "nt" and cleaned.lower() == "npx":
+        npx_cmd = shutil.which("npx.cmd")
+        if npx_cmd:
+            return npx_cmd
+    if shutil.which(cleaned):
+        return cleaned
+
+    lower = cleaned.lower()
+    if lower in ("node", "node.exe", "npx", "npx.cmd"):
+        roots = [
+            Path(os.environ.get("OPENSOLEN_ROOT", "")).resolve()
+            if os.environ.get("OPENSOLEN_ROOT")
+            else None,
+            BACKEND_ROOT.parent,
+            BACKEND_ROOT.parent.parent,
+        ]
+        exe_names = (
+            ("node.exe", "node")
+            if lower.startswith("node")
+            else ("npx.cmd", "npx.exe", "npx")
+        )
+        for root in roots:
+            if root is None:
+                continue
+            node_dir = root / "runtime" / "node"
+            for exe_name in exe_names:
+                candidate = node_dir / exe_name
+                if candidate.is_file():
+                    return str(candidate)
+    return cleaned
+
+
 def _build_stdio_server_params(
     server_config: dict[str, Any],
     *,
@@ -162,16 +221,21 @@ def _build_stdio_server_params(
     base_dir: Optional[Path] = None,
     proxy_port: Optional[int] = None,
     quarantine_downloads_dir: Optional[Path] = None,
+    cdp_endpoint: Optional[str] = None,
 ) -> StdioServerParameters:
     """
     Construct StdioServerParameters from a server config entry, resolving any
     relative `cwd` or `--output-dir` paths against the backend directory and
     ensuring those directories exist before spawning the subprocess.
 
-    For Playwright MCP servers, enforces SSRF proxy routing, `--isolated`,
-    `--proxy-bypass-list=<-loopback>`, and an isolated downloads quarantine dir.
+    For Playwright MCP servers:
+    - When `cdp_endpoint` is provided (desktop embedded WebView2), attaches via
+      `--cdp-endpoint=<cdp_url>` without `--headless`.
+    - Otherwise (headless CI / remote web fallback), enforces SSRF proxy routing,
+      `--isolated`, `--headless`, `--proxy-bypass-list=<-loopback>`, and an
+      isolated downloads quarantine dir.
     """
-    command = str(server_config.get("command") or "").strip()
+    command = _resolve_stdio_command(str(server_config.get("command") or "").strip())
     if not command:
         raise ValueError(f"Server '{server_id}' is missing a stdio command.")
 
@@ -191,10 +255,11 @@ def _build_stdio_server_params(
         if is_playwright and (
             arg.startswith("--proxy-server=")
             or arg.startswith("--proxy-bypass-list=")
+            or arg.startswith("--proxy-bypass=")
         ):
             idx += 1
             continue
-        if is_playwright and arg in ("--proxy-server", "--proxy-bypass-list"):
+        if is_playwright and arg in ("--proxy-server", "--proxy-bypass-list", "--proxy-bypass"):
             idx += 2
             continue
         if arg.startswith("--output-dir="):
@@ -220,6 +285,15 @@ def _build_stdio_server_params(
             resolved_args.append(arg)
             idx += 1
 
+    # Always bind the filesystem MCP server to the active configured workspace_path
+    if str(server_id or "").strip().lower() == "filesystem":
+        ws_path = settings.workspace_path.resolve()
+        ws_path.mkdir(parents=True, exist_ok=True)
+        if resolved_args and not resolved_args[-1].startswith("-") and "@modelcontextprotocol/server-filesystem" not in resolved_args[-1]:
+            resolved_args[-1] = str(ws_path)
+        else:
+            resolved_args.append(str(ws_path))
+
     raw_cwd = str(server_config.get("cwd") or "").strip()
     resolved_cwd: Optional[Path] = (
         _resolve_backend_dir(raw_cwd, base_dir=base_dir) if raw_cwd else None
@@ -231,17 +305,59 @@ def _build_stdio_server_params(
     )
 
     if is_playwright:
-        if "--isolated" not in resolved_args:
-            resolved_args.append("--isolated")
+        cleaned_cdp = str(cdp_endpoint or "").strip() or None
         qdir = (quarantine_downloads_dir or get_playwright_quarantine_dir()).resolve()
         qdir.mkdir(parents=True, exist_ok=True)
         env["OPENSOLEN_DOWNLOADS_QUARANTINE_DIR"] = str(qdir)
         if not has_output_dir:
             resolved_args.append(f"--output-dir={qdir}")
-        active_proxy_port = proxy_port if proxy_port is not None else ssrf_proxy.port
-        if active_proxy_port is not None:
-            resolved_args.append(f"--proxy-server=http://127.0.0.1:{int(active_proxy_port)}")
-            resolved_args.append("--proxy-bypass-list=<-loopback>")
+
+        if cleaned_cdp:
+            # Attach directly to the live desktop embedded WebView2 browser via CDP:
+            # strip headless/isolated/executable/cdp-endpoint flags so Playwright drives
+            # the visible embedded browser rather than spawning a hidden Chromium instance.
+            filtered_args: list[str] = []
+            skip_next = False
+            for a in resolved_args:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a in ("--cdp-endpoint", "--executable-path"):
+                    skip_next = True
+                    continue
+                if (
+                    a in ("--headless", "--isolated")
+                    or a.startswith("--cdp-endpoint=")
+                    or a.startswith("--executable-path=")
+                ):
+                    continue
+                filtered_args.append(a)
+            filtered_args.append(f"--cdp-endpoint={cleaned_cdp}")
+            resolved_args = filtered_args
+        else:
+            if "--isolated" not in resolved_args:
+                resolved_args.append("--isolated")
+            if "--headless" not in resolved_args:
+                resolved_args.append("--headless")
+            pw_pack_dir = (settings.packs_path / "browser-playwright").resolve()
+            if pw_pack_dir.is_dir():
+                env["PLAYWRIGHT_BROWSERS_PATH"] = str(pw_pack_dir)
+            has_exec_path = any(
+                a == "--executable-path" or a.startswith("--executable-path=")
+                for a in resolved_args
+            )
+            chrome_exe = _discover_playwright_chromium_executable()
+            if chrome_exe is not None:
+                env["PLAYWRIGHT_MCP_EXECUTABLE_PATH"] = str(chrome_exe)
+                if not has_exec_path:
+                    resolved_args.append(f"--executable-path={chrome_exe}")
+            active_proxy_port = proxy_port if proxy_port is not None else ssrf_proxy.port
+            if active_proxy_port is not None:
+                proxy_url = f"http://127.0.0.1:{int(active_proxy_port)}"
+                resolved_args.append(f"--proxy-server={proxy_url}")
+                env["PLAYWRIGHT_MCP_PROXY_SERVER"] = proxy_url
+                # Pass bypass via env var so Windows cmd.exe (npx.cmd) never interprets '<' or '>' as redirection
+                env["PLAYWRIGHT_MCP_PROXY_BYPASS"] = "<-loopback>"
 
     from mcp.client.stdio import StdioServerParameters
 
@@ -351,6 +467,7 @@ def select_relevant_server_ids(
     messages: list[dict[str, Any]],
     *,
     agent_mode: bool = False,
+    browser_open: bool = False,
 ) -> Optional[set[str]]:
     """
     Decide which MCP server IDs to attach for a turn.
@@ -363,6 +480,8 @@ def select_relevant_server_ids(
     """
     if agent_mode:
         return None
+
+    from app.services.chat.smart_intent import needs_live_browser
 
     selected: set[str] = set(CORE_ALWAYS_ATTACHED_SERVERS)
     recent_user_texts: list[str] = []
@@ -384,6 +503,10 @@ def select_relevant_server_ids(
             if txt:
                 recent_user_texts.append(txt)
 
+    latest_user_text = recent_user_texts[-1] if recent_user_texts else ""
+    if latest_user_text and needs_live_browser(latest_user_text, browser_open=browser_open):
+        selected.add("playwright")
+
     combined_text = "\n".join(recent_user_texts[-4:])
     if combined_text:
         for server_id, pattern in _SERVER_INTENT_PATTERNS.items():
@@ -402,6 +525,67 @@ def _schema_types(prop_schema: Any) -> set[str]:
     if isinstance(raw, list):
         return {str(t).lower() for t in raw if t}
     return set()
+
+
+_FILESYSTEM_SINGLE_PATH_KEYS: tuple[str, ...] = (
+    "path",
+    "source",
+    "destination",
+    "directory",
+    "dir",
+    "file_path",
+    "target",
+)
+
+
+def _resolve_relative_workspace_path(raw_path: str, workspace_root: Path) -> str:
+    """
+    Resolve a relative path against *workspace_root*, strictly rejecting `..` or
+    symlink escapes outside *workspace_root*. Leaves already-absolute paths intact.
+    """
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        return raw_path
+    p = Path(cleaned)
+    if p.is_absolute():
+        return cleaned
+    root = workspace_root.resolve()
+    candidate = (root / p).resolve()
+    if not candidate.is_relative_to(root):
+        raise ValueError(
+            f"Blocked relative filesystem path '{cleaned}': escapes workspace directory."
+        )
+    return str(candidate)
+
+
+def resolve_filesystem_tool_arguments(
+    args: dict[str, Any],
+    *,
+    workspace_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Resolve relative `path`/`source`/`destination`/`paths[]` arguments for the
+    `filesystem` MCP server against `workspace_dir` after verifying no traversal
+    or symlink escape.
+    """
+    if not isinstance(args, dict):
+        return {}
+    root = (workspace_dir or settings.workspace_path).resolve()
+    updated = dict(args)
+    for key in _FILESYSTEM_SINGLE_PATH_KEYS:
+        val = updated.get(key)
+        if isinstance(val, str) and val.strip():
+            updated[key] = _resolve_relative_workspace_path(val, root)
+    paths_val = updated.get("paths")
+    if isinstance(paths_val, list):
+        resolved_list: list[Any] = []
+        for item in paths_val:
+            if isinstance(item, str) and item.strip():
+                resolved_list.append(_resolve_relative_workspace_path(item, root))
+            else:
+                resolved_list.append(item)
+        updated["paths"] = resolved_list
+    return updated
 
 
 def coerce_tool_arguments(
@@ -514,13 +698,116 @@ def _format_connection_error(
             return f"Cannot connect to {target} — start the local server first."
         return f"Cannot connect to '{server_id}' — local server is not running."
 
-    if isinstance(current, FileNotFoundError):
-        return f"Command not found: {detail or target}"
+    if isinstance(current, FileNotFoundError) or "[WinError 2]" in detail:
+        cmd_name = Path((target or "").strip()).name.lower() if target else ""
+        sid = (server_id or "").strip().lower()
+        if sid == "playwright":
+            return "Install Web Browser Pack in Optional Packs (or install Node.js / npx)"
+        if cmd_name in ("npx", "npx.cmd", "npx.exe", "node", "node.exe", "npm", "npm.cmd"):
+            return "Requires Node.js / npx"
+        if cmd_name in ("uvx", "uvx.exe", "uv", "uv.exe"):
+            return "Requires uv / uvx"
+        return f"Requires '{cmd_name or sid or 'command'}' on PATH"
 
     return detail or cls_name
 
 
 IMAGE_CAPTURED_PLACEHOLDER = "[Image captured and displayed inline to the user in chat]"
+
+_SCREENSHOT_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|/)?[^\s\"'`<>|*?\n]+?\.(?:png|jpe?g|webp)",
+    re.IGNORECASE,
+)
+_SCREENSHOT_EXT_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+_MAX_SCREENSHOT_DISK_BYTES = 15 * 1024 * 1024
+
+
+def _extract_saved_screenshot_images(
+    output_text: str,
+    raw_name: str,
+    safe_args: Optional[dict[str, Any]] = None,
+    extra_search_dirs: Optional[list[Path]] = None,
+) -> list[dict[str, str]]:
+    """
+    When `playwright__browser_take_screenshot` writes a `.png`/`.jpg`/`.webp` file
+    to disk and returns its path/filename in text (without inline base64 ImageContent),
+    safely read that verified screenshot file into base64 image blocks so OpenSolen
+    persists it into `/api/files/{id}/content` and renders it reliably in chat.
+    """
+    if not (raw_name or "").lower().endswith("take_screenshot"):
+        return []
+
+    import base64
+    import tempfile
+
+    candidates: list[str] = []
+    if isinstance(safe_args, dict):
+        arg_fn = str(safe_args.get("filename") or "").strip()
+        if arg_fn:
+            candidates.append(arg_fn)
+    for match in _SCREENSHOT_PATH_RE.finditer(output_text or ""):
+        tok = match.group(0).strip(".,;:()[]{}'\"")
+        if tok:
+            candidates.append(tok)
+
+    if not candidates:
+        return []
+
+    search_dirs: list[Path] = [
+        settings.workspace_path,
+        settings.app_data_path,
+        Path(tempfile.gettempdir()),
+        Path.cwd(),
+    ]
+    if extra_search_dirs:
+        search_dirs.extend(extra_search_dirs)
+
+    extracted: list[dict[str, str]] = []
+    seen_resolved: set[Path] = set()
+    for raw_cand in candidates:
+        p = Path(raw_cand)
+        probe_paths: list[Path] = []
+        if p.is_absolute():
+            probe_paths.append(p)
+        else:
+            for base_dir in search_dirs:
+                probe_paths.append(base_dir / p)
+                if p.name != raw_cand:
+                    probe_paths.append(base_dir / p.name)
+
+        for probe in probe_paths:
+            try:
+                resolved = probe.resolve(strict=True)
+            except OSError:
+                continue
+            if resolved in seen_resolved or not resolved.is_file():
+                continue
+            ext = resolved.suffix.lower()
+            mime = _SCREENSHOT_EXT_MIME.get(ext)
+            if not mime:
+                continue
+            try:
+                size = resolved.stat().st_size
+                if size <= 0 or size > _MAX_SCREENSHOT_DISK_BYTES:
+                    continue
+                raw_bytes = resolved.read_bytes()
+            except OSError:
+                continue
+            seen_resolved.add(resolved)
+            extracted.append(
+                {
+                    "data": base64.b64encode(raw_bytes).decode("ascii"),
+                    "mime_type": mime,
+                }
+            )
+            break
+
+    return extracted
 
 
 def _extract_image_block(block: Any) -> Optional[dict[str, str]]:
@@ -646,10 +933,14 @@ class ManagedServer:
         return self.connected and self.client is not None
 
     def to_status_dict(self) -> dict[str, Any]:
+        description = str(self.config.get("description") or "")
+        if self.id == "filesystem":
+            live_workspace = str(settings.workspace_path)
+            description = f"Sandboxed file access strictly jailed to {live_workspace}."
         data: dict[str, Any] = {
             "id": self.id,
             "label": str(self.config.get("label") or self.id.title()),
-            "description": str(self.config.get("description") or ""),
+            "description": description,
             "transport": self.transport,
             "enabled": self.enabled,
             "connected": self.is_connected,
@@ -658,6 +949,8 @@ class ManagedServer:
             "last_error": self.last_error,
             "tools": list(self.tool_metadata),
         }
+        if self.id == "filesystem":
+            data["workspace_path"] = str(settings.workspace_path)
         if self.transport == "chain":
             data["providers"] = list(self.chain_providers)
         return data
@@ -671,6 +964,7 @@ class MCPManager:
         self._servers: dict[str, ManagedServer] = {}
         self._server_order: list[str] = []
         self._config_lock = asyncio.Lock()
+        self._playwright_cdp_endpoint: Optional[str] = None
 
     def _config_path(self) -> Path:
         return settings.mcp_servers_config_path
@@ -926,10 +1220,12 @@ class MCPManager:
 
     async def _connect_single_server_unlocked(self, server: ManagedServer) -> bool:
         from mcp import Client
+        from mcp.client.stdio import stdio_client
         from mcp.client.streamable_http import streamable_http_client
 
         transport_type = server.transport
         stack = AsyncExitStack()
+        stdio_errlog: Any = None
         try:
             if transport_type == "streamable-http":
                 target_url = str(server.config.get("url") or "").strip()
@@ -949,15 +1245,24 @@ class MCPManager:
                 )
             elif transport_type == "stdio":
                 proxy_port: Optional[int] = None
+                cdp_endpoint: Optional[str] = None
                 if str(server.id).strip().lower() == "playwright":
-                    proxy_port = await ssrf_proxy.start()
+                    cdp_endpoint = self._playwright_cdp_endpoint
+                    if not cdp_endpoint:
+                        proxy_port = await ssrf_proxy.start()
                 params = _build_stdio_server_params(
                     server.config,
                     server_id=server.id,
                     proxy_port=proxy_port,
+                    cdp_endpoint=cdp_endpoint,
                 )
+                stdio_errlog = tempfile.TemporaryFile(
+                    mode="w+", encoding="utf-8", errors="replace"
+                )
+                stack.callback(stdio_errlog.close)
+                transport = stdio_client(params, errlog=stdio_errlog)
                 client = await asyncio.wait_for(
-                    stack.enter_async_context(Client(params, mode="auto")),
+                    stack.enter_async_context(Client(transport, mode="auto")),
                     timeout=45.0,
                 )
             else:
@@ -1073,6 +1378,16 @@ class MCPManager:
             return True
 
         except Exception as exc:
+            stderr_tail = ""
+            if stdio_errlog is not None:
+                try:
+                    stdio_errlog.flush()
+                    stdio_errlog.seek(0)
+                    raw_err = stdio_errlog.read()
+                    if isinstance(raw_err, str) and raw_err.strip():
+                        stderr_tail = redact_text(raw_err.strip())[-500:].strip()
+                except Exception:
+                    pass
             try:
                 await stack.aclose()
             except Exception:
@@ -1084,7 +1399,7 @@ class MCPManager:
             server.tool_name_map = {}
             server.tool_schemas = {}
             server.blocked_tool_count = 0
-            server.last_error = _format_connection_error(
+            base_err = _format_connection_error(
                 exc,
                 server_id=server.id,
                 transport_type=transport_type,
@@ -1094,6 +1409,12 @@ class MCPManager:
                     or ""
                 ).strip(),
             )
+            if stderr_tail and (base_err.lower() in {"connection closed", "mcp error"} or len(base_err) < 40):
+                server.last_error = f"{base_err}: {stderr_tail}"
+            elif stderr_tail and stderr_tail not in base_err:
+                server.last_error = f"{base_err} ({stderr_tail})"
+            else:
+                server.last_error = base_err
             logger.warning(
                 "MCP server '%s' (%s) unavailable: %s",
                 server.id,
@@ -1291,6 +1612,33 @@ class MCPManager:
 
         return server.to_status_dict()
 
+    @property
+    def playwright_cdp_endpoint(self) -> Optional[str]:
+        return self._playwright_cdp_endpoint
+
+    async def set_playwright_cdp_endpoint(
+        self,
+        cdp_url: Optional[str],
+        *,
+        reconnect: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Configure Playwright MCP to attach to the desktop embedded WebView2
+        browser via `--cdp-endpoint=<cdp_url>` (or clear to revert to headless).
+        """
+        self._ensure_loaded()
+        normalized = str(cdp_url or "").strip() or None
+        changed = normalized != self._playwright_cdp_endpoint
+        self._playwright_cdp_endpoint = normalized
+        server = self._servers.get("playwright")
+        if server is None:
+            return {"id": "playwright", "connected": False, "cdp_endpoint": normalized}
+        if reconnect and server.enabled and (changed or not server.is_connected):
+            await self._connect_server("playwright")
+        status = server.to_status_dict()
+        status["cdp_endpoint"] = normalized
+        return status
+
     async def reconnect_server(self, server_id: str) -> dict[str, Any]:
         """Reconnect an existing MCP server (reloading its on-disk config first)."""
         self._ensure_loaded()
@@ -1310,11 +1658,27 @@ class MCPManager:
 
     def list_servers(self) -> list[dict[str, Any]]:
         self._ensure_loaded()
-        return [
-            self._servers[sid].to_status_dict()
-            for sid in self._server_order
-            if sid in self._servers
-        ]
+        all_quarantined = mcp_pin_store.list_quarantined()
+        by_server: dict[str, list[dict[str, Any]]] = {}
+        for item in all_quarantined:
+            sid = str(item.get("server_id") or "").strip()
+            if sid:
+                by_server.setdefault(sid, []).append(item)
+
+        result: list[dict[str, Any]] = []
+        for sid in self._server_order:
+            if sid not in self._servers:
+                continue
+            status = self._servers[sid].to_status_dict()
+            q_tools = list(by_server.get(sid, []))
+            for prov in status.get("providers") or []:
+                pid = str(prov.get("id") or "").strip()
+                if pid and pid in by_server:
+                    q_tools.extend(by_server[pid])
+            status["quarantined_tools"] = q_tools
+            status["quarantined_count"] = len(q_tools)
+            result.append(status)
+        return result
 
     def get_server_config(self, server_id: str) -> Optional[dict[str, Any]]:
         self._ensure_loaded()
@@ -1466,6 +1830,21 @@ class MCPManager:
                 raw_name,
             )
 
+        if server_id == "filesystem":
+            try:
+                safe_args = resolve_filesystem_tool_arguments(
+                    safe_args,
+                    workspace_dir=settings.workspace_path,
+                )
+            except ValueError as exc:
+                logger.warning(
+                    "Blocked unsafe relative filesystem path for '%s__%s': %s",
+                    server_id,
+                    raw_name,
+                    exc,
+                )
+                return str(exc), False, []
+
         if server.transport == "chain":
             output, ok = await self._call_chain_tool(server, raw_name, safe_args)
             return output, ok, []
@@ -1481,6 +1860,15 @@ class MCPManager:
                 timeout=60.0,
             )
             output, ok, images = _parse_tool_result(result)
+            if ok and not images and (raw_name or "").lower().endswith("take_screenshot"):
+                disk_images = await asyncio.to_thread(
+                    _extract_saved_screenshot_images,
+                    output,
+                    raw_name,
+                    safe_args,
+                )
+                if disk_images:
+                    images = disk_images
             if not ok:
                 logger.warning(
                     "MCP tool '%s__%s' returned error (args=%s): %s",

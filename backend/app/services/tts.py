@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -43,7 +44,7 @@ logger = logging.getLogger("opensolen.tts")
 KOKORO_TTS_VOICES: list[dict[str, Any]] = [
     {
         "id": "af_heart",
-        "sid": 0,
+        "sid": 3,
         "label": "Heart",
         "description": "Warm Natural Female (US)",
         "lang": "en-US",
@@ -52,7 +53,7 @@ KOKORO_TTS_VOICES: list[dict[str, Any]] = [
     },
     {
         "id": "af_bella",
-        "sid": 1,
+        "sid": 2,
         "label": "Bella",
         "description": "Clear Expressive Female (US)",
         "lang": "en-US",
@@ -191,6 +192,7 @@ class KokoroPackPaths:
     tokens: Path
     lexicon: Path | None = None
     rule_fsts: Path | None = None
+    data_dir: Path | None = None
 
 
 class EmptyTTSTextError(ValueError):
@@ -526,50 +528,107 @@ def _is_non_empty_file(path: Path) -> bool:
         return False
 
 
+def _iter_candidate_dirs(roots: list[Path]) -> list[Path]:
+    """Return each existing root directory plus its immediate subdirectories."""
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if not resolved.is_dir():
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+        try:
+            for child in sorted(resolved.iterdir(), key=lambda p: p.name):
+                if child.is_dir() and not child.name.startswith("."):
+                    child_resolved = child.resolve()
+                    if child_resolved not in seen:
+                        seen.add(child_resolved)
+                        out.append(child_resolved)
+        except OSError:
+            pass
+    return out
+
+
+def _kokoro_candidate_roots() -> list[Path]:
+    """Return search roots for Kokoro weights (pack install dir first when not overridden)."""
+    roots: list[Path] = []
+    # If tts_models_dir is explicitly set (e.g. unit tests or custom override), still
+    # check both the installed pack dir and tts_models_path/kokoro.
+    explicit_models_dir = (getattr(settings, "tts_models_dir", "") or "").strip()
+    if explicit_models_dir:
+        roots.append(settings.tts_models_path / "kokoro")
+        roots.append(settings.packs_path / "voice-en-kokoro")
+    else:
+        roots.append(settings.packs_path / "voice-en-kokoro")
+        roots.append(settings.tts_models_path / "kokoro")
+    return roots
+
+
+def _piper_candidate_roots() -> list[Path]:
+    explicit_models_dir = (getattr(settings, "tts_models_dir", "") or "").strip()
+    if explicit_models_dir:
+        return [settings.tts_models_path / "piper", settings.packs_path / "voice-fa-piper"]
+    return [settings.packs_path / "voice-fa-piper", settings.tts_models_path / "piper"]
+
+
 def _resolve_kokoro_model_files() -> KokoroPackPaths | None:
-    """Resolve sherpa-onnx Kokoro-82M pack files under `<tts_models_path>/kokoro`."""
-    kokoro_dir = settings.tts_models_path / "kokoro"
+    """Resolve sherpa-onnx Kokoro-82M pack files under `<packs_path>/voice-en-kokoro` or `<tts_models_path>/kokoro`."""
+    for kokoro_dir in _iter_candidate_dirs(_kokoro_candidate_roots()):
+        model_path: Path | None = None
+        for candidate_name in (
+            "model.int8.onnx",
+            "kokoro-v1.0.int8.onnx",
+            "model.onnx",
+            "kokoro-v1.0.onnx",
+            "model_quantized.onnx",
+        ):
+            candidate = kokoro_dir / candidate_name
+            if _is_non_empty_file(candidate):
+                model_path = candidate
+                break
+        if model_path is None:
+            continue
 
-    model_path: Path | None = None
-    for candidate_name in (
-        "model.int8.onnx",
-        "kokoro-v1.0.int8.onnx",
-        "model.onnx",
-        "kokoro-v1.0.onnx",
-    ):
-        candidate = kokoro_dir / candidate_name
-        if _is_non_empty_file(candidate):
-            model_path = candidate
-            break
-    if model_path is None:
-        return None
+        voices_path: Path | None = None
+        for candidate_name in ("voices.bin", "voices-v1.0.bin"):
+            candidate = kokoro_dir / candidate_name
+            if _is_non_empty_file(candidate):
+                voices_path = candidate
+                break
+        if voices_path is None:
+            continue
 
-    voices_path: Path | None = None
-    for candidate_name in ("voices.bin", "voices-v1.0.bin"):
-        candidate = kokoro_dir / candidate_name
-        if _is_non_empty_file(candidate):
-            voices_path = candidate
-            break
-    if voices_path is None:
-        return None
+        tokens_path = kokoro_dir / "tokens.txt"
+        if not _is_non_empty_file(tokens_path):
+            continue
 
-    tokens_path = kokoro_dir / "tokens.txt"
-    if not _is_non_empty_file(tokens_path):
-        return None
+        lexicon_path: Path | None = None
+        for lex_name in ("lexicon-us-en.txt", "lexicon-gb-en.txt", "lexicon.txt"):
+            lex_candidate = kokoro_dir / lex_name
+            if _is_non_empty_file(lex_candidate):
+                lexicon_path = lex_candidate
+                break
 
-    lexicon_candidate = kokoro_dir / "lexicon-us-en.txt"
-    lexicon_path = lexicon_candidate if _is_non_empty_file(lexicon_candidate) else None
+        fst_candidate = kokoro_dir / "english-tn.fst"
+        rule_fsts_path = fst_candidate if _is_non_empty_file(fst_candidate) else None
 
-    fst_candidate = kokoro_dir / "english-tn.fst"
-    rule_fsts_path = fst_candidate if _is_non_empty_file(fst_candidate) else None
+        data_dir_candidate = kokoro_dir / "espeak-ng-data"
+        data_dir_path = data_dir_candidate if data_dir_candidate.is_dir() else None
 
-    return KokoroPackPaths(
-        model=model_path,
-        voices=voices_path,
-        tokens=tokens_path,
-        lexicon=lexicon_path,
-        rule_fsts=rule_fsts_path,
-    )
+        return KokoroPackPaths(
+            model=model_path,
+            voices=voices_path,
+            tokens=tokens_path,
+            lexicon=lexicon_path,
+            rule_fsts=rule_fsts_path,
+            data_dir=data_dir_path,
+        )
+    return None
 
 
 def _resolve_piper_helper_binary() -> Path | None:
@@ -578,24 +637,33 @@ def _resolve_piper_helper_binary() -> Path | None:
         p = Path(override).expanduser().resolve()
         return p if _is_non_empty_file(p) else None
 
-    piper_dir = settings.tts_models_path / "piper"
-    names = ("piper-helper.exe", "piper-helper") if os.name == "nt" else ("piper-helper", "piper-helper.exe")
-    for name in names:
-        candidate = piper_dir / name
-        if _is_non_empty_file(candidate):
-            return candidate
+    names = (
+        ("piper-helper.exe", "piper-helper", "piper.exe", "piper")
+        if os.name == "nt"
+        else ("piper-helper", "piper-helper.exe", "piper", "piper.exe")
+    )
+    for piper_dir in _iter_candidate_dirs(_piper_candidate_roots()):
+        for name in names:
+            candidate = piper_dir / name
+            if _is_non_empty_file(candidate):
+                return candidate
     return None
+
+
+def _is_standalone_piper_cli(binary_path: Path) -> bool:
+    """Return True when *binary_path* is the official standalone `piper.exe` CLI (not `piper-helper.exe --stdio`)."""
+    return binary_path.name.lower() in ("piper.exe", "piper")
 
 
 def _resolve_piper_model_files(voice_id: str) -> tuple[Path, Path] | None:
     # Strict allowlist guard prevents any path traversal
     if voice_id not in PIPER_VOICE_IDS:
         return None
-    piper_dir = settings.tts_models_path / "piper"
-    onnx_path = piper_dir / f"{voice_id}.onnx"
-    config_path = piper_dir / f"{voice_id}.onnx.json"
-    if _is_non_empty_file(onnx_path) and _is_non_empty_file(config_path):
-        return onnx_path, config_path
+    for piper_dir in _iter_candidate_dirs(_piper_candidate_roots()):
+        onnx_path = piper_dir / f"{voice_id}.onnx"
+        config_path = piper_dir / f"{voice_id}.onnx.json"
+        if _is_non_empty_file(onnx_path) and _is_non_empty_file(config_path):
+            return onnx_path, config_path
     return None
 
 
@@ -874,13 +942,20 @@ def build_kokoro_tts_config(pack: KokoroPackPaths, sherpa_mod: Any | None = None
                 "sherpa-onnx is not installed. Install sherpa-onnx>=2.0.4 and download Kokoro models."
             ) from exc
 
-    kokoro_cfg = sherpa_mod.OfflineTtsKokoroModelConfig(
-        model=str(pack.model),
-        voices=str(pack.voices),
-        tokens=str(pack.tokens),
-        lexicon=str(pack.lexicon) if pack.lexicon is not None else "",
-        lang="en",
-    )
+    kokoro_kwargs: dict[str, Any] = {
+        "model": str(pack.model),
+        "voices": str(pack.voices),
+        "tokens": str(pack.tokens),
+        "lexicon": str(pack.lexicon) if pack.lexicon is not None else "",
+        "lang": "en",
+    }
+    if pack.data_dir is not None:
+        kokoro_kwargs["data_dir"] = str(pack.data_dir)
+    try:
+        kokoro_cfg = sherpa_mod.OfflineTtsKokoroModelConfig(**kokoro_kwargs)
+    except TypeError:
+        kokoro_kwargs.pop("data_dir", None)
+        kokoro_cfg = sherpa_mod.OfflineTtsKokoroModelConfig(**kokoro_kwargs)
     model_cfg = sherpa_mod.OfflineTtsModelConfig(
         kokoro=kokoro_cfg,
         num_threads=_kokoro_num_threads(),
@@ -906,6 +981,7 @@ def _get_kokoro_engine() -> Any:
         str(pack.tokens),
         str(pack.lexicon) if pack.lexicon else "",
         str(pack.rule_fsts) if pack.rule_fsts else "",
+        str(pack.data_dir) if pack.data_dir else "",
     )
 
     def _loader() -> Any:
@@ -945,7 +1021,7 @@ def _synthesize_kokoro_sync(cleaned_text: str, voice_id: str, rate: float) -> by
     sid = int(meta.get("sid", 0))
     num_speakers = int(getattr(engine, "num_speakers", 0) or 0)
     if num_speakers > 0 and sid >= num_speakers:
-        sid = 0
+        sid = sid % num_speakers
 
     generated = engine.generate(
         normalized,
@@ -963,6 +1039,102 @@ def _synthesize_kokoro_sync(cleaned_text: str, voice_id: str, rate: float) -> by
     return audio_bytes
 
 
+def _prepare_piper_compat_config(config_path: Path) -> tuple[Path, bool]:
+    """
+    Standalone `piper.exe` (2023.11.14-2) rejects multi-codepoint keys in `phoneme_id_map`
+    (such as English diphthongs `aɪ`, `aʊ`, `ɔɪ`, `eɪ`, `oʊ` bundled into Piper 1.5.0
+    voice configs like `fa_IR-amir-medium.onnx.json`). When multi-codepoint keys exist,
+    write a sanitized temporary JSON config without modifying the SHA-256-verified file.
+    """
+    try:
+        cfg_data = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        return config_path, False
+
+    pmap = cfg_data.get("phoneme_id_map") if isinstance(cfg_data, dict) else None
+    if not isinstance(pmap, dict) or not any(len(str(k)) != 1 for k in pmap):
+        return config_path, False
+
+    sanitized = dict(cfg_data)
+    sanitized["phoneme_id_map"] = {k: v for k, v in pmap.items() if len(str(k)) == 1}
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".piper.compat.json", encoding="utf-8", delete=False
+    ) as tf:
+        json.dump(sanitized, tf, ensure_ascii=False)
+        return Path(tf.name), True
+
+
+def _synthesize_piper_cli_sync(
+    *,
+    exe_path: Path,
+    cleaned_text: str,
+    voice_id: str,
+    model_path: Path,
+    config_path: Path,
+    length_scale: float,
+) -> bytes:
+    """Run standalone `piper.exe` out-of-process with stdin text and raw PCM16 stdout."""
+    if voice_id not in PIPER_VOICE_IDS:
+        raise InvalidTTSVoiceError("Invalid or unsupported Persian Piper voice.")
+
+    # Pre-spawn SHA-256 verification when binary resides in packs/voice-fa-piper
+    _piper_client._verify_binary_sha256(exe_path)
+
+    sample_rate = 22050
+    try:
+        cfg_data = json.loads(config_path.read_text(encoding="utf-8"))
+        sr = int(((cfg_data or {}).get("audio") or {}).get("sample_rate") or 22050)
+        if 8000 <= sr <= 48000:
+            sample_rate = sr
+    except Exception:
+        pass
+
+    effective_config_path, is_temp_config = _prepare_piper_compat_config(config_path)
+    try:
+        cmd = [
+            str(exe_path),
+            "--model",
+            str(model_path),
+            "--config",
+            str(effective_config_path),
+            "--length_scale",
+            f"{float(length_scale):.3f}",
+            "--output_raw",
+        ]
+        espeak_data = exe_path.parent / "espeak-ng-data"
+        if espeak_data.is_dir():
+            cmd.extend(["--espeak_data", str(espeak_data)])
+
+        run_kwargs: dict[str, Any] = {
+            "input": cleaned_text.encode("utf-8"),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "cwd": str(exe_path.parent),
+            "timeout": max(5.0, float(settings.tts_timeout_seconds)),
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        try:
+            completed = subprocess.run(cmd, **run_kwargs)
+        except subprocess.TimeoutExpired as exc:
+            raise TTSSynthesisError("Piper synthesis timed out.") from exc
+        except OSError as exc:
+            raise TTSPackNotInstalledError(PIPER_PACK_NOT_INSTALLED_MESSAGE) from exc
+
+        if completed.returncode != 0 or not completed.stdout:
+            err_tail = (completed.stderr or b"").decode("utf-8", errors="replace").strip()[-240:]
+            raise TTSSynthesisError(f"Piper CLI synthesis failed (exit {completed.returncode}): {err_tail}")
+
+        return _wrap_pcm16_wav(completed.stdout, sample_rate=sample_rate)
+    finally:
+        if is_temp_config:
+            try:
+                effective_config_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _synthesize_piper_sync(cleaned_text: str, voice_id: str, rate: float) -> bytes:
     files = _resolve_piper_model_files(voice_id)
     if files is None:
@@ -971,6 +1143,22 @@ def _synthesize_piper_sync(cleaned_text: str, voice_id: str, rate: float) -> byt
     onnx_path, config_path = files
     clamped = clamp_rate(rate)
     length_scale = 1.0 / clamped
+
+    # Use standalone piper.exe CLI when that is the resolved binary (and no custom stdio provider is wired)
+    if _piper_client._command_provider is None:
+        helper = _resolve_piper_helper_binary()
+        if helper is None:
+            raise TTSPackNotInstalledError(PIPER_PACK_NOT_INSTALLED_MESSAGE)
+        if _is_standalone_piper_cli(helper):
+            return _synthesize_piper_cli_sync(
+                exe_path=helper,
+                cleaned_text=cleaned_text,
+                voice_id=voice_id,
+                model_path=onnx_path,
+                config_path=config_path,
+                length_scale=length_scale,
+            )
+
     _piper_client.idle_ttl_seconds = _resolve_idle_ttl_seconds()
     return _piper_client.synthesize(
         text=cleaned_text,

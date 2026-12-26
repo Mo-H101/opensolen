@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AttachedFileMeta,
+  BrowserLiveState,
   ImageAttachment,
+  KnowledgeSource,
   MemoryStatus,
   NotebookSummary,
+  ResearchPlanStep,
+  ResearchReport,
   ToolActivityItem,
   ToolApprovalRequest,
   fetchConversation,
+  fetchConversationPendingApprovals,
   fetchMemoryStatus,
   fetchNotebooks,
   respondToToolApproval,
@@ -13,7 +19,9 @@ import {
   selectConversationBranch,
   stopGeneration,
   streamChat,
+  streamContinueMessage,
   streamEditMessage,
+  streamExecuteResearchPlan,
   streamRegenerate,
 } from '../api/opensolen';
 import type { ChatStreamStatus } from '../utils/chatHelpers';
@@ -22,6 +30,7 @@ import {
   UIMessage,
   formatTime,
   mapBackendMessages,
+  mergeConversationTitle,
   splitThinkingTags,
 } from '../types/chat';
 
@@ -49,9 +58,13 @@ interface UseChatStreamOptions {
   selectedAssistant: string;
   deepThink: boolean;
   agentMode: boolean;
+  webSearch?: boolean;
   deepResearch?: boolean;
+  incognito?: boolean;
   escalate: boolean;
   attachedSourceIds: string[];
+  knowledgeSources?: KnowledgeSource[];
+  clearAttachedSources?: () => void;
   searchAllDocs: boolean;
   pendingImages?: ImageAttachment[];
   clearPendingImages?: () => void;
@@ -61,7 +74,12 @@ interface UseChatStreamOptions {
   setActiveConvId: React.Dispatch<React.SetStateAction<string | null>>;
   setNotebooks: React.Dispatch<React.SetStateAction<NotebookSummary[]>>;
   setMemoryStatus: React.Dispatch<React.SetStateAction<MemoryStatus | null>>;
+  onResearchReportReady?: (report: ResearchReport) => void;
+  onBrowserState?: (state: BrowserLiveState) => void;
+  onUserDisplayNameDetected?: (name: string) => void;
   showToast: (msg: string) => void;
+  browserOpen?: boolean;
+  browserUrl?: string;
 }
 
 export function useChatStream({
@@ -72,9 +90,13 @@ export function useChatStream({
   selectedAssistant,
   deepThink,
   agentMode,
+  webSearch = false,
   deepResearch = false,
+  incognito = false,
   escalate,
   attachedSourceIds,
+  knowledgeSources = [],
+  clearAttachedSources,
   searchAllDocs,
   pendingImages = [],
   clearPendingImages,
@@ -84,7 +106,12 @@ export function useChatStream({
   setActiveConvId,
   setNotebooks,
   setMemoryStatus,
+  onResearchReportReady,
+  onBrowserState,
+  onUserDisplayNameDetected,
   showToast,
+  browserOpen = false,
+  browserUrl = '',
 }: UseChatStreamOptions) {
   const [isGenerating, setIsGenerating] = useState(false);
   const [streamStatus, setStreamStatus] = useState<ChatStreamStatus>('idle');
@@ -156,7 +183,19 @@ export function useChatStream({
     async (overridePrompt: string | null = null) => {
       const textToSend = (overridePrompt !== null ? overridePrompt : input).trim();
       const imagesToSend = overridePrompt !== null ? [] : pendingImages;
-      if ((!textToSend && imagesToSend.length === 0) || isGenerating) return;
+      const sourceIdsToSend = overridePrompt !== null ? [] : attachedSourceIds;
+      if ((!textToSend && imagesToSend.length === 0 && sourceIdsToSend.length === 0) || isGenerating) {
+        return;
+      }
+
+      const attachedFilesToSend: AttachedFileMeta[] = sourceIdsToSend.map((sid) => {
+        const doc = knowledgeSources.find((s) => s.id === sid);
+        return {
+          file_id: doc?.file_id || sid,
+          source_id: sid,
+          filename: doc?.display_name || 'Attached document',
+        };
+      });
 
       const fullUserText = textToSend;
       const imageFileIds = imagesToSend.map((img) => img.file_id);
@@ -170,6 +209,7 @@ export function useChatStream({
         role: 'user',
         content: fullUserText,
         images: imagesToSend.length > 0 ? imagesToSend : undefined,
+        attachedFiles: attachedFilesToSend.length > 0 ? attachedFilesToSend : undefined,
         timestamp: nowTime,
       };
 
@@ -188,14 +228,17 @@ export function useChatStream({
 
       const targetNbId = activeConversation?.notebookId ?? activeNotebookId ?? null;
 
+      const nowIso = new Date().toISOString();
       if (!activeConvId) {
-        const titleSeed = textToSend || 'Image analysis';
+        const titleSeed =
+          textToSend || attachedFilesToSend[0]?.filename || 'Image analysis';
         const tempTitle = titleSeed.length > 36 ? `${titleSeed.slice(0, 36)}…` : titleSeed;
         const newConv: UIConversation = {
           id: tempConvId,
           title: tempTitle,
           group: 'Today',
           updatedAt: nowTime,
+          updatedAtIso: nowIso,
           assistant: selectedAssistant,
           notebookId: targetNbId,
           messages: [userMsg, placeholderAiMsg],
@@ -212,6 +255,7 @@ export function useChatStream({
                   assistant: selectedAssistant,
                   messages: [...c.messages, userMsg, placeholderAiMsg],
                   updatedAt: nowTime,
+                  updatedAtIso: nowIso,
                   group: 'Today',
                 }
               : c
@@ -222,6 +266,9 @@ export function useChatStream({
       setInput('');
       if (imagesToSend.length > 0) {
         clearPendingImages?.();
+      }
+      if (sourceIdsToSend.length > 0) {
+        clearAttachedSources?.();
       }
       setIsGenerating(true);
       setStreamStatus('submitted');
@@ -243,14 +290,20 @@ export function useChatStream({
             assistant: selectedAssistant,
             deep_think: deepThink,
             agent_mode: agentMode,
+            web_search: webSearch,
             deep_research: deepResearch,
+            deep_research_plan_only: deepResearch,
             escalate,
-            knowledge_source_ids: attachedSourceIds.length > 0 ? attachedSourceIds : undefined,
+            knowledge_source_ids: sourceIdsToSend.length > 0 ? sourceIdsToSend : undefined,
+            attached_files: attachedFilesToSend.length > 0 ? attachedFilesToSend : undefined,
             search_all_documents: searchAllDocs,
             image_file_ids: imageFileIds.length > 0 ? imageFileIds : undefined,
+            incognito: Boolean(activeConversation?.incognito ?? incognito),
+            browser_open: browserOpen || undefined,
+            browser_url: browserOpen && browserUrl ? browserUrl : undefined,
           },
           {
-            onConversation: ({ conversation_id, user_message_id, notebook_id, images }) => {
+            onConversation: ({ conversation_id, user_message_id, notebook_id, images, attached_files }) => {
               const prevId = resolvedConvId;
               resolvedConvId = conversation_id;
               setStreamingConvId(conversation_id);
@@ -261,6 +314,10 @@ export function useChatStream({
                       ...m,
                       dbId: user_message_id,
                       images: images && images.length > 0 ? images : m.images,
+                      attachedFiles:
+                        attached_files && attached_files.length > 0
+                          ? attached_files
+                          : m.attachedFiles,
                     }
                   : m;
               if (prevId !== conversation_id) {
@@ -293,10 +350,69 @@ export function useChatStream({
                 );
               }
             },
+            onMemoryApplied: ({ memories }) => {
+              if (!memories || memories.length === 0) return;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId ? { ...m, appliedMemories: memories } : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onMemoryCaptured: ({ user_message_id, captured_facts, pending_directives, active_directives }) => {
+              const hasItems =
+                (captured_facts?.length || 0) > 0 ||
+                (pending_directives?.length || 0) > 0 ||
+                (active_directives?.length || 0) > 0;
+              if (!hasItems) return;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === userMsgId || (user_message_id != null && m.dbId === user_message_id)
+                            ? {
+                                ...m,
+                                capturedMemories: {
+                                  captured_facts: captured_facts || [],
+                                  pending_directives: pending_directives || [],
+                                  active_directives: active_directives || [],
+                                },
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              const nameFact = (captured_facts || []).find(
+                (f) => f.entity_key === 'user.name' || f.entity_key === 'user_name'
+              );
+              if (nameFact?.statement && onUserDisplayNameDetected) {
+                const match = nameFact.statement.match(/name is\s+([^.,!?;:]+)/i);
+                if (match?.[1]?.trim()) {
+                  onUserDisplayNameDetected(match[1].trim());
+                }
+              }
+            },
             onNewThreadCreated: ({ conversation_id, title, assistant, notebook_id }) => {
               if (!conversation_id) return;
               setConversations((prev) => {
-                if (prev.some((c) => c.id === conversation_id)) return prev;
+                const existing = prev.find((c) => c.id === conversation_id);
+                if (existing) {
+                  const nextTitle = mergeConversationTitle(existing.title, title);
+                  if (nextTitle === existing.title) return prev;
+                  return prev.map((c) =>
+                    c.id === conversation_id ? { ...c, title: nextTitle } : c
+                  );
+                }
                 return [
                   {
                     id: conversation_id,
@@ -336,14 +452,23 @@ export function useChatStream({
               );
               fetchMemoryStatus().then(setMemoryStatus).catch(() => {});
             },
-            onSources: ({ sources }) => {
+            onSources: ({ sources, web_sources }) => {
               setConversations((prev) =>
                 prev.map((c) =>
                   c.id === resolvedConvId
                     ? {
                         ...c,
                         messages: c.messages.map((m) =>
-                          m.id === assistantMsgId ? { ...m, sources } : m
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                sources: sources && sources.length > 0 ? sources : m.sources,
+                                webSources:
+                                  web_sources && web_sources.length > 0
+                                    ? web_sources
+                                    : m.webSources,
+                              }
+                            : m
                         ),
                       }
                     : c
@@ -402,6 +527,56 @@ export function useChatStream({
                     : c
                 )
               );
+            },
+            onResearchPlan: (plan) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                researchPlan: plan,
+                                researchProgress: null,
+                                content: plan.overview || m.content,
+                                statusLabel: null,
+                                isDeepResearch: true,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onResearchReport: (report) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                researchReport: report,
+                                webSources: report.used_sources || m.webSources,
+                                content: report.summary || m.content,
+                                statusLabel: null,
+                                isDeepResearch: true,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              onResearchReportReady?.(report);
+            },
+            onBrowserState: (browserState) => {
+              onBrowserState?.(browserState);
             },
             onToolApprovalRequired: (approval) => {
               setPendingApproval(approval);
@@ -490,7 +665,77 @@ export function useChatStream({
                 .then((s) => setMemoryStatus(s))
                 .catch(() => {});
             },
+            onStatus: ({ stage, message, auto_web_search }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                statusLabel:
+                                  stage === 'web_search_done' ? null : (message || m.statusLabel),
+                                autoWebSearched:
+                                  stage === 'web_search_done' || auto_web_search
+                                    ? true
+                                    : m.autoWebSearched,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onModelSwitch: ({ message }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                modelSwitched: true,
+                                modelSwitchMessage: message || 'Switched model to continue',
+                                statusLabel: message || 'Switching model to continue…',
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onPartialSaved: ({ message_id, incomplete, incomplete_reason, resume_available }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === resolvedConvId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                dbId: message_id ?? m.dbId,
+                                statusLabel: null,
+                                incomplete: Boolean(incomplete),
+                                incompleteReason: incomplete_reason ?? 'rate_limit',
+                                resumeAvailable: Boolean(resume_available ?? incomplete),
+                                isError: false,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
             onDelta: ({ content, reasoning }) => {
+              setStreamStatus('streaming');
               if (content) rawContent += content;
               if (reasoning) streamReasoning += reasoning;
               const parsed = splitThinkingTags(rawContent);
@@ -508,6 +753,7 @@ export function useChatStream({
                                 ...m,
                                 content: parsed.content,
                                 reasoning: combinedReasoning,
+                                statusLabel: null,
                               }
                             : m
                         ),
@@ -518,10 +764,23 @@ export function useChatStream({
             },
             onTitle: ({ conversation_id, title }) => {
               setConversations((prev) =>
-                prev.map((c) => (c.id === conversation_id ? { ...c, title } : c))
+                prev.map((c) =>
+                  c.id === conversation_id
+                    ? { ...c, title: mergeConversationTitle(c.title, title) }
+                    : c
+                )
               );
             },
-            onDone: ({ message_id, routed_via, mode, auto_mode, images }) => {
+            onDone: ({
+              message_id,
+              routed_via,
+              mode,
+              auto_mode,
+              images,
+              incomplete,
+              incomplete_reason,
+              resume_available,
+            }) => {
               setConversations((prev) =>
                 prev.map((c) =>
                   c.id === resolvedConvId
@@ -536,6 +795,17 @@ export function useChatStream({
                                 mode: mode ?? m.mode,
                                 autoMode: auto_mode !== undefined ? auto_mode : m.autoMode,
                                 images: mergeImages(m.images, images),
+                                statusLabel: null,
+                                incomplete:
+                                  incomplete !== undefined ? Boolean(incomplete) : m.incomplete,
+                                incompleteReason:
+                                  incomplete_reason !== undefined
+                                    ? incomplete_reason
+                                    : m.incompleteReason,
+                                resumeAvailable:
+                                  resume_available !== undefined
+                                    ? Boolean(resume_available)
+                                    : m.resumeAvailable,
                               }
                             : m
                         ),
@@ -550,17 +820,30 @@ export function useChatStream({
                   c.id === resolvedConvId
                     ? {
                         ...c,
-                        messages: c.messages.map((m) =>
-                          m.id === assistantMsgId
-                            ? {
-                                ...m,
-                                content: m.content
-                                  ? `${m.content}\n\n[Error: ${errMsg}]`
-                                  : `Could not reach Model Router: ${errMsg}`,
-                                isError: true,
-                              }
-                            : m
-                        ),
+                        messages: c.messages.map((m) => {
+                          if (m.id !== assistantMsgId) return m;
+                          const hasProgress =
+                            Boolean(m.content && m.content.trim().length > 0) ||
+                            Boolean(m.toolActivities && m.toolActivities.length > 0);
+                          if (hasProgress) {
+                            return {
+                              ...m,
+                              statusLabel: null,
+                              incomplete: true,
+                              incompleteReason: /429|rate|limit|quota/i.test(errMsg)
+                                ? 'rate_limit'
+                                : 'provider_error',
+                              resumeAvailable: true,
+                              isError: false,
+                            };
+                          }
+                          return {
+                            ...m,
+                            statusLabel: null,
+                            content: `Could not reach Model Router: ${errMsg}`,
+                            isError: true,
+                          };
+                        }),
                       }
                     : c
                 )
@@ -577,15 +860,28 @@ export function useChatStream({
               c.id === resolvedConvId
                 ? {
                     ...c,
-                    messages: c.messages.map((m) =>
-                      m.id === assistantMsgId
-                        ? {
-                            ...m,
-                            content: `I encountered a connection issue while reaching OpenSolen's backend (${message}). Make sure the backend (:8080) and Model Router (:3001) are running.`,
-                            isError: true,
-                          }
-                        : m
-                    ),
+                    messages: c.messages.map((m) => {
+                      if (m.id !== assistantMsgId) return m;
+                      const hasProgress =
+                        Boolean(m.content && m.content.trim().length > 0) ||
+                        Boolean(m.toolActivities && m.toolActivities.length > 0);
+                      if (hasProgress) {
+                        return {
+                          ...m,
+                          statusLabel: null,
+                          incomplete: true,
+                          incompleteReason: 'provider_error',
+                          resumeAvailable: true,
+                          isError: false,
+                        };
+                      }
+                      return {
+                        ...m,
+                        statusLabel: null,
+                        content: `I encountered a connection issue while reaching OpenSolen's backend (${message}). Make sure the backend (:8080) and Model Router (:3001) are running.`,
+                        isError: true,
+                      };
+                    }),
                   }
                 : c
             )
@@ -605,12 +901,14 @@ export function useChatStream({
       activeNotebookId,
       agentMode,
       attachedSourceIds,
+      clearAttachedSources,
       clearPendingImages,
       deepResearch,
       deepThink,
       escalate,
       input,
       isGenerating,
+      knowledgeSources,
       pendingImages,
       searchAllDocs,
       selectedAssistant,
@@ -656,11 +954,16 @@ export function useChatStream({
         return;
       }
 
+      const regenNowIso = new Date().toISOString();
+      const regenNowTime = formatTime(regenNowIso);
       setConversations((prev) =>
         prev.map((c) =>
           c.id === convId
             ? {
                 ...c,
+                updatedAt: regenNowTime,
+                updatedAtIso: regenNowIso,
+                group: 'Today',
                 messages: c.messages.map((m) =>
                   m.id === targetUiId
                     ? {
@@ -672,6 +975,9 @@ export function useChatStream({
                         toolActivities: [],
                         sources: undefined,
                         isError: false,
+                        incomplete: false,
+                        incompleteReason: null,
+                        resumeAvailable: false,
                       }
                     : m
                 ),
@@ -681,6 +987,7 @@ export function useChatStream({
       );
 
       setIsGenerating(true);
+      setStreamStatus('submitted');
       setStreamingConvId(convId);
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -796,7 +1103,25 @@ export function useChatStream({
                 )
               );
             },
+            onStatus: ({ stage, message }) => {
+              setStreamStatus('streaming');
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? { ...m, statusLabel: stage === 'web_search_done' ? null : (message || m.statusLabel) }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
             onDelta: ({ content, reasoning }) => {
+              setStreamStatus('streaming');
               if (content) rawContent += content;
               if (reasoning) streamReasoning += reasoning;
               const parsed = splitThinkingTags(rawContent);
@@ -810,7 +1135,7 @@ export function useChatStream({
                         ...c,
                         messages: c.messages.map((m) =>
                           m.id === targetUiId
-                            ? { ...m, content: parsed.content, reasoning: combinedReasoning }
+                            ? { ...m, content: parsed.content, reasoning: combinedReasoning, statusLabel: null }
                             : m
                         ),
                       }
@@ -880,6 +1205,7 @@ export function useChatStream({
         }
       } finally {
         setIsGenerating(false);
+        setStreamStatus('idle');
         setStreamingConvId(null);
         setPendingApproval(null);
         abortControllerRef.current = null;
@@ -926,6 +1252,7 @@ export function useChatStream({
         feedback: null,
       };
 
+      const editNowIso = new Date().toISOString();
       setEditingMsgId(null);
       setEditingMsgDraft('');
       setConversations((prev) =>
@@ -934,11 +1261,18 @@ export function useChatStream({
           const kept = c.messages.slice(0, msgIndex + 1).map((m, i) =>
             i === msgIndex ? { ...m, content: nextContent, timestamp: nowTime } : m
           );
-          return { ...c, messages: [...kept, placeholderAiMsg], updatedAt: nowTime, group: 'Today' };
+          return {
+            ...c,
+            messages: [...kept, placeholderAiMsg],
+            updatedAt: nowTime,
+            updatedAtIso: editNowIso,
+            group: 'Today',
+          };
         })
       );
 
       setIsGenerating(true);
+      setStreamStatus('submitted');
       setStreamingConvId(convId);
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -1055,7 +1389,28 @@ export function useChatStream({
                 )
               );
             },
+            onConversation: () => {
+              setStreamStatus('streaming');
+            },
+            onStatus: ({ stage, message }) => {
+              setStreamStatus('streaming');
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? { ...m, statusLabel: stage === 'web_search_done' ? null : (message || m.statusLabel) }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
             onDelta: ({ content, reasoning }) => {
+              setStreamStatus('streaming');
               if (content) rawContent += content;
               if (reasoning) streamReasoning += reasoning;
               const parsed = splitThinkingTags(rawContent);
@@ -1068,7 +1423,7 @@ export function useChatStream({
                         ...c,
                         messages: c.messages.map((m) =>
                           m.id === assistantMsgId
-                            ? { ...m, content: parsed.content, reasoning: combinedReasoning }
+                            ? { ...m, content: parsed.content, reasoning: combinedReasoning, statusLabel: null }
                             : m
                         ),
                       }
@@ -1122,6 +1477,7 @@ export function useChatStream({
         }
       } finally {
         setIsGenerating(false);
+        setStreamStatus('idle');
         setStreamingConvId(null);
         setPendingApproval(null);
         abortControllerRef.current = null;
@@ -1162,15 +1518,261 @@ export function useChatStream({
     [activeConversation, isGenerating, setConversations, showToast]
   );
 
+  const handleContinueMessage = useCallback(
+    async (targetMsg: UIMessage) => {
+      if (!activeConversation || isGenerating) return;
+      const convId = activeConversation.id;
+      const targetUiId = targetMsg.id;
+      const baseContent = targetMsg.content || '';
+      const nowIso = new Date().toISOString();
+      const nowTime = formatTime(nowIso);
+
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                updatedAt: nowTime,
+                updatedAtIso: nowIso,
+                group: 'Today',
+                messages: c.messages.map((m) =>
+                  m.id === targetUiId
+                    ? {
+                        ...m,
+                        incomplete: false,
+                        incompleteReason: null,
+                        resumeAvailable: false,
+                        statusLabel: 'Continuing response…',
+                      }
+                    : m
+                ),
+              }
+            : c
+        )
+      );
+
+      setIsGenerating(true);
+      setStreamStatus('streaming');
+      setStreamingConvId(convId);
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      let appended = '';
+
+      try {
+        await streamContinueMessage(
+          {
+            conversation_id: convId,
+            message_id: targetMsg.dbId ?? null,
+            model: selectedModelId,
+            assistant: selectedAssistant || activeConversation.assistant || 'auto',
+          },
+          {
+            onStatus: ({ message }) => {
+              if (!message) return;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId ? { ...m, statusLabel: message } : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onModelSwitch: ({ message }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? {
+                                ...m,
+                                modelSwitched: true,
+                                modelSwitchMessage: message || 'Switched model to continue',
+                                statusLabel: message || 'Switching model to continue…',
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onDelta: ({ content }) => {
+              if (!content) return;
+              appended += content;
+              const combined = baseContent + appended;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? { ...m, content: combined, statusLabel: null }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onPartialSaved: ({ incomplete, incomplete_reason, resume_available }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? {
+                                ...m,
+                                statusLabel: null,
+                                incomplete: Boolean(incomplete),
+                                incompleteReason: incomplete_reason ?? 'rate_limit',
+                                resumeAvailable: Boolean(resume_available ?? incomplete),
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onDone: ({ routed_via, incomplete, incomplete_reason, resume_available }) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? {
+                                ...m,
+                                routedVia: routed_via ?? m.routedVia,
+                                statusLabel: null,
+                                incomplete: Boolean(incomplete),
+                                incompleteReason: incomplete_reason ?? null,
+                                resumeAvailable: Boolean(resume_available ?? incomplete),
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onError: () => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? {
+                                ...m,
+                                statusLabel: null,
+                                incomplete: true,
+                                incompleteReason: 'rate_limit',
+                                resumeAvailable: true,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+          },
+          controller.signal
+        );
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === convId
+                ? {
+                    ...c,
+                    messages: c.messages.map((m) =>
+                      m.id === targetUiId
+                        ? {
+                            ...m,
+                            statusLabel: null,
+                            incomplete: true,
+                            incompleteReason: 'provider_error',
+                            resumeAvailable: true,
+                          }
+                        : m
+                    ),
+                  }
+                : c
+            )
+          );
+        }
+      } finally {
+        setIsGenerating(false);
+        setStreamStatus('idle');
+        setStreamingConvId(null);
+        abortControllerRef.current = null;
+      }
+    },
+    [activeConversation, isGenerating, selectedAssistant, selectedModelId, setConversations]
+  );
+
   const handleResumeStream = useCallback(
     async (convId: string) => {
       if (!convId || convId.startsWith('temp-') || isGenerating) return;
+
+      // Hydrate any pending approval for this conversation on load/reattach
+      fetchConversationPendingApprovals(convId)
+        .then((approvals) => {
+          if (approvals.length > 0) {
+            setPendingApproval(approvals[0]);
+          }
+        })
+        .catch(() => {});
+
       const controller = new AbortController();
       abortControllerRef.current = controller;
       const assistantMsgId = `a-resume-${Date.now()}`;
       let attached = false;
       let rawContent = '';
       let streamReasoning = '';
+
+      // Immediately enter generating state and place an in-flight assistant placeholder
+      // BEFORE waiting for the first SSE event so Ctrl+R never hides Thinking… or the Stop button.
+      setIsGenerating(true);
+      setStreamStatus('submitted');
+      setStreamingConvId(convId);
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (c.id !== convId) return c;
+          const last = c.messages[c.messages.length - 1];
+          if (last?.id === assistantMsgId) return c;
+          if (last?.role === 'assistant' && !last.content && !last.dbId) return c;
+          return {
+            ...c,
+            messages: [
+              ...c.messages,
+              {
+                id: assistantMsgId,
+                role: 'assistant',
+                model: 'OpenSolen',
+                content: '',
+                reasoning: null,
+                timestamp: formatTime(),
+                feedback: null,
+              },
+            ],
+          };
+        })
+      );
 
       try {
         const ensureAssistantBubble = () => {
@@ -1206,6 +1808,140 @@ export function useChatStream({
         const didAttach = await resumeChatStream(
           convId,
           {
+            onStatus: ({ stage, message, auto_web_search }) => {
+              ensureAssistantBubble();
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                statusLabel:
+                                  stage === 'web_search_done' ? null : (message || m.statusLabel),
+                                autoWebSearched:
+                                  stage === 'web_search_done' || auto_web_search
+                                    ? true
+                                    : m.autoWebSearched,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onModelSwitch: ({ message }) => {
+              ensureAssistantBubble();
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                modelSwitched: true,
+                                modelSwitchMessage: message || 'Switched model to continue',
+                                statusLabel: message || 'Switching model to continue…',
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onToolApprovalRequired: (approval) => {
+              ensureAssistantBubble();
+              setPendingApproval(approval);
+            },
+            onToolStart: ({ id, name, arguments: args, args_preview }) => {
+              ensureAssistantBubble();
+              setPendingApproval((prev) => (prev?.tool_call_id === id ? null : prev));
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                toolActivities: [
+                                  ...(m.toolActivities || []),
+                                  {
+                                    id,
+                                    name,
+                                    arguments: args,
+                                    argsPreview: args_preview,
+                                    status: 'running',
+                                  },
+                                ],
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onToolResult: ({ id, name, summary, ok, result_preview, error_message, denied, images }) => {
+              ensureAssistantBubble();
+              const nextStatus: ToolActivityItem['status'] = ok
+                ? 'done'
+                : denied
+                ? 'denied'
+                : 'error';
+              setPendingApproval((prev) => (prev?.tool_call_id === id ? null : prev));
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) => {
+                          if (m.id !== assistantMsgId) return m;
+                          const existing = m.toolActivities || [];
+                          const hasItem = existing.some((t) => t.id === id);
+                          const nextActivities: ToolActivityItem[] = hasItem
+                            ? existing.map((t) =>
+                                t.id === id
+                                  ? {
+                                      ...t,
+                                      name,
+                                      summary,
+                                      resultPreview: result_preview ?? t.resultPreview,
+                                      errorMessage: error_message ?? t.errorMessage,
+                                      status: nextStatus,
+                                    }
+                                  : t
+                              )
+                            : [
+                                ...existing,
+                                {
+                                  id,
+                                  name,
+                                  arguments: {},
+                                  summary,
+                                  resultPreview: result_preview,
+                                  errorMessage: error_message,
+                                  status: nextStatus,
+                                },
+                              ];
+                          return {
+                            ...m,
+                            toolActivities: nextActivities,
+                            images: mergeImages(m.images, images),
+                          };
+                        }),
+                      }
+                    : c
+                )
+              );
+            },
             onDelta: ({ content, reasoning }) => {
               ensureAssistantBubble();
               if (content) rawContent += content;
@@ -1220,7 +1956,12 @@ export function useChatStream({
                         ...c,
                         messages: c.messages.map((m) =>
                           m.id === assistantMsgId
-                            ? { ...m, content: parsed.content, reasoning: combinedReasoning }
+                            ? {
+                                ...m,
+                                content: parsed.content,
+                                reasoning: combinedReasoning,
+                                statusLabel: null,
+                              }
                             : m
                         ),
                       }
@@ -1254,10 +1995,115 @@ export function useChatStream({
             },
             onTitle: ({ conversation_id, title }) => {
               setConversations((prev) =>
-                prev.map((c) => (c.id === conversation_id ? { ...c, title } : c))
+                prev.map((c) =>
+                  c.id === conversation_id
+                    ? { ...c, title: mergeConversationTitle(c.title, title) }
+                    : c
+                )
               );
             },
-            onDone: ({ message_id, routed_via, mode, auto_mode }) => {
+            onPartialSaved: ({ message_id, incomplete, incomplete_reason, resume_available }) => {
+              ensureAssistantBubble();
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                dbId: message_id ?? m.dbId,
+                                statusLabel: null,
+                                incomplete: Boolean(incomplete),
+                                incompleteReason: incomplete_reason ?? 'rate_limit',
+                                resumeAvailable: Boolean(resume_available ?? incomplete),
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onSources: ({ sources, web_sources }) => {
+              ensureAssistantBubble();
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                sources: sources && sources.length > 0 ? sources : m.sources,
+                                webSources:
+                                  web_sources && web_sources.length > 0
+                                    ? web_sources
+                                    : m.webSources,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onResearchProgress: (progress) => {
+              ensureAssistantBubble();
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? { ...m, researchProgress: progress, isDeepResearch: true }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onResearchReport: (report) => {
+              ensureAssistantBubble();
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                researchReport: report,
+                                webSources: report.used_sources || m.webSources,
+                                content: report.summary || m.content,
+                                statusLabel: null,
+                                isDeepResearch: true,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              onResearchReportReady?.(report);
+            },
+            onBrowserState: (browserState) => {
+              onBrowserState?.(browserState);
+            },
+            onDone: ({
+              message_id,
+              routed_via,
+              mode,
+              auto_mode,
+              incomplete,
+              incomplete_reason,
+              resume_available,
+            }) => {
               if (!attached) return;
               setConversations((prev) =>
                 prev.map((c) =>
@@ -1272,6 +2118,10 @@ export function useChatStream({
                                 routedVia: routed_via ?? m.routedVia,
                                 mode: mode ?? m.mode,
                                 autoMode: auto_mode !== undefined ? auto_mode : m.autoMode,
+                                statusLabel: null,
+                                incomplete: Boolean(incomplete),
+                                incompleteReason: incomplete_reason ?? null,
+                                resumeAvailable: Boolean(resume_available ?? incomplete),
                               }
                             : m
                         ),
@@ -1283,32 +2133,181 @@ export function useChatStream({
           },
           controller.signal
         );
-        if (didAttach && attached) {
-          fetchConversation(convId)
-            .then((detail) => {
-              if (!detail || !Array.isArray(detail.messages)) return;
-              setConversations((prev) =>
-                prev.map((c) =>
-                  c.id === convId
-                    ? { ...c, messages: mapBackendMessages(detail.messages), loaded: true }
-                    : c
-                )
-              );
-            })
-            .catch(() => {});
+        if (!didAttach) {
+          // Stream finished just before we attached — remove empty placeholder and refresh DB
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === convId
+                ? { ...c, messages: c.messages.filter((m) => m.id !== assistantMsgId) }
+                : c
+            )
+          );
         }
+        fetchConversation(convId)
+          .then((detail) => {
+            if (!detail || !Array.isArray(detail.messages)) return;
+            setConversations((prev) =>
+              prev.map((c) =>
+                c.id === convId
+                  ? { ...c, messages: mapBackendMessages(detail.messages), loaded: true }
+                  : c
+              )
+            );
+          })
+          .catch(() => {});
       } catch {
         // Ignore aborted or 404 resume attempts
-      } finally {
-        if (attached) {
-          setIsGenerating(false);
-          setStreamStatus('idle');
-          setStreamingConvId(null);
+        if (!attached) {
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === convId
+                ? { ...c, messages: c.messages.filter((m) => m.id !== assistantMsgId) }
+                : c
+            )
+          );
         }
+      } finally {
+        setIsGenerating(false);
+        setStreamStatus('idle');
+        setStreamingConvId(null);
         abortControllerRef.current = null;
       }
     },
-    [isGenerating, setConversations, setMemoryStatus]
+    [isGenerating, onResearchReportReady, setConversations, setMemoryStatus]
+  );
+
+  const handleStartResearchPlan = useCallback(
+    async (payload: {
+      planId: string;
+      messageId?: number;
+      steps: ResearchPlanStep[];
+      additionalInstructions: string;
+      depthTier: 'focused' | 'comprehensive' | 'exhaustive';
+    }) => {
+      if (!activeConversation || isGenerating) return;
+      const convId = activeConversation.id;
+      const targetMsg = activeConversation.messages.find(
+        (m) =>
+          (payload.messageId != null && m.dbId === payload.messageId) ||
+          m.researchPlan?.plan_id === payload.planId
+      );
+      const targetUiId = targetMsg?.id;
+
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === targetUiId
+                    ? {
+                        ...m,
+                        researchPlan: m.researchPlan
+                          ? { ...m.researchPlan, steps: payload.steps, status: 'running' }
+                          : m.researchPlan,
+                        researchProgress: {
+                          stage: 'searching',
+                          message: 'Starting adaptive multi-wave research…',
+                          queries: [],
+                          sources: [],
+                          source_count: 0,
+                        },
+                      }
+                    : m
+                ),
+              }
+            : c
+        )
+      );
+
+      setIsGenerating(true);
+      setStreamStatus('streaming');
+      setStreamingConvId(convId);
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      try {
+        await streamExecuteResearchPlan(
+          {
+            conversation_id: convId,
+            plan_id: payload.planId,
+            message_id: payload.messageId ?? targetMsg?.dbId ?? null,
+            steps: payload.steps,
+            additional_instructions: payload.additionalInstructions || undefined,
+            depth_tier: payload.depthTier,
+            model: selectedModelId,
+            escalate,
+          },
+          {
+            onResearchProgress: (progress) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId ? { ...m, researchProgress: progress } : m
+                        ),
+                      }
+                    : c
+                )
+              );
+            },
+            onResearchReport: (report) => {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === convId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === targetUiId
+                            ? {
+                                ...m,
+                                researchReport: report,
+                                researchPlan: m.researchPlan
+                                  ? { ...m.researchPlan, status: 'completed' }
+                                  : m.researchPlan,
+                                webSources: report.used_sources || m.webSources,
+                                content: report.summary || m.content,
+                                statusLabel: null,
+                                isDeepResearch: true,
+                              }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              onResearchReportReady?.(report);
+            },
+            onError: (errMsg) => {
+              showToast(`Deep Research failed: ${errMsg}`);
+            },
+          },
+          controller.signal
+        );
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          showToast(
+            err instanceof Error ? err.message : 'Deep Research execution failed'
+          );
+        }
+      } finally {
+        setIsGenerating(false);
+        setStreamStatus('idle');
+        setStreamingConvId(null);
+        abortControllerRef.current = null;
+      }
+    },
+    [
+      activeConversation,
+      escalate,
+      isGenerating,
+      onResearchReportReady,
+      selectedModelId,
+      setConversations,
+      showToast,
+    ]
   );
 
   return {
@@ -1327,6 +2326,8 @@ export function useChatStream({
     handleSendMessage,
     handleRegenerate,
     handleSubmitEditMessage,
+    handleContinueMessage,
     handleResumeStream,
+    handleStartResearchPlan,
   };
 }

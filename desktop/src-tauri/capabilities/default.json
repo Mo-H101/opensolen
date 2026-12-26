@@ -20,10 +20,21 @@
     "allow-get-desktop-bootstrap",
     "allow-get-startup-status",
     "allow-retry-services",
+    "allow-restart-services",
     "allow-open-logs-folder",
     "allow-set-window-theme",
     "allow-set-desktop-active-work",
     "allow-export-pdf-from-html",
-    "allow-get-update-capabilities"
+    "allow-get-update-capabilities",
+    "allow-open-external-url",
+    "allow-open-exported-file",
+    "allow-pick-workspace-folder",
+    "allow-open-embedded-browser",
+    "allow-set-embedded-browser-bounds",
+    "allow-set-embedded-browser-visible",
+    "allow-embedded-browser-navigate",
+    "allow-embedded-browser-nav-action",
+    "allow-close-embedded-browser",
+    "allow-get-embedded-browser-cdp-info"
   ]
 }

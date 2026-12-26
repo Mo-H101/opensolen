@@ -16,3 +16,7 @@ paths = [
 regexes = [
   '''freellmapi-replace-me''',
 ]
+
+[[allowlists]]
+description = "Allow documentation prose in README.md (false-positive generic-api-key on EchoLeak)"
+paths = ['''^README\.md$''']

@@ -271,6 +271,13 @@ async def generate_title(
         "max_tokens": 40,
     }
 
+    if freellmapi_client.is_under_rate_pressure():
+        return _fallback_title(
+            message,
+            assistant_reply=assistant_reply,
+            attached_filenames=attached_filenames,
+        )
+
     try:
         data, _ = await freellmapi_client.achat_messages(payload)
         raw = (

@@ -508,12 +508,15 @@ def _run_cli_server() -> None:
         help="Read ephemeral JSON IPC secrets from stdin before binding.",
     )
     args = parser.parse_args()
-    settings.opensolen_host = str(args.host or "127.0.0.1").strip() or "127.0.0.1"
+    resolved_bind_host = str(args.host or "127.0.0.1").strip() or "127.0.0.1"
+    settings.opensolen_host = resolved_bind_host
+    os.environ["OPENSOLEN_BIND_HOST"] = resolved_bind_host
+    ipc_state.set_bound_host(resolved_bind_host)
 
     if args.ipc_stdin:
         ingest_ipc_from_stdin()
 
-    sock, bound_port = bind_exclusive_socket(args.host, args.port)
+    sock, bound_port = bind_exclusive_socket(resolved_bind_host, args.port)
 
     class _ReadyReportingServer(uvicorn.Server):
         async def startup(self, sockets=None):

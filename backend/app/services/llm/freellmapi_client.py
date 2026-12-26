@@ -53,6 +53,124 @@ async def _stream_error_text_async(response: httpx.Response) -> str:
     return response.text
 
 
+_VIRTUAL_ALIAS_MODELS: frozenset[str] = frozenset(
+    {
+        "fusion",
+        "claude-opus-4-5",
+        "claude-sonnet-4-5",
+        "claude-haiku-4-5",
+        "claude-opus-4-1",
+        "claude-sonnet-4-0",
+        "claude-3-7-sonnet",
+        "claude-3-5-sonnet",
+        "claude-3-5-haiku",
+    }
+)
+
+_PROVIDER_PREFIX_ALIASES: dict[str, str] = {
+    "gemini": "google",
+    "google-ai": "google",
+    "google_ai": "google",
+}
+
+_GROQ_PREFERRED_ORDER: tuple[str, ...] = (
+    "groq/llama-3.3-70b-versatile",
+    "groq/qwen/qwen3-32b",
+    "groq/meta-llama/llama-4-scout-17b-16e-instruct",
+    "groq/llama-3.1-8b-instant",
+)
+
+MAX_FALLBACK_CANDIDATES = 6
+
+
+def extract_model_platform(model_id: str) -> Optional[str]:
+    """Return normalized provider platform prefix (e.g. 'groq/...' -> 'groq'), or None."""
+    raw = str(model_id or "").strip()
+    if not raw or raw.lower() == "auto" or "/" not in raw:
+        return None
+    prefix = raw.split("/", 1)[0].strip().lower()
+    if not prefix:
+        return None
+    return _PROVIDER_PREFIX_ALIASES.get(prefix, prefix)
+
+
+def is_virtual_alias_model(model_id: str) -> bool:
+    """Return True for router virtual aliases (`fusion`, `claude-*`, `auto:*`) not backed by a single model."""
+    low = str(model_id or "").strip().lower()
+    if not low:
+        return True
+    if low in _VIRTUAL_ALIAS_MODELS:
+        return True
+    if low.startswith("auto:") or low.startswith("claude-"):
+        return True
+    return False
+
+
+def filter_configured_candidates(
+    candidates: list[str],
+    *,
+    active_platforms: Optional[set[str]] = None,
+    max_concrete: int = MAX_FALLBACK_CANDIDATES,
+    include_auto_fallback: bool = True,
+) -> list[str]:
+    """
+    Filter and cap model fallback candidates strictly to configured providers:
+    - Never includes models from unconfigured providers when `active_platforms` is known.
+    - Strips router virtual aliases (`fusion`, `claude-opus-4-5`, etc.) from fallback pools.
+    - Prefers high-TPM, tool-capable models first (e.g. Groq Llama 3.3 70B / Qwen3 32B / Llama 3.1 8B).
+    - Caps distinct concrete candidates to `max_concrete` (default 6) to prevent 270-call storms.
+    """
+    platforms = active_platforms
+    if platforms is None:
+        try:
+            from app.services.llm.router_key_sync import get_router_active_platforms
+
+            info = get_router_active_platforms()
+            if info.get("available") and info.get("platforms"):
+                platforms = {
+                    _PROVIDER_PREFIX_ALIASES.get(str(p).strip().lower(), str(p).strip().lower())
+                    for p in info["platforms"]
+                    if str(p).strip()
+                }
+        except Exception:
+            platforms = None
+
+    normalized_platforms = (
+        {_PROVIDER_PREFIX_ALIASES.get(p.strip().lower(), p.strip().lower()) for p in platforms if p.strip()}
+        if platforms
+        else None
+    )
+
+    concrete: list[str] = []
+    has_auto = False
+    for raw in candidates:
+        cand = str(raw or "").strip()
+        if not cand:
+            continue
+        if cand.lower() == "auto":
+            has_auto = True
+            continue
+        if is_virtual_alias_model(cand):
+            continue
+        plat = extract_model_platform(cand)
+        # Always allow direct local endpoints (lmstudio/*, ollama/*)
+        if plat not in ("lmstudio", "ollama") and normalized_platforms is not None:
+            if plat is None or plat not in normalized_platforms:
+                continue
+        if cand not in concrete:
+            concrete.append(cand)
+
+    # Prioritize proven high-TPM tool-capable Groq models ahead of lower-TPM/compound ones
+    if normalized_platforms == {"groq"} or (concrete and all(extract_model_platform(m) == "groq" for m in concrete)):
+        preferred_rank = {m: idx for idx, m in enumerate(_GROQ_PREFERRED_ORDER)}
+        concrete.sort(key=lambda m: (0 if m in preferred_rank else 1, preferred_rank.get(m, 999)))
+
+    capped = concrete[: max(1, int(max_concrete))] if concrete else []
+    if (include_auto_fallback and (has_auto or not capped)) and "auto" not in capped:
+        capped.append("auto")
+    return capped or ["auto"]
+
+
 class FreeLLMAPIClient:
     """Pooled async HTTP client for FreeLLMAPI's OpenAI-compatible API."""
 
@@ -65,6 +183,22 @@ class FreeLLMAPIClient:
         self._discovered_router_key: str = ""
         self._discovered_router_key_db_path: str = ""
         self._first_token_timeout_seconds: float = 20.0
+        self._rate_pressure_until: float = 0.0
+
+    def mark_rate_pressure(self, seconds: float = 30.0) -> None:
+        """Record transient provider rate pressure so background tasks defer gracefully."""
+        self._rate_pressure_until = max(
+            self._rate_pressure_until,
+            time.monotonic() + max(1.0, float(seconds)),
+        )
+
+    def is_under_rate_pressure(self) -> bool:
+        """Return True when the primary provider recently returned a 429 / cooldown."""
+        return time.monotonic() < self._rate_pressure_until
+
+    def reset_rate_pressure(self) -> None:
+        """Clear transient rate-pressure state (used in tests)."""
+        self._rate_pressure_until = 0.0
 
     def get_cached_model_ids(self) -> list[str]:
         """Return cached live model IDs if fresh (within 5-min TTL), else empty list."""
@@ -76,7 +210,11 @@ class FreeLLMAPIClient:
 
     def set_cached_model_ids(self, model_ids: list[str]) -> None:
         """Populate the live model catalog cache with normalized model IDs."""
-        cleaned = [str(m).strip() for m in model_ids if str(m).strip()]
+        cleaned = [
+            str(m).strip()
+            for m in model_ids
+            if str(m).strip() and not is_virtual_alias_model(str(m))
+        ]
         self._catalog_ids = list(dict.fromkeys(cleaned))
         self._catalog_fetched_at = time.monotonic() if self._catalog_ids else 0.0
 
@@ -235,7 +373,7 @@ class FreeLLMAPIClient:
     @staticmethod
     def _is_stale_model_error(status_code: int, body: str) -> bool:
         lower = (body or "").lower()
-        return status_code in (400, 404, 502, 503) and any(
+        return status_code in (400, 404) and any(
             marker in lower
             for marker in (
                 "model not found",
@@ -243,7 +381,6 @@ class FreeLLMAPIClient:
                 "catalog entry looks stale",
                 "model_not_found",
                 "does not exist",
-                "no healthy provider for model",
             )
         )
 
@@ -308,20 +445,23 @@ class FreeLLMAPIClient:
         except httpx.HTTPError as exc:
             return False, str(exc)
 
-    async def alist_models(self) -> list[dict[str, Any]]:
-        """Fetch available models from FreeLLMAPI GET /v1/models."""
+    async def alist_models(self, *, only_available: bool = True) -> list[dict[str, Any]]:
+        """Fetch available models from FreeLLMAPI GET /v1/models?available=true."""
         url = f"{settings.normalized_freellmapi_base_url}/models"
+        req_params = {"available": "true"} if only_available else None
         try:
             client = await self._get_client()
             response = await client.get(
                 url,
                 headers=self._headers(include_content_type=False),
+                params=req_params,
                 timeout=15.0,
             )
             if response.status_code == 401 and self._read_local_router_unified_key(force_refresh=True):
                 response = await client.get(
                     url,
                     headers=self._headers(include_content_type=False),
+                    params=req_params,
                     timeout=15.0,
                 )
         except httpx.TimeoutException as exc:
@@ -340,6 +480,12 @@ class FreeLLMAPIClient:
         models: list[dict[str, Any]] = []
         for item in raw_models:
             if isinstance(item, dict) and item.get("id"):
+                if only_available:
+                    if item.get("available") is False:
+                        continue
+                    exec_status = str(item.get("execution_status") or item.get("executionStatus") or "").strip().lower()
+                    if exec_status == "needskey":
+                        continue
                 models.append(
                     {
                         "id": str(item["id"]),
@@ -458,6 +604,8 @@ class FreeLLMAPIClient:
             raise FreeLLMAPIHTTPError(0, str(exc)) from exc
 
         if response.status_code >= 400:
+            if self._is_rate_limit_or_cooldown_error(response.status_code, response.text):
+                self.mark_rate_pressure()
             raise FreeLLMAPIHTTPError(
                 response.status_code,
                 self._safe_error(response.status_code, response.text),
@@ -539,6 +687,8 @@ class FreeLLMAPIClient:
                             request_payload = {**request_payload, "model": "auto"}
                             retry_after_sync = True
                         if not retry_after_sync:
+                            if self._is_rate_limit_or_cooldown_error(response.status_code, err_body):
+                                self.mark_rate_pressure()
                             raise FreeLLMAPIHTTPError(
                                 response.status_code,
                                 self._safe_error(response.status_code, err_body),

@@ -355,10 +355,19 @@ pub fn parse_runtime_bind_host(raw_json: &str) -> &'static str {
     }
 }
 
-/// Resolves the OpenSolen app data directory matching backend `config.py` precedence.
-fn resolve_app_data_dir_for_root(root: &Path) -> PathBuf {
-    let env_key = format!("{}_DATA_DIR", brand::brand().env_prefix);
-    if let Ok(explicit) = std::env::var(&env_key) {
+/// Pure, thread-safe resolver for the canonical OpenSolen app data directory matching
+/// backend `config.py` precedence:
+/// 1. Explicit `<ENV_PREFIX>_DATA_DIR` (e.g. `OPENSOLEN_DATA_DIR`)
+/// 2. Portable mode (`.portable` marker or `portable-data/` dir)
+/// 3. Packaged/Installed mode (`runtime/python/python.exe` present) -> `%LOCALAPPDATA%\OpenSolen`
+/// 4. Source-repo Dev mode (`backend/app/main.py` present) -> `<root>/data`
+/// 5. Fallback -> `<root>/data`
+pub fn resolve_app_data_dir_with_env(
+    root: &Path,
+    explicit_data_dir: Option<&str>,
+    local_app_data: Option<&str>,
+) -> PathBuf {
+    if let Some(explicit) = explicit_data_dir {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
@@ -368,40 +377,73 @@ fn resolve_app_data_dir_for_root(root: &Path) -> PathBuf {
     if root.join(".portable").exists() || root.join("portable-data").is_dir() {
         return root.join("portable-data");
     }
-    if root.join("backend").join("app").join("main.py").is_file() {
-        return root.join("data");
-    }
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let trimmed = local_app_data.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join(&brand::brand().app_data_dir_name);
-        }
-    }
-    root.join("data")
-}
-
-/// Reads the saved remote-access bind host from `runtime-bind.json` (defaulting to `127.0.0.1`).
-pub fn read_saved_bind_host(root: &Path) -> &'static str {
-    let direct_data = root.join("data").join(RUNTIME_BIND_FILENAME);
-    if let Ok(raw) = fs::read_to_string(&direct_data) {
-        return parse_runtime_bind_host(&raw);
-    }
-    let portable_data = root.join("portable-data").join(RUNTIME_BIND_FILENAME);
-    if let Ok(raw) = fs::read_to_string(&portable_data) {
-        return parse_runtime_bind_host(&raw);
-    }
     let is_packaged_root = root
         .join("runtime")
         .join("python")
         .join("python.exe")
         .is_file();
     if is_packaged_root {
-        let app_data_bind = resolve_app_data_dir_for_root(root).join(RUNTIME_BIND_FILENAME);
-        if let Ok(raw) = fs::read_to_string(&app_data_bind) {
-            return parse_runtime_bind_host(&raw);
+        if let Some(lad) = local_app_data {
+            let trimmed = lad.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(&brand::brand().app_data_dir_name);
+            }
+        }
+        return root.join("data");
+    }
+    if root.join("backend").join("app").join("main.py").is_file() {
+        return root.join("data");
+    }
+    root.join("data")
+}
+
+/// Resolves the canonical OpenSolen app data directory using process environment variables.
+pub fn resolve_app_data_dir_for_root(root: &Path) -> PathBuf {
+    let env_key = format!("{}_DATA_DIR", brand::brand().env_prefix);
+    let explicit = std::env::var(&env_key).ok();
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    resolve_app_data_dir_with_env(root, explicit.as_deref(), local_app_data.as_deref())
+}
+
+/// Pure, thread-safe resolver for the saved remote-access bind host and checked `runtime-bind.json` path.
+pub fn resolve_saved_bind_host_with_env(
+    root: &Path,
+    explicit_data_dir: Option<&str>,
+    local_app_data: Option<&str>,
+) -> (&'static str, PathBuf) {
+    let canonical_path =
+        resolve_app_data_dir_with_env(root, explicit_data_dir, local_app_data)
+            .join(RUNTIME_BIND_FILENAME);
+    if let Ok(raw) = fs::read_to_string(&canonical_path) {
+        return (parse_runtime_bind_host(&raw), canonical_path);
+    }
+    let direct_data = root.join("data").join(RUNTIME_BIND_FILENAME);
+    if direct_data != canonical_path {
+        if let Ok(raw) = fs::read_to_string(&direct_data) {
+            return (parse_runtime_bind_host(&raw), direct_data);
         }
     }
-    "127.0.0.1"
+    let portable_data = root.join("portable-data").join(RUNTIME_BIND_FILENAME);
+    if portable_data != canonical_path {
+        if let Ok(raw) = fs::read_to_string(&portable_data) {
+            return (parse_runtime_bind_host(&raw), portable_data);
+        }
+    }
+    ("127.0.0.1", canonical_path)
+}
+
+/// Resolves the saved remote-access bind host and the exact `runtime-bind.json` path checked.
+pub fn resolve_saved_bind_host(root: &Path) -> (&'static str, PathBuf) {
+    let env_key = format!("{}_DATA_DIR", brand::brand().env_prefix);
+    let explicit = std::env::var(&env_key).ok();
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    resolve_saved_bind_host_with_env(root, explicit.as_deref(), local_app_data.as_deref())
+}
+
+/// Reads the saved remote-access bind host from `runtime-bind.json` (defaulting to `127.0.0.1`).
+#[allow(dead_code)]
+pub fn read_saved_bind_host(root: &Path) -> &'static str {
+    resolve_saved_bind_host(root).0
 }
 
 fn prepend_dir_to_path_value(dir: &Path, existing: Option<&str>) -> String {
@@ -601,10 +643,12 @@ pub fn build_service_specs_with_tokens(
                 ),
             )
         };
-    let bind_host = read_saved_bind_host(root);
+    let canonical_data_dir = resolve_app_data_dir_for_root(root);
+    let (bind_host, _bind_host_path) = resolve_saved_bind_host(root);
     let mut backend_env = vec![
         ("OPENSOLEN_SERVE_FRONTEND".to_string(), "true".to_string()),
         ("OPENSOLEN_IPC_STDIN".to_string(), "1".to_string()),
+        ("OPENSOLEN_DATA_DIR".to_string(), canonical_data_dir.to_string_lossy().into_owned()),
         ("OPENSOLEN_BIND_HOST".to_string(), bind_host.to_string()),
         ("OPENSOLEN_HOST".to_string(), bind_host.to_string()),
         ("FREEAPI_DB_PATH".to_string(), router_db_path_str),
@@ -1307,6 +1351,16 @@ impl ServiceSupervisor {
             }
         }
         let (ipc_token, router_token) = self.rotate_ephemeral_tokens();
+        let canonical_data_dir = resolve_app_data_dir_for_root(&root);
+        let (resolved_bind_host, resolved_bind_path) = resolve_saved_bind_host(&root);
+        append_desktop_log(
+            &root,
+            &format!(
+                "Resolved backend bind_host={resolved_bind_host} from {} (OPENSOLEN_DATA_DIR={})",
+                resolved_bind_path.display(),
+                canonical_data_dir.display()
+            ),
+        );
 
         build_service_specs_with_tokens(&root, Some(&router_token), Some(&ipc_token))
     }

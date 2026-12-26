@@ -564,13 +564,16 @@ async def _stream_with_fallback(
     candidates: list[str],
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """
-    Stream from FreeLLMAPI across an ordered candidate model list.
+    Stream from FreeLLMAPI across a bounded, configured-provider candidate model list.
     If a preferred model fails (FreeLLMAPIError or an initial error chunk)
     before emitting any delta/tool_calls, automatically fall back to the next
     candidate in the list (typically ending with 'auto').
     Yields `(active_model, chunk)` pairs.
     """
-    ordered = [c for c in candidates if c] or [str(base_payload.get("model") or "auto")]
+    from app.services.llm.freellmapi_client import filter_configured_candidates
+
+    raw_ordered = [c for c in candidates if c] or [str(base_payload.get("model") or "auto")]
+    ordered = filter_configured_candidates(raw_ordered, include_auto_fallback=("auto" in raw_ordered))
     last_exc: Optional[Exception] = None
 
     for idx, candidate in enumerate(ordered):
@@ -621,7 +624,10 @@ async def achat_messages_with_fallback(
     candidates: list[str],
 ) -> tuple[dict[str, Any], Optional[str]]:
     """Non-streaming FreeLLMAPI call with graceful ordered model fallback."""
-    ordered = [c for c in candidates if c] or [str(base_payload.get("model") or "auto")]
+    from app.services.llm.freellmapi_client import filter_configured_candidates
+
+    raw_ordered = [c for c in candidates if c] or [str(base_payload.get("model") or "auto")]
+    ordered = filter_configured_candidates(raw_ordered, include_auto_fallback=("auto" in raw_ordered))
     last_exc: Optional[Exception] = None
     for idx, candidate in enumerate(ordered):
         has_more = idx < len(ordered) - 1
@@ -688,24 +694,29 @@ async def run_agentic_stream(
     up to `settings.mcp_tool_max_rounds` (or `settings.agent_max_rounds` in
     Agent Mode) of MCP and virtual tool execution.
     """
+    from app.services.llm.freellmapi_client import filter_configured_candidates
+
     base_candidates = list(model_candidates) if model_candidates else [model]
     # Enrich candidate pool with live cached router models for mid-stream handoff,
-    # keeping concrete live models BEFORE the generic 'auto' fallback.
-    concrete_candidates: list[str] = []
+    # filtered strictly to configured providers and capped to avoid 270-call storms.
+    raw_pool: list[str] = []
     has_auto = False
     for c in base_candidates:
         if not c:
             continue
         if c == "auto":
             has_auto = True
-        elif c not in concrete_candidates:
-            concrete_candidates.append(c)
+        elif c not in raw_pool:
+            raw_pool.append(c)
     for live_m in freellmapi_client.get_cached_model_ids():
-        if live_m and live_m != "auto" and live_m not in concrete_candidates:
-            concrete_candidates.append(live_m)
-    candidates: list[str] = list(concrete_candidates)
-    if has_auto or not candidates:
-        candidates.append("auto")
+        if live_m and live_m != "auto" and live_m not in raw_pool:
+            raw_pool.append(live_m)
+    if has_auto or not raw_pool:
+        raw_pool.append("auto")
+    candidates: list[str] = filter_configured_candidates(
+        raw_pool,
+        include_auto_fallback=has_auto or not raw_pool,
+    )
     active_model = candidates[0]
     attempted_models: set[str] = set()
     handoff_count = 0
@@ -898,6 +909,8 @@ async def run_agentic_stream(
                 outcome.stopped = True
                 raise
             except FreeLLMAPIError as exc:
+                if not emitted_any_in_attempt:
+                    attempted_models.update(remaining_candidates)
                 stream_err = str(exc)
                 stream_exc = exc
 
@@ -948,11 +961,14 @@ async def run_agentic_stream(
                     finish_reason = None
                     continue
 
-                # 2. Brief backoff retry if zero tokens emitted yet and retries remain
+                # 2. Brief backoff retry if zero tokens emitted yet and retries remain.
+                # When multiple distinct configured models were already tried and all
+                # returned 429/cooldown, cap to 1 short backoff instead of repeating loops.
+                effective_429_retries = 1 if len(candidates) > 1 else max_429_retries
                 if (
                     not emitted_any_in_attempt
                     and not has_partial_progress
-                    and attempt < max_429_retries
+                    and attempt < effective_429_retries
                     and is_rate_limit
                 ):
                     delay = backoff_schedule[min(attempt, len(backoff_schedule) - 1)]
@@ -961,7 +977,7 @@ async def run_agentic_stream(
                         "Transient 429/rate-limit on agent round %d (attempt %d/%d); retrying in %.1fs.",
                         round_idx,
                         attempt,
-                        max_429_retries + 1,
+                        effective_429_retries + 1,
                         delay,
                     )
                     try:

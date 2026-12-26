@@ -384,7 +384,17 @@ def resolve_quick_model(
             effective_available = cached
 
     if effective_available:
-        cleaned = [str(m).strip() for m in effective_available if str(m).strip()]
+        from app.services.llm.freellmapi_client import filter_configured_candidates
+
+        cleaned = [
+            m
+            for m in filter_configured_candidates(
+                [str(x).strip() for x in effective_available if str(x).strip()],
+                max_concrete=20,
+                include_auto_fallback=False,
+            )
+            if m.lower() != "auto"
+        ]
         avail_set = set(cleaned)
 
         preferred_matches = [m for m in QUICK_MODEL_PREFERENCES if m in avail_set]

@@ -1420,20 +1420,21 @@ class PackDownloadManager:
             )
 
         except Exception as exc:
-            # Clean extracted staging dir on failure; keep .part on transient non-security errors
+            # Clean extracted staging dir on failure; wipe entire staging_dir on
+            # integrity/security errors so 1-click Retry starts completely clean.
             if extracted_dir.exists():
                 shutil.rmtree(extracted_dir, ignore_errors=True)
-            if isinstance(exc, (PackSecurityError, PackIntegrityError)) and part_path.exists():
-                try:
-                    part_path.unlink()
-                except OSError:
-                    pass
-            self._update_pack_state(
-                pack_id,
-                status="failed",
-                status_detail=None,
-                error=str(exc),
-            )
+            reset_progress = isinstance(exc, (PackSecurityError, PackIntegrityError))
+            if reset_progress:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            update_kwargs: dict[str, Any] = {
+                "status": "failed",
+                "status_detail": None,
+                "error": str(exc),
+            }
+            if reset_progress:
+                update_kwargs["bytes_downloaded"] = 0
+            self._update_pack_state(pack_id, **update_kwargs)
             raise
 
     async def _run_install_task(self, pack_id: str) -> None:

@@ -3170,12 +3170,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         const tailscaleUrl =
                           (remoteInfo?.tailscale?.serve_active && remoteInfo?.tailscale?.https_url)
                             ? remoteInfo.tailscale.https_url
-                            : remoteInfo?.tailscale?.ip_url || null;
-                        const wifiUrl = remoteInfo?.lan?.url || null;
+                            : remoteInfo?.tailscale?.ip_url || remoteInfo?.tailscale_url || null;
+                        const wifiUrl = remoteInfo?.lan?.url || remoteInfo?.lan_url || null;
                         const activePhoneUrl =
-                          phoneUrlTab === 'tailscale'
-                            ? tailscaleUrl || wifiUrl
-                            : wifiUrl || tailscaleUrl;
+                          phoneUrlTab === 'tailscale' ? tailscaleUrl : wifiUrl;
                         let qrData: ReturnType<typeof generateQrSvgData> | null = null;
                         if (activePhoneUrl) {
                           try {
@@ -3415,10 +3413,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                   </div>
                                 </div>
                               ) : (
-                                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] p-3 text-[11px] text-[var(--text-secondary)]">
+                                <div
+                                  data-testid="remote-access-empty-hint"
+                                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l2)] p-3 text-[11px] text-[var(--text-secondary)]"
+                                >
                                   {loadingRemoteInfo
                                     ? 'Detecting Tailscale and local Wi-Fi addresses…'
-                                    : 'No Tailscale or local Wi-Fi address detected yet. Connect to Wi-Fi or Tailscale and click Refresh.'}
+                                    : phoneUrlTab === 'tailscale'
+                                      ? 'Tailscale not detected on this PC. Install and sign in to Tailscale, then click Refresh — or switch to Same Wi-Fi.'
+                                      : 'No local Wi-Fi address detected on this PC. Connect to Wi-Fi and click Refresh.'}
                                 </div>
                               )}
                             </div>

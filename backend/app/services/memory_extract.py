@@ -181,6 +181,11 @@ async def extract_memory_from_conversation(conversation_id: str) -> dict[str, An
         ],
     }
 
+    if freellmapi_client.is_under_rate_pressure():
+        raise MemoryExtractionError(
+            "Deferred memory extraction while the active provider is under temporary rate pressure."
+        )
+
     try:
         response_json, _routed_via = await freellmapi_client.achat_messages(payload)
     except FreeLLMAPIError as exc:

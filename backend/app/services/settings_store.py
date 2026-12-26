@@ -54,6 +54,19 @@ APP_VERSION = "2.0.0"
 APP_LICENSE = "Apache-2.0"
 
 DUCKDUCKGO_LABEL = "Experimental Keyless Search (unofficial; low-volume personal use)"
+RUNTIME_BIND_FILENAME = "runtime-bind.json"
+VALID_RUNTIME_BIND_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "0.0.0.0"})
+
+
+def write_runtime_bind_host(bind_host: str, *, data_dir: Path | None = None) -> Path:
+    """Atomically persist the validated runtime bind host (`127.0.0.1` or `0.0.0.0`) for Tauri."""
+    cleaned = str(bind_host or "").strip()
+    safe_host = "0.0.0.0" if cleaned == "0.0.0.0" else "127.0.0.1"
+    target_dir = Path(data_dir).resolve() if data_dir is not None else settings.app_data_path
+    target_path = target_dir / RUNTIME_BIND_FILENAME
+    payload = json.dumps({"bind_host": safe_host}, indent=2, sort_keys=True).encode("utf-8")
+    atomic_write_bytes(target_path, payload, apply_dacl=False)
+    return target_path
 
 # Map logical setting secret field names -> canonical DPAPI secrets.vault key names
 SECRET_FIELD_TO_VAULT_KEY: dict[str, str] = {
@@ -196,6 +209,7 @@ def default_settings_payload() -> dict[str, Any]:
             "onboarding_completed": False,
             "skipped_demo": False,
             "onboarding_path": "",
+            "simplify_chat_controls": True,
         },
         "models": {
             "default_model": settings.default_model or "auto",
@@ -618,6 +632,14 @@ class SettingsStore:
                 new_val = (updated.get(sec) or {}).get(key)
                 if old_val != new_val and reason not in restart_reasons:
                     restart_reasons.append(reason)
+
+            privacy_patch = non_secret_patch.get("privacy")
+            if isinstance(privacy_patch, dict) and "remote_access_enabled" in privacy_patch:
+                target_bind_host = (
+                    "0.0.0.0" if bool(updated["privacy"].get("remote_access_enabled")) else "127.0.0.1"
+                )
+                updated["privacy"]["opensolen_host"] = target_bind_host
+                write_runtime_bind_host(target_bind_host, data_dir=self.path.parent)
 
             encoded = json.dumps(updated, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
             atomic_write_bytes(self.path, encoded, apply_dacl=False)

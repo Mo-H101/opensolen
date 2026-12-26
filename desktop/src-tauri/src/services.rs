@@ -332,11 +332,94 @@ pub fn build_node_router_args() -> Vec<String> {
     build_node_router_args_for("server/dist/index.js")
 }
 
-/// Build lean Python launch flags for OpenSolen FastAPI Backend (M5.2 / SPEC_06 §4).
-///
-/// Passes `-s -B` in dev `.venv` mode (preserving `.venv` compatibility) and
-/// `-I -s -B` when launching a packaged embedded Python runtime.
-pub fn build_python_launch_args(is_embedded_runtime: bool, port: u16) -> Vec<String> {
+pub const RUNTIME_BIND_FILENAME: &str = "runtime-bind.json";
+
+/// Strictly validates a saved bind host, allowing ONLY `0.0.0.0` or `127.0.0.1`.
+pub fn sanitize_bind_host(raw: &str) -> &'static str {
+    match raw.trim() {
+        "0.0.0.0" => "0.0.0.0",
+        _ => "127.0.0.1",
+    }
+}
+
+/// Parses `runtime-bind.json` (`{"bind_host": "0.0.0.0"}` or `{"bind_host": "127.0.0.1"}`),
+/// defaulting to `127.0.0.1` on invalid JSON or any untrusted value.
+pub fn parse_runtime_bind_host(raw_json: &str) -> &'static str {
+    let parsed: serde_json::Value = match serde_json::from_str(raw_json) {
+        Ok(v) => v,
+        Err(_) => return "127.0.0.1",
+    };
+    match parsed.get("bind_host").and_then(|v| v.as_str()) {
+        Some(host) => sanitize_bind_host(host),
+        None => "127.0.0.1",
+    }
+}
+
+/// Resolves the OpenSolen app data directory matching backend `config.py` precedence.
+fn resolve_app_data_dir_for_root(root: &Path) -> PathBuf {
+    let env_key = format!("{}_DATA_DIR", brand::brand().env_prefix);
+    if let Ok(explicit) = std::env::var(&env_key) {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return if p.is_absolute() { p } else { root.join(p) };
+        }
+    }
+    if root.join(".portable").exists() || root.join("portable-data").is_dir() {
+        return root.join("portable-data");
+    }
+    if root.join("backend").join("app").join("main.py").is_file() {
+        return root.join("data");
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(&brand::brand().app_data_dir_name);
+        }
+    }
+    root.join("data")
+}
+
+/// Reads the saved remote-access bind host from `runtime-bind.json` (defaulting to `127.0.0.1`).
+pub fn read_saved_bind_host(root: &Path) -> &'static str {
+    let direct_data = root.join("data").join(RUNTIME_BIND_FILENAME);
+    if let Ok(raw) = fs::read_to_string(&direct_data) {
+        return parse_runtime_bind_host(&raw);
+    }
+    let portable_data = root.join("portable-data").join(RUNTIME_BIND_FILENAME);
+    if let Ok(raw) = fs::read_to_string(&portable_data) {
+        return parse_runtime_bind_host(&raw);
+    }
+    let is_packaged_root = root
+        .join("runtime")
+        .join("python")
+        .join("python.exe")
+        .is_file();
+    if is_packaged_root {
+        let app_data_bind = resolve_app_data_dir_for_root(root).join(RUNTIME_BIND_FILENAME);
+        if let Ok(raw) = fs::read_to_string(&app_data_bind) {
+            return parse_runtime_bind_host(&raw);
+        }
+    }
+    "127.0.0.1"
+}
+
+fn prepend_dir_to_path_value(dir: &Path, existing: Option<&str>) -> String {
+    let dir_str = dir.to_string_lossy().into_owned();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    match existing {
+        Some(cur) if !cur.trim().is_empty() => format!("{dir_str}{sep}{cur}"),
+        _ => dir_str,
+    }
+}
+
+/// Build lean Python launch flags for OpenSolen FastAPI Backend targeting a validated bind host.
+pub fn build_python_launch_args_for_host(
+    is_embedded_runtime: bool,
+    bind_host: &str,
+    port: u16,
+) -> Vec<String> {
+    let safe_host = sanitize_bind_host(bind_host);
     let mut args = Vec::with_capacity(10);
     if is_embedded_runtime {
         args.push("-I".to_string());
@@ -347,12 +430,21 @@ pub fn build_python_launch_args(is_embedded_runtime: bool, port: u16) -> Vec<Str
         "-m".to_string(),
         "app.main".to_string(),
         "--host".to_string(),
-        "127.0.0.1".to_string(),
+        safe_host.to_string(),
         "--port".to_string(),
         port.to_string(),
         "--ipc-stdin".to_string(),
     ]);
     args
+}
+
+/// Build lean Python launch flags for OpenSolen FastAPI Backend (M5.2 / SPEC_06 §4).
+///
+/// Passes `-s -B` in dev `.venv` mode (preserving `.venv` compatibility) and
+/// `-I -s -B` when launching a packaged embedded Python runtime.
+#[allow(dead_code)]
+pub fn build_python_launch_args(is_embedded_runtime: bool, port: u16) -> Vec<String> {
+    build_python_launch_args_for_host(is_embedded_runtime, "127.0.0.1", port)
 }
 
 /// Loads or creates a persistent 32-byte (64 lowercase hex chars) AES-256-GCM
@@ -438,7 +530,7 @@ pub fn build_service_specs_with_tokens(
                 ));
             }
             (
-                staged_node_exe,
+                staged_node_exe.clone(),
                 build_node_router_args_for("router.cjs"),
                 staged_router_dir,
                 true,
@@ -509,11 +601,27 @@ pub fn build_service_specs_with_tokens(
                 ),
             )
         };
+    let bind_host = read_saved_bind_host(root);
     let mut backend_env = vec![
         ("OPENSOLEN_SERVE_FRONTEND".to_string(), "true".to_string()),
         ("OPENSOLEN_IPC_STDIN".to_string(), "1".to_string()),
+        ("OPENSOLEN_BIND_HOST".to_string(), bind_host.to_string()),
+        ("OPENSOLEN_HOST".to_string(), bind_host.to_string()),
         ("FREEAPI_DB_PATH".to_string(), router_db_path_str),
     ];
+    if staged_node_exe.is_file() {
+        backend_env.push((
+            "OPENSOLEN_NODE_BIN".to_string(),
+            staged_node_exe.to_string_lossy().into_owned(),
+        ));
+        if let Some(node_dir) = staged_node_exe.parent() {
+            let existing_path = std::env::var("PATH").ok();
+            backend_env.push((
+                "PATH".to_string(),
+                prepend_dir_to_path_value(node_dir, existing_path.as_deref()),
+            ));
+        }
+    }
     if let Some(tok) = ipc_token {
         if !tok.is_empty() {
             backend_env.push(("OPENSOLEN_IPC_TOKEN".to_string(), tok.to_string()));
@@ -522,7 +630,7 @@ pub fn build_service_specs_with_tokens(
     let backend_spec = ServiceSpec {
         kind: ServiceKind::Backend,
         program: python_exe,
-        args: build_python_launch_args(is_embedded_runtime, BACKEND_PORT),
+        args: build_python_launch_args_for_host(is_embedded_runtime, bind_host, BACKEND_PORT),
         working_dir: backend_dir,
         env: backend_env,
         log_path: logs_dir.join(ServiceKind::Backend.log_filename()),

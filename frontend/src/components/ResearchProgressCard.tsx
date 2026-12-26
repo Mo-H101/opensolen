@@ -9,6 +9,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { ResearchProgressEvent } from '../api/opensolen';
+import { handleExternalLinkClick } from '../utils/externalLinks';
 import {
   CollapsiblePanel,
   CollapsibleRoot,
@@ -123,6 +124,7 @@ export const ResearchProgressCard: React.FC<ResearchProgressCardProps> = ({
                       href={safeUrl}
                       target="_blank"
                       rel="noopener noreferrer"
+                      onClick={(e) => handleExternalLinkClick(e, safeUrl)}
                       className="inline-flex items-center gap-1 truncate hover:underline text-[var(--text-primary)] hover:text-[var(--accent-text)]"
                     >
                       <span className="truncate max-w-[300px]">{src.title}</span>

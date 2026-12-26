@@ -8,7 +8,7 @@
        every LICENSE*, LICENCE*, COPYING*, NOTICE*, AUTHORS*, and METADATA file.
     2. Locates Visual Studio VC\Redist\MSVC x64 CRT DLLs, verifies `msvcp140.dll` FileVersion >= 14.42,
        and copies unmodified CRT DLLs beside `python.exe`.
-    3. Stages Node.js v24 LTS single binary (`win-x64/node.exe` + `LICENSE`) and builds esbuild CJS bundles:
+    3. Stages Node.js v24 LTS runtime (`node.exe`, `npm.cmd`, `npx.cmd`, `node_modules/npm/`, `LICENSE`) and builds esbuild CJS bundles:
        - `staged/runtime/router/router.cjs` (marking native addons `better-sqlite3` and `sharp` --external
          and copying their prebuilt `.node` binaries + LICENSE files cleanly beside `router.cjs`)
        - `staged/runtime/mcp/server-filesystem.cjs`
@@ -32,6 +32,7 @@ param(
     [string]$PythonDownloadRepo = "astral-sh/python-build-standalone",
     [string]$NodeVersion = "24.14.0",
     [string]$NodeExeSha256 = "",
+    [string]$NodeZipSha256 = "",
     [string]$NodeDownloadHost = "nodejs.org",
     [string]$RequirementsLock = "",
     [string]$RouterRepoUrl = "https://github.com/tashfeenahmed/freellmapi.git",
@@ -87,6 +88,8 @@ $MinMsvcpVersion = [Version]"14.42.0.0"
 
 $PythonArchiveName = "cpython-$PythonVersion+$PythonReleaseTag-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 $PythonDownloadUri = ([System.UriBuilder]::new("https", $PythonDownloadHost, 443, "/$PythonDownloadRepo/releases/download/$PythonReleaseTag/$PythonArchiveName")).Uri.AbsoluteUri
+$NodeZipName       = "node-v$NodeVersion-win-x64.zip"
+$NodeZipUri        = ([System.UriBuilder]::new("https", $NodeDownloadHost, 443, "/dist/v$NodeVersion/$NodeZipName")).Uri.AbsoluteUri
 $NodeExeUri        = ([System.UriBuilder]::new("https", $NodeDownloadHost, 443, "/dist/v$NodeVersion/win-x64/node.exe")).Uri.AbsoluteUri
 $NodeLicenseUri    = ([System.UriBuilder]::new("https", "raw.githubusercontent.com", 443, "/nodejs/node/v$NodeVersion/LICENSE")).Uri.AbsoluteUri
 
@@ -533,7 +536,7 @@ if ($DryRun) {
     Write-StageLog "     - Pre-compile bytecode via: python.exe -m compileall -q -o 1" "Gray"
     Write-StageLog "     - Trim bloat while preserving LICENSE*/COPYING*/NOTICE*/AUTHORS*/METADATA" "Gray"
     Write-StageLog "  2. Copy unmodified MSVC CRT DLLs ($($RequiredCrtDlls -join ', ')) beside python.exe (msvcp140.dll >= 14.42)" "Gray"
-    Write-StageLog "  3. Stage Node.js v$NodeVersion win-x64/node.exe + LICENSE -> $NodeStageDir" "Gray"
+    Write-StageLog "  3. Stage Node.js v$NodeVersion win-x64 (node.exe, npm.cmd, npx.cmd, node_modules/npm, LICENSE) -> $NodeStageDir" "Gray"
     Write-StageLog "     - Ensure FreeLLMAPI router (pinned commit $RouterCommitSha) is fetched & built" "Gray"
     Write-StageLog "     - Apply idempotent SSE flush patch (Cache-Control: no-cache, no-transform; X-Accel-Buffering: no; res.flushHeaders?.()) to server/src/routes/proxy.ts" "Gray"
     Write-StageLog "     - esbuild router.cjs (--external:better-sqlite3 --external:sharp) + recursively copy native addons & transitive deps + LICENSE" "Gray"
@@ -671,28 +674,63 @@ foreach ($dll in $RequiredCrtDlls) {
     Copy-Item -LiteralPath $srcDll -Destination (Join-Path $PythonStageDir $dll) -Force
 }
 
-# 3. Stage Node.js v24 LTS single binary (win-x64/node.exe + LICENSE)
-$CachedNodeExe     = Join-Path $DownloadCacheDir "node-v$NodeVersion-win-x64.exe"
-$CachedNodeLicense = Join-Path $DownloadCacheDir "node-v$NodeVersion-LICENSE"
-if (-not $SkipDownload) {
-    if (-not (Test-Path -LiteralPath $CachedNodeExe)) {
-        Write-StageLog "Downloading Node.js v$NodeVersion win-x64/node.exe..."
-        Invoke-WebRequest -Uri $NodeExeUri -OutFile $CachedNodeExe -UseBasicParsing
-    }
-    if (-not (Test-Path -LiteralPath $CachedNodeLicense)) {
-        Invoke-WebRequest -Uri $NodeLicenseUri -OutFile $CachedNodeLicense -UseBasicParsing
+# 3. Stage Node.js v24 LTS runtime (node.exe, npm.cmd, npx.cmd, node_modules/npm, LICENSE)
+$CachedNodeZip = Join-Path $DownloadCacheDir $NodeZipName
+if (-not $SkipDownload -and -not (Test-Path -LiteralPath $CachedNodeZip)) {
+    Write-StageLog "Downloading Node.js v$NodeVersion win-x64 archive ($NodeZipName)..."
+    Invoke-WebRequest -Uri $NodeZipUri -OutFile $CachedNodeZip -UseBasicParsing
+}
+if (-not (Test-Path -LiteralPath $CachedNodeZip)) {
+    throw "Node.js archive missing at $CachedNodeZip (rerun without -SkipDownload)."
+}
+[void](Assert-FileSha256 -FilePath $CachedNodeZip -ExpectedSha256 $NodeZipSha256 -Label $NodeZipName)
+
+$NodeExtractTmp = Join-Path $OutputDir "node_extract_tmp"
+if (Test-Path -LiteralPath $NodeExtractTmp) { Remove-Item -LiteralPath $NodeExtractTmp -Recurse -Force }
+New-Item -ItemType Directory -Path $NodeExtractTmp -Force | Out-Null
+& $SystemTarExe -xf $CachedNodeZip -C $NodeExtractTmp
+if ($LASTEXITCODE -ne 0) { throw "Failed to extract $CachedNodeZip" }
+
+$ExtractedNodeRoot = Join-Path $NodeExtractTmp "node-v$NodeVersion-win-x64"
+if (-not (Test-Path -LiteralPath $ExtractedNodeRoot)) {
+    $firstDir = Get-ChildItem -LiteralPath $NodeExtractTmp -Directory | Select-Object -First 1
+    if ($null -eq $firstDir) { throw "Expected node-v$NodeVersion-win-x64/ root inside extracted Node archive." }
+    $ExtractedNodeRoot = $firstDir.FullName
+}
+
+foreach ($nodeFile in @("node.exe", "npm.cmd", "npx.cmd", "npm", "npx", "LICENSE")) {
+    $srcFile = Join-Path $ExtractedNodeRoot $nodeFile
+    if (Test-Path -LiteralPath $srcFile) {
+        Copy-Item -LiteralPath $srcFile -Destination (Join-Path $NodeStageDir $nodeFile) -Force
     }
 }
-if (-not (Test-Path -LiteralPath $CachedNodeExe)) {
-    throw "Node.js binary missing at $CachedNodeExe (rerun without -SkipDownload)."
+$ExtractedNpmDir = Join-Path $ExtractedNodeRoot "node_modules\npm"
+if (-not (Test-Path -LiteralPath $ExtractedNpmDir)) {
+    throw "Expected node_modules\npm inside extracted Node.js archive ($ExtractedNodeRoot)."
 }
-[void](Assert-FileSha256 -FilePath $CachedNodeExe -ExpectedSha256 $NodeExeSha256 -Label "node.exe")
+$StagedNpmDir = Join-Path $NodeStageDir "node_modules\npm"
+New-Item -ItemType Directory -Path (Split-Path -Parent $StagedNpmDir) -Force | Out-Null
+Copy-Item -Path $ExtractedNpmDir -Destination $StagedNpmDir -Recurse -Force
+foreach ($trimDir in @("docs", "man")) {
+    $trimPath = Join-Path $StagedNpmDir $trimDir
+    if (Test-Path -LiteralPath $trimPath) {
+        Remove-Item -LiteralPath $trimPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+Remove-Item -LiteralPath $NodeExtractTmp -Recurse -Force
 
 $StagedNodeExe = Join-Path $NodeStageDir "node.exe"
-Copy-Item -LiteralPath $CachedNodeExe -Destination $StagedNodeExe -Force
-if (Test-Path -LiteralPath $CachedNodeLicense) {
-    Copy-Item -LiteralPath $CachedNodeLicense -Destination (Join-Path $NodeStageDir "LICENSE") -Force
+if (-not (Test-Path -LiteralPath $StagedNodeExe)) {
+    throw "Staged node.exe missing at $StagedNodeExe"
 }
+foreach ($reqNodeAsset in @("npm.cmd", "npx.cmd", "node_modules\npm\bin\npx-cli.js")) {
+    $reqFull = Join-Path $NodeStageDir $reqNodeAsset
+    if (-not (Test-Path -LiteralPath $reqFull)) {
+        throw "Required staged Node/npm asset missing: $reqFull"
+    }
+}
+[void](Assert-FileSha256 -FilePath $StagedNodeExe -ExpectedSha256 $NodeExeSha256 -Label "node.exe")
+Write-StageLog "Staged Node.js v$NodeVersion (node.exe, npm.cmd, npx.cmd, node_modules/npm) -> $NodeStageDir" "Green"
 
 # Ensure pinned FreeLLMAPI Model Router source & server dependencies are available (handles clean CI checkouts)
 if (-not (Test-Path -LiteralPath $RouterPackageJson)) {

@@ -28,6 +28,7 @@ import {
   validateProviderKey,
 } from '../api/opensolen';
 import type { PaletteName, ThemePreference } from '../hooks/useThemeManager';
+import { handleExternalLinkClick } from '../utils/externalLinks';
 import {
   DialogBackdrop,
   DialogDescription,
@@ -481,7 +482,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                         <a
                           href="https://console.groq.com/keys"
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
+                          onClick={(e) => handleExternalLinkClick(e, 'https://console.groq.com/keys')}
                           className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--accent-text)] hover:border-[var(--border-interactive)]"
                         >
                           <span>Get Groq Key (gsk_)</span>
@@ -490,7 +492,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                         <a
                           href="https://build.nvidia.com"
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
+                          onClick={(e) => handleExternalLinkClick(e, 'https://build.nvidia.com')}
                           className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--accent-text)] hover:border-[var(--border-interactive)]"
                         >
                           <span>Get NVIDIA NIM Key (nvapi-)</span>
@@ -499,7 +502,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                         <a
                           href="https://aistudio.google.com/apikey"
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
+                          onClick={(e) => handleExternalLinkClick(e, 'https://aistudio.google.com/apikey')}
                           className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--accent-text)] hover:border-[var(--border-interactive)]"
                         >
                           <span>Get Google AI Studio Key (AIza)</span>
@@ -508,7 +512,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                         <a
                           href="https://openrouter.ai/keys"
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
+                          onClick={(e) => handleExternalLinkClick(e, 'https://openrouter.ai/keys')}
                           className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--accent-text)] hover:border-[var(--border-interactive)]"
                         >
                           <span>Get OpenRouter Key (sk-or-)</span>
@@ -559,21 +564,24 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                             )}
                             <span>{validationResult.message}</span>
                           </div>
-                          {validationResult.policy_blocked && (
-                            <a
-                              href={
-                                validationResult.privacy_settings_url ||
-                                'https://openrouter.ai/settings/privacy'
-                              }
-                              target="_blank"
-                              rel="noreferrer"
-                              data-testid="openrouter-privacy-link"
-                              className="inline-flex items-center gap-1 underline font-semibold text-[var(--accent-text)]"
-                            >
-                              <span>Open OpenRouter Privacy Settings</span>
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
-                          )}
+                          {validationResult.policy_blocked && (() => {
+                            const privacyUrl =
+                              validationResult.privacy_settings_url ||
+                              'https://openrouter.ai/settings/privacy';
+                            return (
+                              <a
+                                href={privacyUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => handleExternalLinkClick(e, privacyUrl)}
+                                data-testid="openrouter-privacy-link"
+                                className="inline-flex items-center gap-1 underline font-semibold text-[var(--accent-text)]"
+                              >
+                                <span>Open OpenRouter Privacy Settings</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            );
+                          })()}
                         </div>
                       )}
                     </div>

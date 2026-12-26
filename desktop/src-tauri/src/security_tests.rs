@@ -888,3 +888,101 @@ fn embedded_browser_bounds_normalization_clamps_without_double_scaling() {
         assert_eq!(neg_size.height, 400.0);
     }
 }
+
+/// Permanent Task AE regression guard:
+/// 1. `read_saved_bind_host` strictly allows ONLY `0.0.0.0` or `127.0.0.1` (defaulting to
+///    `127.0.0.1` when absent or containing any untrusted IP/garbage), and passes `--host 0.0.0.0`
+///    + `OPENSOLEN_BIND_HOST=0.0.0.0` to the backend while keeping Model Router strictly on `127.0.0.1`.
+/// 2. When `runtime/node/node.exe` is present, `OPENSOLEN_NODE_BIN` is injected into the backend
+///    service spec env and `runtime/node` is prepended to `PATH`.
+#[test]
+fn task_ae_saved_bind_host_and_bundled_node_env_in_service_specs() {
+    use crate::services::{
+        build_service_specs_with_tokens, read_saved_bind_host, ServiceKind, RUNTIME_BIND_FILENAME,
+    };
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "opensolen-task-ae-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_root);
+    let data_dir = temp_root.join("data");
+    let node_dir = temp_root.join("runtime").join("node");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&node_dir).unwrap();
+    let staged_node_exe = node_dir.join("node.exe");
+    fs::write(&staged_node_exe, b"").unwrap();
+
+    // 1. Absent runtime-bind.json -> defaults strictly to 127.0.0.1
+    assert_eq!(read_saved_bind_host(&temp_root), "127.0.0.1");
+
+    // 2. Untrusted IP or malformed JSON -> defaults strictly to 127.0.0.1
+    let bind_file = data_dir.join(RUNTIME_BIND_FILENAME);
+    fs::write(&bind_file, r#"{"bind_host":"192.168.1.5"}"#).unwrap();
+    assert_eq!(read_saved_bind_host(&temp_root), "127.0.0.1");
+    fs::write(&bind_file, "not-valid-json{{{").unwrap();
+    assert_eq!(read_saved_bind_host(&temp_root), "127.0.0.1");
+
+    // 3. Valid 0.0.0.0 -> backend binds 0.0.0.0 while Model Router stays locked to 127.0.0.1
+    fs::write(&bind_file, r#"{"bind_host":"0.0.0.0"}"#).unwrap();
+    assert_eq!(read_saved_bind_host(&temp_root), "0.0.0.0");
+
+    let specs = build_service_specs_with_tokens(&temp_root, Some("rtok"), Some("itok"));
+    let router_spec = specs
+        .iter()
+        .find(|s| s.kind == ServiceKind::FreeLlmApi)
+        .expect("router spec must exist");
+    let backend_spec = specs
+        .iter()
+        .find(|s| s.kind == ServiceKind::Backend)
+        .expect("backend spec must exist");
+
+    // Router remains strictly loopback-only
+    for key in ["HOST", "HOST_BIND"] {
+        let val = router_spec
+            .env
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str());
+        assert_eq!(val, Some("127.0.0.1"), "Router {key} must stay 127.0.0.1");
+    }
+
+    // Backend receives --host 0.0.0.0 and OPENSOLEN_BIND_HOST=0.0.0.0
+    let host_flag_pos = backend_spec
+        .args
+        .iter()
+        .position(|a| a == "--host")
+        .expect("backend args must contain --host");
+    assert_eq!(
+        backend_spec.args.get(host_flag_pos + 1).map(String::as_str),
+        Some("0.0.0.0")
+    );
+    let env_bind = backend_spec
+        .env
+        .iter()
+        .find(|(k, _)| k == "OPENSOLEN_BIND_HOST")
+        .map(|(_, v)| v.as_str());
+    assert_eq!(env_bind, Some("0.0.0.0"));
+
+    // Backend receives OPENSOLEN_NODE_BIN and prepended PATH containing runtime/node
+    let env_node_bin = backend_spec
+        .env
+        .iter()
+        .find(|(k, _)| k == "OPENSOLEN_NODE_BIN")
+        .map(|(_, v)| v.as_str())
+        .expect("OPENSOLEN_NODE_BIN must be injected when runtime/node/node.exe exists");
+    assert_eq!(PathBuf::from(env_node_bin), staged_node_exe);
+
+    let env_path = backend_spec
+        .env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str())
+        .expect("PATH must be injected with prepended runtime/node dir");
+    assert!(
+        env_path.starts_with(&node_dir.to_string_lossy().into_owned()),
+        "PATH must start with bundled node dir (got: {env_path})"
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}

@@ -259,7 +259,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('general');
   const [wizardOpen, setWizardOpen] = useState(false);
-  const [simplifyChatControls, setSimplifyChatControls] = useState(false);
+  const [simplifyChatControls, setSimplifyChatControls] = useState(true);
   const [developerMode, setDeveloperMode] = useState(false);
   const [rtlMode, setRtlMode] = useState<'auto' | 'ltr' | 'rtl'>('auto');
   const [packs, setPacks] = useState<PackItem[]>([]);
@@ -1093,6 +1093,9 @@ export default function App() {
       getSettings()
         .then((cfg) => {
           if (cancelled || !cfg?.general) return;
+          if (typeof cfg.general.simplify_chat_controls === 'boolean') {
+            setSimplifyChatControls(cfg.general.simplify_chat_controls);
+          }
           const liveName = String(
             cfg.general.user_display_name ?? cfg.user_display_name ?? ''
           ).trim();

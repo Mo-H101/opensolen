@@ -168,8 +168,12 @@ def _build_remote_access_payload() -> dict[str, Any]:
         privacy_cfg.get("remote_access_enabled", settings.opensolen_remote_access_enabled)
     )
     active_port = int(ipc_state.bound_port or settings.opensolen_port)
-    bind_host = (settings.opensolen_host or "127.0.0.1").strip()
-    configured_host = str(privacy_cfg.get("opensolen_host") or bind_host).strip()
+    bind_host = (
+        os.environ.get("OPENSOLEN_BIND_HOST") or settings.opensolen_host or "127.0.0.1"
+    ).strip()
+    configured_host = str(
+        privacy_cfg.get("opensolen_host") or ("0.0.0.0" if remote_enabled else bind_host)
+    ).strip()
 
     ts_info = _probe_tailscale_status(active_port)
     lan_ip = _detect_lan_ipv4()
@@ -190,13 +194,15 @@ def _build_remote_access_payload() -> dict[str, Any]:
     )
 
     restart_required_for_bind = bool(
-        remote_enabled and bind_host in ("127.0.0.1", "localhost", "::1") and not ts_info["serve_active"]
+        (remote_enabled and bind_host in ("127.0.0.1", "localhost", "::1") and not ts_info["serve_active"])
+        or (not remote_enabled and bind_host == "0.0.0.0")
     )
 
     return {
         "remote_access_enabled": remote_enabled,
         "passphrase_configured": passphrase_configured,
         "bind_host": bind_host,
+        "active_bind_host": bind_host,
         "configured_bind_host": configured_host,
         "port": active_port,
         "restart_required_for_bind": restart_required_for_bind,

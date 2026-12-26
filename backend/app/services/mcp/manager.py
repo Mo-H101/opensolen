@@ -39,6 +39,12 @@ if TYPE_CHECKING:
     from mcp.client.stdio import StdioServerParameters
 
 from app.core.config import BACKEND_ROOT, settings
+from app.core.node_runtime import (
+    prepend_bundled_node_to_env,
+    resolve_node_executable,
+    resolve_npx_command,
+    resolve_npx_executable,
+)
 from app.services.mcp.policy import is_tool_denied, requires_approval
 from app.services.mcp.security import mcp_pin_store
 from app.services.redaction import redact_text
@@ -178,39 +184,17 @@ def _discover_playwright_chromium_executable(packs_dir: Optional[Path] = None) -
 
 
 def _resolve_stdio_command(command: str) -> str:
-    """Resolve bundled Node/npx binaries when not installed globally on PATH."""
+    """Resolve bundled Node/npx binaries first, falling back to system PATH in dev mode."""
     cleaned = (command or "").strip()
     if not cleaned:
         return cleaned
-    if os.name == "nt" and cleaned.lower() == "npx":
-        npx_cmd = shutil.which("npx.cmd")
-        if npx_cmd:
-            return npx_cmd
+    lower = cleaned.lower()
+    if lower in ("node", "node.exe"):
+        return resolve_node_executable() or cleaned
+    if lower in ("npx", "npx.cmd", "npx.exe"):
+        return resolve_npx_executable() or cleaned
     if shutil.which(cleaned):
         return cleaned
-
-    lower = cleaned.lower()
-    if lower in ("node", "node.exe", "npx", "npx.cmd"):
-        roots = [
-            Path(os.environ.get("OPENSOLEN_ROOT", "")).resolve()
-            if os.environ.get("OPENSOLEN_ROOT")
-            else None,
-            BACKEND_ROOT.parent,
-            BACKEND_ROOT.parent.parent,
-        ]
-        exe_names = (
-            ("node.exe", "node")
-            if lower.startswith("node")
-            else ("npx.cmd", "npx.exe", "npx")
-        )
-        for root in roots:
-            if root is None:
-                continue
-            node_dir = root / "runtime" / "node"
-            for exe_name in exe_names:
-                candidate = node_dir / exe_name
-                if candidate.is_file():
-                    return str(candidate)
     return cleaned
 
 
@@ -235,12 +219,21 @@ def _build_stdio_server_params(
       `--isolated`, `--headless`, `--proxy-bypass-list=<-loopback>`, and an
       isolated downloads quarantine dir.
     """
-    command = _resolve_stdio_command(str(server_config.get("command") or "").strip())
-    if not command:
+    raw_command = str(server_config.get("command") or "").strip()
+    if not raw_command:
         raise ValueError(f"Server '{server_id}' is missing a stdio command.")
 
     raw_args = server_config.get("args") or []
     input_args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+
+    if raw_command.lower() in ("npx", "npx.cmd", "npx.exe"):
+        npx_resolved = resolve_npx_command(input_args)
+        if npx_resolved is not None:
+            command, input_args = npx_resolved
+        else:
+            command = _resolve_stdio_command(raw_command)
+    else:
+        command = _resolve_stdio_command(raw_command)
 
     is_playwright = (
         str(server_id or "").strip().lower() == "playwright"
@@ -303,6 +296,7 @@ def _build_stdio_server_params(
         server_config.get("env_passthrough"),
         server_env=server_config.get("env") if isinstance(server_config.get("env"), dict) else None,
     )
+    prepend_bundled_node_to_env(env)
 
     if is_playwright:
         cleaned_cdp = str(cdp_endpoint or "").strip() or None

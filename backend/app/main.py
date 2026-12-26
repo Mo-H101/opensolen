@@ -497,8 +497,9 @@ def _run_cli_server() -> None:
     import argparse
     import uvicorn
 
+    default_host = (os.environ.get("OPENSOLEN_BIND_HOST") or settings.opensolen_host or "127.0.0.1").strip()
     parser = argparse.ArgumentParser(description="Run OpenSolen FastAPI backend")
-    parser.add_argument("--host", default=settings.opensolen_host)
+    parser.add_argument("--host", default=default_host)
     parser.add_argument("--port", type=int, default=int(settings.opensolen_port))
     parser.add_argument(
         "--ipc-stdin",
@@ -507,6 +508,7 @@ def _run_cli_server() -> None:
         help="Read ephemeral JSON IPC secrets from stdin before binding.",
     )
     args = parser.parse_args()
+    settings.opensolen_host = str(args.host or "127.0.0.1").strip() or "127.0.0.1"
 
     if args.ipc_stdin:
         ingest_ipc_from_stdin()

@@ -21,7 +21,9 @@ _WSL_DISTRO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def is_source_repo_root(root: Path) -> bool:
-    """Return True when *root* looks like a source-repository checkout."""
+    """Return True when *root* looks like a source-repository checkout (never a packaged runtime/ dir)."""
+    if (root / "python" / "python.exe").is_file() or (root / "node" / "node.exe").is_file():
+        return False
     return (root / "backend" / "app" / "main.py").is_file()
 
 

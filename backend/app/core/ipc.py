@@ -53,6 +53,7 @@ class EphemeralIPCState:
         self._ipc_token: str | None = None
         self._router_token: str | None = None
         self._bound_port: int | None = None
+        self._bound_host: str | None = None
         self._desktop_cookie_key: bytes = secrets.token_bytes(32)
 
     def configure(
@@ -61,6 +62,7 @@ class EphemeralIPCState:
         ipc_token: str | None = None,
         router_token: str | None = None,
         bound_port: int | None = None,
+        bound_host: str | None = None,
     ) -> None:
         from app.core.redaction import secret_redactor
 
@@ -71,6 +73,8 @@ class EphemeralIPCState:
             )
             if bound_port is not None:
                 self._bound_port = int(bound_port)
+            if bound_host is not None:
+                self._bound_host = str(bound_host).strip() or None
             # Rotate ephemeral cookie signing key whenever IPC state is (re)configured
             self._desktop_cookie_key = secrets.token_bytes(32)
             if self._ipc_token:
@@ -86,6 +90,15 @@ class EphemeralIPCState:
     def bound_port(self) -> int | None:
         with self._lock:
             return self._bound_port
+
+    def set_bound_host(self, host: str | None) -> None:
+        with self._lock:
+            self._bound_host = str(host).strip() if host and str(host).strip() else None
+
+    @property
+    def bound_host(self) -> str | None:
+        with self._lock:
+            return self._bound_host
 
     def is_ipc_mode_active(self) -> bool:
         with self._lock:

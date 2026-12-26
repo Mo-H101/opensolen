@@ -27,15 +27,39 @@ from app.services.settings_store import settings_store
 
 router = APIRouter(prefix="/api/network", tags=["network"])
 
-_TAILSCALE_WINDOWS_FALLBACK = Path(r"C:\Program Files\Tailscale\tailscale.exe")
+_TAILSCALE_WINDOWS_FALLBACKS: tuple[Path, ...] = (
+    Path(r"C:\Program Files\Tailscale\tailscale.exe"),
+    Path(r"C:\Program Files (x86)\Tailscale\tailscale.exe"),
+)
+_TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_tailscale_ipv4(raw: str | None) -> str | None:
+    """Return canonical IPv4 string if *raw* is inside Tailscale's CGNAT 100.64.0.0/10 range."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return None
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_CGNAT_NET:
+        return str(addr)
+    return None
 
 
 def _find_tailscale_binary() -> str | None:
     found = shutil.which("tailscale") or shutil.which("tailscale.exe")
     if found:
         return found
-    if os.name == "nt" and _TAILSCALE_WINDOWS_FALLBACK.is_file():
-        return str(_TAILSCALE_WINDOWS_FALLBACK)
+    if os.name == "nt":
+        candidates: list[Path] = list(_TAILSCALE_WINDOWS_FALLBACKS)
+        local_app_data = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "Tailscale" / "tailscale.exe")
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
     return None
 
 
@@ -92,58 +116,80 @@ def _detect_lan_ipv4() -> str | None:
         if addr.is_loopback or addr.is_link_local:
             continue
         # Skip Tailscale CGNAT range (100.64.0.0/10) when looking for local Wi-Fi IP
-        if addr in ipaddress.ip_network("100.64.0.0/10"):
+        if addr in _TAILSCALE_CGNAT_NET:
             continue
         if addr.is_private:
             return str(addr)
     return None
 
 
+def _detect_tailscale_ipv4_from_interfaces() -> str | None:
+    """Detect a Tailscale CGNAT (100.64.0.0/10) IPv4 address from local network interfaces."""
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ts_ip = _is_tailscale_ipv4(str(info[4][0]))
+            if ts_ip:
+                return ts_ip
+    except OSError:
+        pass
+
+    if os.name == "nt":
+        ok, raw_out, _ = _run_cli_json(["ipconfig"], timeout=1.5)
+        if ok and isinstance(raw_out, str):
+            import re
+
+            for match in re.findall(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b", raw_out):
+                ts_ip = _is_tailscale_ipv4(match)
+                if ts_ip:
+                    return ts_ip
+    return None
+
+
 def _probe_tailscale_status(port: int) -> dict[str, Any]:
     ts_bin = _find_tailscale_binary()
-    if not ts_bin:
-        return {
-            "installed": False,
-            "connected": False,
-            "ip": None,
-            "ip_url": None,
-            "dns_name": None,
-            "https_url": None,
-            "serve_active": False,
-        }
-
-    ok, data, _err = _run_cli_json([ts_bin, "status", "--json"], timeout=1.5)
-    if not ok or not isinstance(data, dict):
-        return {
-            "installed": True,
-            "connected": False,
-            "ip": None,
-            "ip_url": None,
-            "dns_name": None,
-            "https_url": None,
-            "serve_active": False,
-        }
-
-    backend_state = str(data.get("BackendState") or "")
-    connected = backend_state.lower() == "running"
-    self_info = data.get("Self") if isinstance(data.get("Self"), dict) else {}
-    ts_ips = self_info.get("TailscaleIPs") if isinstance(self_info.get("TailscaleIPs"), list) else []
+    installed = bool(ts_bin)
+    connected = False
     ipv4: str | None = None
-    for candidate in ts_ips:
-        try:
-            addr = ipaddress.ip_address(str(candidate).strip())
-            if isinstance(addr, ipaddress.IPv4Address):
-                ipv4 = str(addr)
-                break
-        except ValueError:
-            continue
+    dns_name: str | None = None
+    serve_active = False
 
-    dns_name = str(self_info.get("DNSName") or "").strip().rstrip(".") or None
+    if ts_bin:
+        ok, data, _err = _run_cli_json([ts_bin, "status", "--json"], timeout=1.5)
+        if ok and isinstance(data, dict):
+            backend_state = str(data.get("BackendState") or "")
+            connected = backend_state.lower() == "running"
+            self_info = data.get("Self") if isinstance(data.get("Self"), dict) else {}
+            ts_ips = self_info.get("TailscaleIPs") if isinstance(self_info.get("TailscaleIPs"), list) else []
+            for candidate in ts_ips:
+                ts_ip = _is_tailscale_ipv4(str(candidate))
+                if ts_ip:
+                    ipv4 = ts_ip
+                    break
+            dns_name = str(self_info.get("DNSName") or "").strip().rstrip(".") or None
+
+        # Fallback 1: `tailscale ip -4` if `status --json` omitted or failed to return an IPv4
+        if not ipv4:
+            ip_ok, ip_out, _ = _run_cli_json([ts_bin, "ip", "-4"], timeout=1.5)
+            if ip_ok and isinstance(ip_out, str):
+                for line in ip_out.splitlines():
+                    ts_ip = _is_tailscale_ipv4(line)
+                    if ts_ip:
+                        ipv4 = ts_ip
+                        connected = True
+                        break
+
+    # Fallback 2: local interface enumeration for Tailscale CGNAT 100.64.0.0/10
+    if not ipv4:
+        iface_ip = _detect_tailscale_ipv4_from_interfaces()
+        if iface_ip:
+            ipv4 = iface_ip
+            installed = True
+            connected = True
+
     ip_url = f"http://{ipv4}:{port}" if ipv4 else None
     https_url = f"https://{dns_name}" if dns_name else None
 
-    serve_active = False
-    if connected and dns_name:
+    if ts_bin and connected and dns_name:
         serve_ok, serve_data, _ = _run_cli_json([ts_bin, "serve", "status", "--json"], timeout=1.5)
         if serve_ok and isinstance(serve_data, dict):
             web_map = serve_data.get("Web") or serve_data.get("TCP") or {}
@@ -151,7 +197,7 @@ def _probe_tailscale_status(port: int) -> dict[str, Any]:
                 serve_active = True
 
     return {
-        "installed": True,
+        "installed": installed,
         "connected": connected and bool(ipv4),
         "ip": ipv4,
         "ip_url": ip_url,
@@ -169,7 +215,10 @@ def _build_remote_access_payload() -> dict[str, Any]:
     )
     active_port = int(ipc_state.bound_port or settings.opensolen_port)
     bind_host = (
-        os.environ.get("OPENSOLEN_BIND_HOST") or settings.opensolen_host or "127.0.0.1"
+        ipc_state.bound_host
+        or os.environ.get("OPENSOLEN_BIND_HOST")
+        or settings.opensolen_host
+        or "127.0.0.1"
     ).strip()
     configured_host = str(
         privacy_cfg.get("opensolen_host") or ("0.0.0.0" if remote_enabled else bind_host)
@@ -178,14 +227,13 @@ def _build_remote_access_payload() -> dict[str, Any]:
     ts_info = _probe_tailscale_status(active_port)
     lan_ip = _detect_lan_ipv4()
     lan_url = f"http://{lan_ip}:{active_port}" if lan_ip else None
+    tailscale_url = (
+        ts_info["https_url"]
+        if (ts_info["serve_active"] and ts_info["https_url"])
+        else ts_info["ip_url"]
+    )
 
-    primary_url: str | None = None
-    if ts_info["serve_active"] and ts_info["https_url"]:
-        primary_url = ts_info["https_url"]
-    elif ts_info["ip_url"]:
-        primary_url = ts_info["ip_url"]
-    elif lan_url:
-        primary_url = lan_url
+    primary_url: str | None = tailscale_url or lan_url
 
     vault_secrets = settings_store.get_masked_secrets()
     passphrase_configured = bool(
@@ -206,6 +254,10 @@ def _build_remote_access_payload() -> dict[str, Any]:
         "configured_bind_host": configured_host,
         "port": active_port,
         "restart_required_for_bind": restart_required_for_bind,
+        "tailscale_ip": ts_info["ip"],
+        "tailscale_url": tailscale_url,
+        "lan_ip": lan_ip,
+        "lan_url": lan_url,
         "tailscale": ts_info,
         "lan": {
             "ip": lan_ip,

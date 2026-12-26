@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
 import hashlib
 import io
@@ -26,6 +29,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -283,6 +287,123 @@ def _wrap_pcm16_wav(pcm_bytes: bytes, sample_rate: int = 22050) -> bytes:
     return buf.getvalue()
 
 
+_MSVC_CRT_MARKER_DLLS: tuple[str, ...] = (
+    "msvcp140.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+)
+
+
+def _dir_has_msvc_crt_dlls(directory: Path) -> bool:
+    """Return True when *directory* contains bundled MSVC CRT DLLs (case-insensitive)."""
+    if not directory.is_dir():
+        return False
+    for dll in _MSVC_CRT_MARKER_DLLS:
+        if (directory / dll).is_file() or (directory / dll.upper()).is_file():
+            return True
+    return False
+
+
+def _resolve_bundled_msvc_crt_dirs(exe_path: Path | None = None) -> list[Path]:
+    """Locate bundled MSVC CRT DLL directories (e.g. `runtime/python/`, `runtime/msvc/`)."""
+    py_dir = Path(sys.executable).resolve().parent
+    file_path = Path(__file__).resolve()
+    # backend/app/services/tts.py -> parents[2] is backend/, parents[3] is repo or runtime/ dir
+    backend_dir = file_path.parents[2]
+    parent_root = backend_dir.parent
+
+    raw_candidates: list[Path] = [
+        py_dir,
+        py_dir / "DLLs",
+        parent_root / "python",
+        parent_root / "msvc",
+        parent_root / "runtime" / "python",
+        parent_root / "runtime" / "msvc",
+    ]
+    if exe_path is not None:
+        raw_candidates.append(Path(exe_path).resolve().parent)
+
+    crt_dirs: list[Path] = []
+    fallback_dirs: list[Path] = []
+    seen: set[str] = set()
+    for cand in raw_candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        key = str(resolved).lower() if os.name == "nt" else str(resolved)
+        if key in seen or not resolved.is_dir():
+            continue
+        seen.add(key)
+        if _dir_has_msvc_crt_dlls(resolved):
+            crt_dirs.append(resolved)
+        elif resolved == py_dir:
+            fallback_dirs.append(resolved)
+
+    return crt_dirs + [d for d in fallback_dirs if d not in crt_dirs]
+
+
+def _build_piper_subprocess_env(
+    exe_path: Path | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build subprocess env for `piper.exe` with bundled MSVC CRT dirs prepended to PATH."""
+    env = dict(os.environ if base_env is None else base_env)
+    crt_dirs = _resolve_bundled_msvc_crt_dirs(exe_path)
+    if not crt_dirs:
+        return env
+
+    # Preserve single canonical PATH key on Windows (avoid duplicate Path + PATH)
+    path_key = "PATH"
+    if os.name == "nt":
+        for k in list(env.keys()):
+            if k.upper() == "PATH":
+                path_key = k
+                break
+
+    existing_raw = env.get(path_key, "")
+    existing_parts = [p for p in existing_raw.split(os.pathsep) if p]
+    existing_norm = {
+        (p.lower() if os.name == "nt" else p) for p in existing_parts
+    }
+    prepend: list[str] = []
+    for d in crt_dirs:
+        d_str = str(d)
+        norm = d_str.lower() if os.name == "nt" else d_str
+        if norm not in existing_norm:
+            prepend.append(d_str)
+            existing_norm.add(norm)
+    if prepend:
+        env[path_key] = os.pathsep.join(prepend + existing_parts)
+    return env
+
+
+@contextmanager
+def _suppress_windows_error_dialogs() -> Iterator[None]:
+    """Suppress blocking Win32 missing-DLL / GP-fault modal dialogs for child processes."""
+    if os.name != "nt":
+        yield
+        return
+    # SEM_FAILCRITICALERRORS (0x0001) | SEM_NOGPFAULTERRORBOX (0x0002) | SEM_NOOPENFILEERRORBOX (0x8000)
+    flags = 0x0001 | 0x0002 | 0x8000
+    prev_mode: int | None = None
+    try:
+        kernel32 = getattr(ctypes, "windll", None)
+        if kernel32 is not None:
+            prev_mode = int(kernel32.kernel32.SetErrorMode(flags))
+    except Exception:
+        prev_mode = None
+    try:
+        yield
+    finally:
+        if prev_mode is not None:
+            try:
+                ctypes.windll.kernel32.SetErrorMode(prev_mode)
+            except Exception:
+                pass
+
+
 class PiperStdioClient:
     """
     Process-isolated client for the optional user-downloaded `piper-helper.exe --stdio`
@@ -373,12 +494,14 @@ class PiperStdioClient:
             "stdout": subprocess.PIPE,
             "stderr": subprocess.DEVNULL,
             "bufsize": 0,
+            "env": _build_piper_subprocess_env(exe_path),
         }
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
         try:
-            self._proc = subprocess.Popen(cmd, **popen_kwargs)
+            with _suppress_windows_error_dialogs():
+                self._proc = subprocess.Popen(cmd, **popen_kwargs)
             self._last_used = self._clock()
             self._shutdown_sent = False
             return self._proc
@@ -1110,13 +1233,15 @@ def _synthesize_piper_cli_sync(
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "cwd": str(exe_path.parent),
+            "env": _build_piper_subprocess_env(exe_path),
             "timeout": max(5.0, float(settings.tts_timeout_seconds)),
         }
         if os.name == "nt":
             run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
         try:
-            completed = subprocess.run(cmd, **run_kwargs)
+            with _suppress_windows_error_dialogs():
+                completed = subprocess.run(cmd, **run_kwargs)
         except subprocess.TimeoutExpired as exc:
             raise TTSSynthesisError("Piper synthesis timed out.") from exc
         except OSError as exc:

@@ -986,3 +986,111 @@ fn task_ae_saved_bind_host_and_bundled_node_env_in_service_specs() {
 
     let _ = fs::remove_dir_all(&temp_root);
 }
+
+/// Permanent Task AG regression guard:
+/// Verifies canonical `runtime-bind.json` path parity between Dev checkout layout and
+/// Installed/Packaged layout (`runtime/python/python.exe` + `runtime/backend/app/main.py`)
+/// and verifies `OPENSOLEN_DATA_DIR` is injected into the backend service spec.
+#[test]
+fn task_ag_installed_and_dev_bind_host_path_parity() {
+    use crate::services::{
+        build_service_specs_with_tokens, resolve_app_data_dir_with_env,
+        resolve_saved_bind_host_with_env, ServiceKind, RUNTIME_BIND_FILENAME,
+    };
+
+    let base = std::env::temp_dir().join(format!(
+        "opensolen-task-ag-parity-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+
+    // 1. Dev checkout layout -> <dev_root>/data/runtime-bind.json
+    let dev_root = base.join("dev");
+    fs::create_dir_all(dev_root.join("backend").join("app")).unwrap();
+    fs::write(dev_root.join("backend").join("app").join("main.py"), b"").unwrap();
+    fs::create_dir_all(dev_root.join("data")).unwrap();
+    fs::write(
+        dev_root.join("data").join(RUNTIME_BIND_FILENAME),
+        r#"{"bind_host":"0.0.0.0"}"#,
+    )
+    .unwrap();
+
+    let dev_data = resolve_app_data_dir_with_env(&dev_root, None, None);
+    assert_eq!(dev_data, dev_root.join("data"));
+    let (dev_host, dev_path) = resolve_saved_bind_host_with_env(&dev_root, None, None);
+    assert_eq!(dev_host, "0.0.0.0");
+    assert_eq!(dev_path, dev_root.join("data").join(RUNTIME_BIND_FILENAME));
+
+    // Also verify build_service_specs_with_tokens injects OPENSOLEN_DATA_DIR & OPENSOLEN_BIND_HOST
+    let dev_specs = build_service_specs_with_tokens(&dev_root, Some("rtok"), Some("itok"));
+    let dev_backend = dev_specs
+        .iter()
+        .find(|s| s.kind == ServiceKind::Backend)
+        .expect("backend spec must exist");
+    let dev_env_data_dir = dev_backend
+        .env
+        .iter()
+        .find(|(k, _)| k == "OPENSOLEN_DATA_DIR")
+        .map(|(_, v)| PathBuf::from(v))
+        .expect("backend spec must inject OPENSOLEN_DATA_DIR");
+    assert_eq!(dev_env_data_dir, dev_root.join("data"));
+    let dev_env_bind = dev_backend
+        .env
+        .iter()
+        .find(|(k, _)| k == "OPENSOLEN_BIND_HOST")
+        .map(|(_, v)| v.as_str());
+    assert_eq!(dev_env_bind, Some("0.0.0.0"));
+
+    // 2. Installed/packaged layout -> %LOCALAPPDATA%\OpenSolen\runtime-bind.json (zero env mutation!)
+    let install_root = base.join("installed");
+    fs::create_dir_all(install_root.join("runtime").join("python")).unwrap();
+    fs::write(
+        install_root.join("runtime").join("python").join("python.exe"),
+        b"",
+    )
+    .unwrap();
+    fs::create_dir_all(install_root.join("runtime").join("backend").join("app")).unwrap();
+    fs::write(
+        install_root
+            .join("runtime")
+            .join("backend")
+            .join("app")
+            .join("main.py"),
+        b"",
+    )
+    .unwrap();
+
+    let local_app_data = base.join("LocalAppData");
+    let app_data_dir = local_app_data.join("OpenSolen");
+    fs::create_dir_all(&app_data_dir).unwrap();
+    fs::write(
+        app_data_dir.join(RUNTIME_BIND_FILENAME),
+        r#"{"bind_host":"0.0.0.0"}"#,
+    )
+    .unwrap();
+
+    let lad_str = local_app_data.to_string_lossy().into_owned();
+    let resolved_data = resolve_app_data_dir_with_env(&install_root, None, Some(&lad_str));
+    let (installed_host, installed_path) =
+        resolve_saved_bind_host_with_env(&install_root, None, Some(&lad_str));
+
+    assert_eq!(resolved_data, app_data_dir);
+    assert_eq!(installed_host, "0.0.0.0");
+    assert_eq!(installed_path, app_data_dir.join(RUNTIME_BIND_FILENAME));
+
+    // Explicit OPENSOLEN_DATA_DIR override takes precedence over LOCALAPPDATA
+    let override_dir = base.join("CustomDataDir");
+    fs::create_dir_all(&override_dir).unwrap();
+    fs::write(
+        override_dir.join(RUNTIME_BIND_FILENAME),
+        r#"{"bind_host":"127.0.0.1"}"#,
+    )
+    .unwrap();
+    let ov_str = override_dir.to_string_lossy().into_owned();
+    let (ov_host, ov_path) =
+        resolve_saved_bind_host_with_env(&install_root, Some(&ov_str), Some(&lad_str));
+    assert_eq!(ov_host, "127.0.0.1");
+    assert_eq!(ov_path, override_dir.join(RUNTIME_BIND_FILENAME));
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -2485,9 +2485,14 @@ export interface RemoteAccessNetworkInfo {
   remote_access_enabled: boolean;
   passphrase_configured: boolean;
   bind_host: string;
+  active_bind_host?: string;
   configured_bind_host?: string;
   port: number;
   restart_required_for_bind: boolean;
+  tailscale_ip?: string | null;
+  tailscale_url?: string | null;
+  lan_ip?: string | null;
+  lan_url?: string | null;
   tailscale: {
     installed: boolean;
     connected: boolean;

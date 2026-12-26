@@ -123,6 +123,8 @@ class BrowserLiveSession:
     viewport_width: int = 1280
     viewport_height: int = 720
     control_mode: ControlMode = "agent"
+    status: Literal["idle", "browsing"] = "idle"
+    agent_browsing: bool = False
     last_frame_b64: Optional[str] = None
     last_frame_mime: str = "image/png"
     status_text: str = ""
@@ -146,6 +148,8 @@ class BrowserLiveSession:
             "viewport_width": self.viewport_width,
             "viewport_height": self.viewport_height,
             "control_mode": self.control_mode,
+            "status": self.status,
+            "agent_browsing": self.agent_browsing,
             "last_frame_mime": self.last_frame_mime,
             "status_text": self.status_text,
             "updated_at": self.updated_at,
@@ -246,6 +250,29 @@ class BrowserLiveBroker:
             return False
         return session.control_mode == "user" and not session.agent_can_proceed.is_set()
 
+    def is_agent_browsing(self, conversation_id: str) -> bool:
+        cid = str(conversation_id or "").strip()
+        session = self._sessions.get(cid)
+        if session is None:
+            return False
+        return bool(session.agent_browsing or session.status == "browsing")
+
+    def mark_agent_idle(self, conversation_id: str) -> dict[str, Any]:
+        """
+        Transition the live browser session back to free user browsing when an
+        agent turn finishes, errors, or is stopped — keeping the current webpage open.
+        """
+        session = self.get_or_create_session(conversation_id)
+        session.status = "idle"
+        session.agent_browsing = False
+        session.control_mode = "user"
+        session.status_text = ""
+        session.agent_can_proceed.set()
+        session.updated_at = _utc_now_iso()
+        state = session.to_dict(include_frame=False)
+        self._broadcast(session, "control", state)
+        return state
+
     def consume_handback_note(self, conversation_id: str) -> Optional[str]:
         cid = str(conversation_id or "").strip()
         session = self._sessions.get(cid)
@@ -309,10 +336,21 @@ class BrowserLiveBroker:
         viewport_width: Optional[int] = None,
         viewport_height: Optional[int] = None,
         activate: bool = True,
+        status: Optional[Literal["idle", "browsing"]] = None,
+        agent_browsing: Optional[bool] = None,
     ) -> dict[str, Any]:
         session = self.get_or_create_session(conversation_id)
         if activate:
             session.active = True
+        if status is not None:
+            session.status = status
+            session.agent_browsing = status == "browsing" if agent_browsing is None else bool(agent_browsing)
+            if status == "browsing" and session.control_mode != "user":
+                session.control_mode = "agent"
+                session.agent_can_proceed.set()
+        elif agent_browsing is not None:
+            session.agent_browsing = bool(agent_browsing)
+            session.status = "browsing" if session.agent_browsing else "idle"
         if url is not None and str(url).strip():
             session.url = str(url).strip()
         if title is not None and str(title).strip():

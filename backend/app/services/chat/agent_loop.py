@@ -43,6 +43,10 @@ from app.services.files.service import save_image_file
 from app.services.llm.freellmapi_client import FreeLLMAPIError, freellmapi_client
 
 logger = logging.getLogger(__name__)
+from app.services.mcp.compactor import (
+    compact_playwright_output,
+    summarize_browser_tool_step,
+)
 from app.services.mcp.manager import (
     IMAGE_CAPTURED_PLACEHOLDER,
     mcp_manager,
@@ -340,6 +344,77 @@ def _truncate_oversized_history_messages(
     return out
 
 
+def normalize_tool_call_signature(tool_name: str, parsed_args: Any) -> tuple[str, str]:
+    """Canonical `(tool_name, sorted_json_args)` signature for duplicate-call detection."""
+    name = str(tool_name or "").strip()
+    try:
+        norm_args = json.dumps(parsed_args if parsed_args is not None else {}, sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:
+        norm_args = str(parsed_args)
+    return (name, norm_args)
+
+
+def prune_rolling_tool_history(
+    messages: list[dict[str, Any]],
+    *,
+    max_old_non_browser_chars: int = 2_500,
+) -> list[dict[str, Any]]:
+    """
+    Rolling historical tool-result pruner (Task AA):
+    - Compacts EVERY older `playwright__browser_*` (or `playwright__*`) tool message
+      (all except the single most recent browser tool message) into a crisp 1-line
+      summary so multi-step browsing never compounds huge DOM snapshots.
+    - Caps older non-browser tool messages (from earlier turns before the last user
+      message) exceeding `max_old_non_browser_chars` (default 2,500 chars) to a
+      concise summary.
+    - Keeps the single most recent browser tool result completely intact.
+    """
+    if not messages:
+        return []
+
+    last_browser_tool_idx = -1
+    last_user_idx = -1
+    for idx, msg in enumerate(messages):
+        role = str(msg.get("role") or "").lower()
+        if role == "user":
+            last_user_idx = idx
+        elif role == "tool":
+            tname = str(msg.get("name") or "").lower()
+            if tname.startswith("playwright__"):
+                last_browser_tool_idx = idx
+
+    pruned: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        role = str(msg.get("role") or "").lower()
+        if role != "tool":
+            pruned.append(msg)
+            continue
+        tname = str(msg.get("name") or "")
+        content = msg.get("content")
+        if not isinstance(content, str):
+            pruned.append(msg)
+            continue
+        if tname.lower().startswith("playwright__"):
+            if idx != last_browser_tool_idx:
+                if not content.startswith("[Earlier browser step compacted:"):
+                    summary = summarize_browser_tool_step(tname, content)
+                    pruned.append({**msg, "content": summary})
+                else:
+                    pruned.append(msg)
+            else:
+                pruned.append(msg)
+        elif idx < last_user_idx and len(content) > max_old_non_browser_chars:
+            omitted = len(content) - max_old_non_browser_chars
+            condensed = (
+                content[:max_old_non_browser_chars].rstrip()
+                + f"\n[... earlier tool result compacted ({omitted} chars omitted) ...]"
+            )
+            pruned.append({**msg, "content": condensed})
+        else:
+            pruned.append(msg)
+    return pruned
+
+
 def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
     if isinstance(raw_args, dict):
         return raw_args
@@ -605,6 +680,8 @@ async def run_agentic_stream(
     approval_timeout_seconds: Optional[float] = None,
     web_search_sources: Optional[list[dict[str, Any]]] = None,
     web_search_query: Optional[str] = None,
+    browser_open: bool = False,
+    browser_url: Optional[str] = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """
     Yield `(event_name, payload_dict)` pairs for SSE streaming while running
@@ -646,7 +723,11 @@ async def run_agentic_stream(
         model=active_model,
         max_tokens=history_budget,
     )
-    smart_groups = detect_smart_tool_groups(working_messages, agent_mode=agent_mode)
+    smart_groups = detect_smart_tool_groups(
+        working_messages,
+        agent_mode=agent_mode,
+        browser_open=browser_open,
+    )
     if "get_openai_tools" in mcp_manager.__dict__:
         active_tools = list(mcp_manager.get_openai_tools())
     elif agent_mode:
@@ -655,10 +736,23 @@ async def run_agentic_stream(
         scoped_servers = select_relevant_server_ids(
             working_messages,
             agent_mode=False,
+            browser_open=browser_open,
         )
         active_tools = list(mcp_manager.get_openai_tools(server_ids=scoped_servers))
     else:
         active_tools = []
+
+    if browser_open and browser_url and str(browser_url).strip() and (agent_mode or smart_groups["playwright"]):
+        safe_browser_url = str(browser_url).strip()[:500]
+        working_messages = list(working_messages) + [
+            {
+                "role": "system",
+                "content": (
+                    f"Live embedded browser context: the user currently has the browser pane open at {safe_browser_url}. "
+                    "Use Playwright tools directly if the user asks to inspect or interact with it."
+                ),
+            }
+        ]
 
     existing_tool_names = {
         str((t.get("function") or {}).get("name") or "") for t in active_tools if isinstance(t, dict)
@@ -683,6 +777,7 @@ async def run_agentic_stream(
     pseudo_search_executed = False
     active_web_sources: list[dict[str, Any]] = list(web_search_sources or [])
     active_web_query = web_search_query or ""
+    last_succeeded_tool_sig: Optional[tuple[str, str]] = None
 
     for round_idx in range(1, max_rounds + 1):
         if cancel_event.is_set() or await _is_disconnected(request):
@@ -708,9 +803,10 @@ async def run_agentic_stream(
             stream_exc: Optional[Exception] = None
             attempted_models.add(active_model)
 
+            pruned_working = prune_rolling_tool_history(working_messages)
             if continuation_mode and round_text_parts:
                 already_so_far = "".join(round_text_parts)
-                turn_messages = list(working_messages) + [
+                turn_messages = list(pruned_working) + [
                     {"role": "assistant", "content": already_so_far},
                     {
                         "role": "system",
@@ -721,7 +817,7 @@ async def run_agentic_stream(
                     },
                 ]
             else:
-                turn_messages = working_messages
+                turn_messages = pruned_working
 
             payload: dict[str, Any] = {
                 "model": active_model,
@@ -1581,6 +1677,33 @@ async def run_agentic_stream(
                     )
                     continue
 
+            # 2a. Consecutive duplicate tool-call guard (Task AA): short-circuit identical back-to-back calls
+            call_sig = normalize_tool_call_signature(tool_name, parsed_args)
+            if last_succeeded_tool_sig is not None and call_sig == last_succeeded_tool_sig:
+                dup_hint = (
+                    f"[Duplicate tool call skipped: '{tool_name}' with identical arguments just succeeded above. "
+                    "Use the result already in context and proceed to the next step or answer the user.]"
+                )
+                yield (
+                    "tool_result",
+                    {
+                        "id": call_id,
+                        "name": tool_name,
+                        "summary": "Skipped duplicate consecutive tool call",
+                        "result_preview": dup_hint,
+                        "ok": True,
+                    },
+                )
+                working_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name,
+                        "content": dup_hint,
+                    }
+                )
+                continue
+
             # 2b. Live Browser control handoff: ensure desktop embedded browser is open & visible, and pause cleanly if user took control
             browser_handback_note: Optional[str] = None
             if server_id == "playwright":
@@ -1595,6 +1718,8 @@ async def run_agentic_stream(
                         url=initial_url or None,
                         status_text="Agent browsing…",
                         activate=True,
+                        status="browsing",
+                        agent_browsing=True,
                     )
                     yield (
                         "browser_state",
@@ -1666,7 +1791,12 @@ async def run_agentic_stream(
                     raw_output_text, ok, raw_tool_images = tool_res
                 else:
                     raw_output_text, ok = tool_res
-                output_text = _bound_tool_output(raw_output_text)
+                output_text = (
+                    compact_playwright_output(raw_output_text, tool_name=tool_name)
+                    if server_id == "playwright"
+                    else _bound_tool_output(raw_output_text)
+                )
+                last_succeeded_tool_sig = call_sig if ok else None
             finally:
                 if not cancel_waiter.done():
                     cancel_waiter.cancel()
@@ -1722,6 +1852,8 @@ async def run_agentic_stream(
                         title=page_title,
                         status_text="Agent browsing…",
                         activate=True,
+                        status="browsing",
+                        agent_browsing=True,
                     )
                 elif browser_live_broker.has_desktop_cdp:
                     browser_live_broker.publish_frame(
@@ -1730,6 +1862,8 @@ async def run_agentic_stream(
                         title=page_title,
                         status_text="Agent browsing…",
                         activate=True,
+                        status="browsing",
+                        agent_browsing=True,
                     )
                 else:
                     await browser_live_broker.capture_live_frame(
@@ -1739,6 +1873,15 @@ async def run_agentic_stream(
                         fallback_title=page_title,
                         status_text="Agent browsing…",
                         broadcast=True,
+                    )
+                    browser_live_broker.publish_frame(
+                        conversation_id,
+                        url=page_url,
+                        title=page_title,
+                        status_text="Agent browsing…",
+                        activate=True,
+                        status="browsing",
+                        agent_browsing=True,
                     )
                 yield (
                     "browser_state",
@@ -1800,7 +1943,7 @@ async def run_agentic_stream(
         async for _used_model, chunk in _stream_with_fallback(
             {
                 "model": active_model,
-                "messages": working_messages,
+                "messages": prune_rolling_tool_history(working_messages),
                 "temperature": temperature,
                 "stream": True,
             },

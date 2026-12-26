@@ -834,3 +834,57 @@ fn no_webview_window_extractor_or_lookup_in_multi_webview_app() {
         lookup_violations.join("\n")
     );
 }
+
+/// Permanent Task AA regression guard:
+/// `normalize_logical_bounds` must clamp child WebView2 bounds cleanly within the parent window's
+/// logical client size (`inner_size / scale_factor`) and NEVER double-scale at 1.0, 1.25, 1.5, or 2.0.
+#[test]
+fn embedded_browser_bounds_normalization_clamps_without_double_scaling() {
+    use crate::live_browser::normalize_logical_bounds;
+
+    // A 1280x720 logical window across 100%, 125%, 150%, and 200% Windows DPI scaling
+    let scales = [1.0_f64, 1.25_f64, 1.5_f64, 2.0_f64];
+    for scale in scales {
+        let phys_w = (1280.0 * scale).round() as u32;
+        let phys_h = (720.0 * scale).round() as u32;
+
+        // Standard split-pane logical rect must stay exact logical coordinates (never multiplied by scale)
+        let (pos, size) =
+            normalize_logical_bounds(520.0, 96.0, 680.0, 580.0, Some((phys_w, phys_h)), scale);
+        assert!(
+            (pos.x - 520.0).abs() < 1e-6 && (pos.y - 96.0).abs() < 1e-6,
+            "scale={scale}: expected logical pos (520, 96), got ({}, {})",
+            pos.x,
+            pos.y
+        );
+        assert!(
+            (size.width - 680.0).abs() < 1e-6 && (size.height - 580.0).abs() < 1e-6,
+            "scale={scale}: expected logical size (680, 580), got ({}, {})",
+            size.width,
+            size.height
+        );
+
+        // Overflowing right/bottom edge must clamp cleanly inside the parent logical client rect
+        let (clamped_pos, clamped_size) =
+            normalize_logical_bounds(1000.0, 600.0, 600.0, 400.0, Some((phys_w, phys_h)), scale);
+        assert!(clamped_pos.x >= 0.0 && clamped_pos.y >= 0.0);
+        assert!(
+            clamped_pos.x + clamped_size.width <= 1280.0 + 1e-6,
+            "scale={scale}: right edge {} exceeded logical width 1280",
+            clamped_pos.x + clamped_size.width
+        );
+        assert!(
+            clamped_pos.y + clamped_size.height <= 720.0 + 1e-6,
+            "scale={scale}: bottom edge {} exceeded logical height 720",
+            clamped_pos.y + clamped_size.height
+        );
+
+        // Negative / out-of-window origin clamps to >= 0.0 and stays within window bounds
+        let (neg_pos, neg_size) =
+            normalize_logical_bounds(-50.0, -20.0, 500.0, 400.0, Some((phys_w, phys_h)), scale);
+        assert_eq!(neg_pos.x, 0.0);
+        assert_eq!(neg_pos.y, 0.0);
+        assert_eq!(neg_size.width, 500.0);
+        assert_eq!(neg_size.height, 400.0);
+    }
+}

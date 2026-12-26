@@ -29,6 +29,7 @@ import {
   ToolApprovalRequest,
   resolveApiUrl,
 } from '../api/opensolen';
+import { AutoContinueBar } from './AutoContinueBar';
 import {
   DialogBackdrop,
   DialogClose,
@@ -696,27 +697,30 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   </div>
                 )}
                 {!isLastStreaming && msg.incomplete && (
-                  <div
-                    data-testid="incomplete-recovery-banner"
-                    className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] px-3.5 py-2.5 text-xs"
-                  >
-                    <span className="text-[var(--text-secondary)]">
-                      {msg.incompleteReason === 'rate_limit'
-                        ? 'Paused — model rate limit reached. Your progress above was saved.'
-                        : 'Paused before completion. Your progress above was saved.'}
-                    </span>
-                    {onContinue && (
-                      <button
-                        type="button"
-                        disabled={isGenerating}
-                        onClick={() => onContinue(msg)}
-                        data-testid="continue-generation-btn"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 transition-all disabled:opacity-50"
-                      >
-                        <span>Continue</span>
-                      </button>
-                    )}
-                  </div>
+                  onContinue ? (
+                    <AutoContinueBar
+                      onContinue={() => onContinue(msg)}
+                      disabled={isGenerating}
+                      durationSeconds={10}
+                      conversationKey={msg.id}
+                      reasonText={
+                        msg.incompleteReason === 'rate_limit'
+                          ? 'Paused — model rate limit reached. Your progress above was saved.'
+                          : 'Paused before completion. Your progress above was saved.'
+                      }
+                    />
+                  ) : (
+                    <div
+                      data-testid="incomplete-recovery-banner"
+                      className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] px-3.5 py-2.5 text-xs"
+                    >
+                      <span className="text-[var(--text-secondary)]">
+                        {msg.incompleteReason === 'rate_limit'
+                          ? 'Paused — model rate limit reached. Your progress above was saved.'
+                          : 'Paused before completion. Your progress above was saved.'}
+                      </span>
+                    </div>
+                  )
                 )}
                 {msg.memoryUpdates && msg.memoryUpdates.length > 0 && (
                   <div

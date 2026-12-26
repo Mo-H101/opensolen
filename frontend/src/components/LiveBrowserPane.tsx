@@ -82,6 +82,8 @@ export interface LiveBrowserPaneProps {
   overlayObscured?: boolean;
   isResizing?: boolean;
   rightPaneWidthPct?: number;
+  isAgentBrowsing?: boolean;
+  onUrlChange?: (url: string) => void;
 }
 
 const FORWARDED_KEYS = new Set([
@@ -111,6 +113,8 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
   overlayObscured = false,
   isResizing = false,
   rightPaneWidthPct,
+  isAgentBrowsing,
+  onUrlChange,
 }) => {
   const isNativeDesktop = isTauriDesktop();
 
@@ -136,6 +140,17 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
   const isResizingRef = useRef<boolean>(isResizing);
   isResizingRef.current = isResizing;
   const wasResizingRef = useRef<boolean>(false);
+  const onUrlChangeRef = useRef(onUrlChange);
+  onUrlChangeRef.current = onUrlChange;
+  const [legacyAgentSession, setLegacyAgentSession] = useState<boolean>(() =>
+    Boolean(
+      isAgentBrowsing === undefined &&
+        initialState?.status !== 'idle' &&
+        initialState?.agent_browsing !== false &&
+        (initialState?.control_mode === 'agent' ||
+          /agent browsing/i.test(initialState?.status_text || ''))
+    )
+  );
 
   // Sync when initialState updates from parent (e.g., new browser_state event or side-browser click)
   useEffect(() => {
@@ -154,6 +169,11 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
     if (initialState.url) {
       setUrlInput(initialState.url);
     }
+    if (initialState.status === 'browsing' || initialState.agent_browsing === true) {
+      setLegacyAgentSession(true);
+    } else if (initialState.status === 'idle' || initialState.agent_browsing === false) {
+      setLegacyAgentSession(false);
+    }
   }, [initialState]);
 
   // Native Desktop Child WebView2 lifecycle: open, register CDP with backend, sync bounds & navigation events
@@ -165,12 +185,13 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
     const getViewportRect = () => {
       const el = nativeViewportRef.current;
       if (!el) return { left: 0, top: 0, width: 640, height: 480 };
+      // Pass raw CSS logical pixels from getBoundingClientRect() — NEVER multiply by devicePixelRatio.
       const rect = el.getBoundingClientRect();
       return {
         left: Math.max(0, Math.round(rect.left)),
         top: Math.max(0, Math.round(rect.top)),
-        width: Math.max(320, Math.round(rect.width || 640)),
-        height: Math.max(240, Math.round(rect.height || 480)),
+        width: Math.max(1, Math.round(rect.width || 640)),
+        height: Math.max(1, Math.round(rect.height || 480)),
       };
     };
 
@@ -232,6 +253,7 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
       if (cancelled) return;
       if (payload.url) {
         setUrlInput(payload.url);
+        onUrlChangeRef.current?.(payload.url);
       }
       setState((prev) => ({
         conversation_id: prev?.conversation_id || conversationId,
@@ -240,7 +262,9 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
         title: payload.title || prev?.title || '',
         viewport_width: prev?.viewport_width || 1280,
         viewport_height: prev?.viewport_height || 720,
-        control_mode: prev?.control_mode || 'agent',
+        control_mode: prev?.control_mode || 'user',
+        status: prev?.status,
+        agent_browsing: prev?.agent_browsing,
         status_text: prev?.status_text || '',
         updated_at: new Date().toISOString(),
       }));
@@ -282,27 +306,40 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
     if (!wasResizingRef.current) return;
     wasResizingRef.current = false;
     let cancelled = false;
+    let settleTimerId: number | null = null;
+
+    const syncBoundsAndShow = async () => {
+      if (cancelled || isResizingRef.current) return;
+      const el = nativeViewportRef.current;
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        await setEmbeddedBrowserBounds(
+          Math.max(0, Math.round(rect.left)),
+          Math.max(0, Math.round(rect.top)),
+          Math.max(1, Math.round(rect.width || 640)),
+          Math.max(1, Math.round(rect.height || 480))
+        ).catch(() => {});
+      }
+      if (!cancelled && !overlayObscuredRef.current && !isResizingRef.current) {
+        await setEmbeddedBrowserVisible(true).catch(() => {});
+      }
+    };
+
     const rafId = window.requestAnimationFrame(() => {
       if (cancelled) return;
-      void (async () => {
-        const el = nativeViewportRef.current;
-        if (el) {
-          const rect = el.getBoundingClientRect();
-          await setEmbeddedBrowserBounds(
-            Math.max(0, Math.round(rect.left)),
-            Math.max(0, Math.round(rect.top)),
-            Math.max(320, Math.round(rect.width || 640)),
-            Math.max(240, Math.round(rect.height || 480))
-          ).catch(() => {});
+      void syncBoundsAndShow();
+      settleTimerId = window.setTimeout(() => {
+        if (!cancelled) {
+          void syncBoundsAndShow();
         }
-        if (!cancelled && !overlayObscuredRef.current && !isResizingRef.current) {
-          await setEmbeddedBrowserVisible(true).catch(() => {});
-        }
-      })();
+      }, 60);
     });
     return () => {
       cancelled = true;
       window.cancelAnimationFrame(rafId);
+      if (settleTimerId !== null) {
+        window.clearTimeout(settleTimerId);
+      }
     };
   }, [isNativeDesktop, isResizing]);
 
@@ -315,14 +352,19 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
     void setEmbeddedBrowserBounds(
       Math.max(0, Math.round(rect.left)),
       Math.max(0, Math.round(rect.top)),
-      Math.max(320, Math.round(rect.width || 640)),
-      Math.max(240, Math.round(rect.height || 480))
+      Math.max(1, Math.round(rect.width || 640)),
+      Math.max(1, Math.round(rect.height || 480))
     ).catch(() => {});
   }, [isNativeDesktop, isResizing, rightPaneWidthPct]);
 
-  // Hide/show native child webview whenever an HTML overlay modal/drawer/menu is open
+  // Hide/show native child webview whenever an HTML overlay modal/drawer/menu opens or closes
+  // (never race ahead of the post-resize bounds-before-visible effect when only isResizing flips).
+  const prevOverlayObscuredRef = useRef<boolean>(overlayObscured);
   useEffect(() => {
+    const prevObscured = prevOverlayObscuredRef.current;
+    prevOverlayObscuredRef.current = overlayObscured;
     if (!isNativeDesktop || isResizing) return;
+    if (prevObscured === overlayObscured) return;
     void setEmbeddedBrowserVisible(!overlayObscured).catch(() => {});
   }, [isNativeDesktop, overlayObscured, isResizing]);
 
@@ -385,7 +427,16 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
     };
   }, []);
 
-  const controlMode = state?.control_mode ?? 'agent';
+  const effectiveAgentBrowsing = (
+    isAgentBrowsing !== undefined
+      ? isAgentBrowsing
+      : state?.status === 'browsing' || state?.agent_browsing === true
+      ? true
+      : state?.status === 'idle' || state?.agent_browsing === false
+      ? false
+      : legacyAgentSession
+  );
+  const controlMode = effectiveAgentBrowsing ? (state?.control_mode ?? 'agent') : 'user';
   const isUserControl = controlMode === 'user';
   const frameB64 = state?.last_frame_b64 || null;
   const frameMime = state?.last_frame_mime || 'image/png';
@@ -402,6 +453,7 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
         if (isNativeDesktop) {
           if (payload.action === 'navigate' && payload.url) {
             await embeddedBrowserNavigate(payload.url);
+            onUrlChangeRef.current?.(payload.url);
             setState((prev) =>
               prev ? { ...prev, url: payload.url || prev.url } : prev
             );
@@ -550,49 +602,53 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
             <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
               {state?.title || 'Live Browser'}
             </span>
-            {isUserControl ? (
-              <span
-                data-testid="browser-status-badge"
-                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border border-[var(--border-interactive)] bg-[var(--accent-tint)] text-[var(--accent-text)] shrink-0"
-              >
-                <Hand className="w-3 h-3" aria-hidden="true" />
-                <span>You have control</span>
-              </span>
-            ) : (
-              <span
-                data-testid="browser-status-badge"
-                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] shrink-0"
-              >
+            {effectiveAgentBrowsing && (
+              isUserControl ? (
                 <span
-                  aria-hidden="true"
-                  className="w-2 h-2 rounded-full bg-[var(--accent-fill)] animate-pulse"
-                />
-                <span>Agent browsing…</span>
-              </span>
+                  data-testid="browser-status-badge"
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border border-[var(--border-interactive)] bg-[var(--accent-tint)] text-[var(--accent-text)] shrink-0"
+                >
+                  <Hand className="w-3 h-3" aria-hidden="true" />
+                  <span>You have control</span>
+                </span>
+              ) : (
+                <span
+                  data-testid="browser-status-badge"
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] shrink-0"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="w-2 h-2 rounded-full bg-[var(--accent-fill)] animate-pulse"
+                  />
+                  <span>Agent browsing…</span>
+                </span>
+              )
             )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              data-testid="browser-control-toggle"
-              disabled={togglingControl}
-              onClick={() => void handleToggleControl()}
-              className={
-                isUserControl
-                  ? 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:opacity-60'
-                  : 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-[var(--border-interactive)] bg-[var(--bg-l2)] hover:bg-[var(--bg-l3)] text-[var(--text-primary)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:opacity-60'
-              }
-            >
-              {togglingControl ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-              ) : isUserControl ? (
-                <Play className="w-3.5 h-3.5" aria-hidden="true" />
-              ) : (
-                <Hand className="w-3.5 h-3.5" aria-hidden="true" />
-              )}
-              <span>{isUserControl ? 'Hand back control' : 'Take over control'}</span>
-            </button>
+            {effectiveAgentBrowsing && (
+              <button
+                type="button"
+                data-testid="browser-control-toggle"
+                disabled={togglingControl}
+                onClick={() => void handleToggleControl()}
+                className={
+                  isUserControl
+                    ? 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:opacity-60'
+                    : 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-[var(--border-interactive)] bg-[var(--bg-l2)] hover:bg-[var(--bg-l3)] text-[var(--text-primary)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:opacity-60'
+                }
+              >
+                {togglingControl ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : isUserControl ? (
+                  <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <Hand className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>{isUserControl ? 'Hand back control' : 'Take over control'}</span>
+              </button>
+            )}
 
             <button
               type="button"

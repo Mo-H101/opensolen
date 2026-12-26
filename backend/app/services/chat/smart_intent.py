@@ -72,6 +72,40 @@ _FILESYSTEM_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_BROWSER_DOMAIN_TOKEN = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|io|dev|ai|co|edu|gov|app|gg|tv|me|us|uk|de|fr|ca|au|jp|in|info|biz|shop|store|news|xyz)"
+
+_BROWSER_KNOWN_SITES = (
+    r"(?:amazon|youtube|github|reddit|google|twitter|wikipedia|ebay|linkedin|gmail|"
+    r"netflix|spotify|twitch|stackoverflow|hacker\s+news|walmart|target|best\s+buy|"
+    r"etsy|craigslist|instagram|facebook|tiktok|pinterest|yelp|airbnb|expedia|booking|"
+    r"duckduckgo|bing|yahoo|cnn|bbc|nytimes|espn)"
+)
+
+_BROWSER_NAV_VERB_RE = re.compile(
+    rf"\b(?:open|go\s+to|visit|browse\s+to|navigate\s+to|load|launch|head\s+to|pull\s+up)\s+"
+    rf"(?:https?://\S+|{_BROWSER_DOMAIN_TOKEN}(?:/\S*)?|(?:the\s+)?(?:{_BROWSER_KNOWN_SITES}|website|webpage|url|site|browser)\b)",
+    re.IGNORECASE,
+)
+
+_BROWSER_SITE_INTERACTION_RE = re.compile(
+    rf"\b(?:search\s+(?:on\s+)?(?:{_BROWSER_DOMAIN_TOKEN}|{_BROWSER_KNOWN_SITES})\s+for\b|"
+    rf"(?:log\s*in|sign\s*in)\s+(?:to\s+)?(?:https?://\S+|{_BROWSER_DOMAIN_TOKEN}|{_BROWSER_KNOWN_SITES}|the\s+(?:site|page|website))\b|"
+    rf"(?:click|tap)\s+(?:on\s+)?(?:the\s+)?[^\n]{{1,60}}\b(?:on\s+(?:{_BROWSER_DOMAIN_TOKEN}|{_BROWSER_KNOWN_SITES}|the\s+page)|button|link|tab|menu)\b|"
+    rf"fill\s+(?:out|in)\s+(?:the\s+)?(?:form|field|input|checkout|login|search)|"
+    rf"type\s+[^\n]{{1,80}}\binto\s+(?:the\s+)?(?:search|box|field|input|bar|form)|"
+    rf"(?:take\s+a\s+|capture\s+a\s+)?screenshot|playwright|headless\s+browser)",
+    re.IGNORECASE,
+)
+
+_BROWSER_OPEN_PAGE_REF_RE = re.compile(
+    r"\b(?:click\s+(?:on\s+)?|scroll\s+(?:down|up|to\s+)|fill\s+(?:out|in)\b|"
+    r"type\s+.+\binto\b|press\s+(?:enter|tab|escape)|"
+    r"(?:check|read|inspect|summarize|what'?s\s+on|look\s+at)\s+(?:the\s+|this\s+)?(?:page|screen|tab|site|browser|webpage)|"
+    r"on\s+(?:the|this)\s+(?:current\s+)?(?:page|site|tab|browser)|"
+    r"go\s+(?:back|forward)|reload\s+(?:the\s+)?page|refresh\s+(?:the\s+)?page)",
+    re.IGNORECASE,
+)
+
 _BROWSER_INTENT_RE = re.compile(
     r"(?:https?://\S+|\b(?:open\s+(?:the\s+)?(?:website|webpage|page|url|site|browser)|"
     r"visit\s+(?:the\s+)?(?:website|url|site|page)|"
@@ -327,10 +361,47 @@ def build_contextual_search_query(
     return raw[:200]
 
 
+def needs_live_browser(message: str, browser_open: bool = False) -> bool:
+    """
+    Fast, deterministic detector for interactive live-browser intent in Chat / Mode: Auto.
+
+    Returns True for direct navigation verbs ("open amazon.com", "go to github.com",
+    "visit reddit.com", "open youtube", "load https://...") and page interactions
+    ("search on amazon for ...", "click ...", "fill out ...", "type ... into ...",
+    "log in to ...", or page-relative commands when `browser_open=True`).
+
+    Returns False for casual greetings, general info queries ("What is the NYC weather?",
+    "Who won the game?", "Summarize React 19"), local file intents, or explicit
+    negative Playwright hints.
+    """
+    text = (message or "").strip()
+    if not text or len(text) < 3:
+        return False
+    if _CASUAL_GREETING_RE.match(text):
+        return False
+    if _NEGATIVE_PLAYWRIGHT_RE.search(text):
+        return False
+    # Do not confuse local workspace file commands ("open my pdf", "open the file") with web browsing
+    if _FILESYSTEM_INTENT_RE.search(text) and not re.search(
+        rf"(?:https?://\S+|{_BROWSER_DOMAIN_TOKEN}|{_BROWSER_KNOWN_SITES})", text, re.IGNORECASE
+    ):
+        return False
+    if _BROWSER_NAV_VERB_RE.search(text):
+        return True
+    if _BROWSER_SITE_INTERACTION_RE.search(text):
+        return True
+    if _BROWSER_INTENT_RE.search(text):
+        return True
+    if browser_open and _BROWSER_OPEN_PAGE_REF_RE.search(text):
+        return True
+    return False
+
+
 def detect_smart_tool_groups(
     messages: list[dict[str, Any]],
     *,
     agent_mode: bool = False,
+    browser_open: bool = False,
 ) -> dict[str, bool]:
     """
     Determine which tool groups should be attached for the current turn.
@@ -389,7 +460,7 @@ def detect_smart_tool_groups(
     if _FILESYSTEM_INTENT_RE.search(window_text):
         groups["filesystem"] = True
         groups["any_mcp"] = True
-    if _BROWSER_INTENT_RE.search(latest_text) and not _NEGATIVE_PLAYWRIGHT_RE.search(latest_text):
+    if needs_live_browser(latest_text, browser_open=browser_open):
         groups["playwright"] = True
         groups["any_mcp"] = True
     if _TERMINAL_INTENT_RE.search(window_text):

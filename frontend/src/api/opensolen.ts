@@ -1820,6 +1820,8 @@ export async function streamChat(
     search_all_documents?: boolean;
     image_file_ids?: string[];
     incognito?: boolean;
+    browser_open?: boolean;
+    browser_url?: string;
   },
   callbacks: StreamCallbacks,
   signal?: AbortSignal
@@ -2635,6 +2637,8 @@ export interface BrowserLiveState {
   viewport_width: number;
   viewport_height: number;
   control_mode: BrowserControlMode;
+  status?: 'idle' | 'browsing';
+  agent_browsing?: boolean;
   last_frame_b64?: string | null;
   last_frame_mime?: string;
   has_frame?: boolean;

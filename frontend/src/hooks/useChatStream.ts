@@ -78,6 +78,8 @@ interface UseChatStreamOptions {
   onBrowserState?: (state: BrowserLiveState) => void;
   onUserDisplayNameDetected?: (name: string) => void;
   showToast: (msg: string) => void;
+  browserOpen?: boolean;
+  browserUrl?: string;
 }
 
 export function useChatStream({
@@ -108,6 +110,8 @@ export function useChatStream({
   onBrowserState,
   onUserDisplayNameDetected,
   showToast,
+  browserOpen = false,
+  browserUrl = '',
 }: UseChatStreamOptions) {
   const [isGenerating, setIsGenerating] = useState(false);
   const [streamStatus, setStreamStatus] = useState<ChatStreamStatus>('idle');
@@ -295,6 +299,8 @@ export function useChatStream({
             search_all_documents: searchAllDocs,
             image_file_ids: imageFileIds.length > 0 ? imageFileIds : undefined,
             incognito: Boolean(activeConversation?.incognito ?? incognito),
+            browser_open: browserOpen || undefined,
+            browser_url: browserOpen && browserUrl ? browserUrl : undefined,
           },
           {
             onConversation: ({ conversation_id, user_message_id, notebook_id, images, attached_files }) => {

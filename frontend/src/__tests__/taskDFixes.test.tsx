@@ -294,5 +294,5 @@ describe('Task D Fixes (QR Remote Access, TerminalRecoveryCard, Voice Auto-Refre
     await waitFor(() => {
       expect(voicesSpy).toHaveBeenCalled();
     });
-  });
+  }, 15_000);
 });

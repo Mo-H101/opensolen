@@ -321,8 +321,54 @@ pub fn sanitize_bounds(
     (LogicalPosition::new(sx, sy), LogicalSize::new(sw, sh))
 }
 
+/// Normalizes and clamps CSS logical bounds `(x, y, width, height)` within the parent window's
+/// logical client size (`inner_size / scale_factor`).
+///
+/// Crucially, this NEVER multiplies `(x, y, width, height)` by `scale_factor` — Tauri's
+/// `Webview::set_bounds(Rect { position: Logical, size: Logical })` performs the single
+/// logical-to-physical conversion internally on Windows/macOS/Linux.
+pub fn normalize_logical_bounds(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    window_physical_size: Option<(u32, u32)>,
+    scale_factor: f64,
+) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    let (pos, size) = sanitize_bounds(x, y, width, height);
+    let mut sx = pos.x;
+    let mut sy = pos.y;
+    let mut sw = size.width;
+    let mut sh = size.height;
+
+    if let Some((phys_w, phys_h)) = window_physical_size {
+        if phys_w > 0 && phys_h > 0 {
+            let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+                scale_factor
+            } else {
+                1.0
+            };
+            let win_w = (phys_w as f64) / scale;
+            let win_h = (phys_h as f64) / scale;
+            if win_w.is_finite() && win_w >= 1.0 {
+                sx = sx.clamp(0.0, (win_w - 1.0).max(0.0));
+                let avail_w = (win_w - sx).max(1.0);
+                sw = sw.min(avail_w);
+            }
+            if win_h.is_finite() && win_h >= 1.0 {
+                sy = sy.clamp(0.0, (win_h - 1.0).max(0.0));
+                let avail_h = (win_h - sy).max(1.0);
+                sh = sh.min(avail_h);
+            }
+        }
+    }
+
+    (LogicalPosition::new(sx, sy), LogicalSize::new(sw, sh))
+}
+
 /// Converts logical CSS pixel bounds `(pos, size)` into physical pixel `(left, top, right, bottom)`
-/// coordinates for Win32 `ICoreWebView2Controller::SetBounds` at any DPI scaling (100%, 125%, 150%, etc.).
+/// coordinates (retained for unit test coverage; child WebView2 bounds are applied strictly via
+/// Tauri's single-conversion logical `set_bounds` API).
 pub fn logical_to_physical_rect(
     pos: LogicalPosition<f64>,
     size: LogicalSize<f64>,
@@ -342,8 +388,8 @@ pub fn logical_to_physical_rect(
 
 fn make_logical_rect(pos: LogicalPosition<f64>, size: LogicalSize<f64>) -> Rect {
     Rect {
-        position: pos.into(),
-        size: size.into(),
+        position: tauri::Position::Logical(pos),
+        size: tauri::Size::Logical(size),
     }
 }
 
@@ -371,8 +417,9 @@ pub fn hide_child_webview(webview: &tauri::Webview) {
     let _ = webview.hide();
 }
 
-/// Applies DPI-consistent logical + physical `ICoreWebView2Controller::SetBounds`
-/// and optionally shows the child WebView2 (`SetIsVisible(true)` + `webview.show()`).
+/// Applies single-source-of-truth logical bounds via Tauri's `Webview::set_bounds`
+/// (clamped within the parent window's logical client size so DPI scaling is never doubled
+/// and the child WebView2 cannot shift off-screen), then optionally shows it.
 fn apply_child_bounds_and_visibility(
     parent_window: Option<&tauri::Window>,
     webview: &tauri::Webview,
@@ -380,34 +427,28 @@ fn apply_child_bounds_and_visibility(
     size: LogicalSize<f64>,
     show: bool,
 ) -> Result<(), String> {
+    let (window_phys_size, scale) = match parent_window {
+        Some(w) => {
+            let phys = w.inner_size().ok().map(|s| (s.width, s.height));
+            let sf = w.scale_factor().ok().unwrap_or(1.0);
+            (phys, sf)
+        }
+        None => (None, 1.0),
+    };
+    let (clamped_pos, clamped_size) =
+        normalize_logical_bounds(pos.x, pos.y, size.width, size.height, window_phys_size, scale);
+
     webview
-        .set_bounds(make_logical_rect(pos, size))
+        .set_bounds(make_logical_rect(clamped_pos, clamped_size))
         .map_err(|e| format!("Failed to update embedded browser bounds: {e}"))?;
 
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::Foundation::RECT;
-        let scale = parent_window
-            .and_then(|w| w.scale_factor().ok())
-            .unwrap_or(1.0);
-        let (left, top, right, bottom) = logical_to_physical_rect(pos, size, scale);
-        let _ = webview.with_webview(move |wv| unsafe {
-            let controller = wv.controller();
-            let _ = controller.SetBounds(RECT {
-                left,
-                top,
-                right,
-                bottom,
-            });
-            if show {
-                let _ = controller.SetIsVisible(true);
-            }
-        });
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = parent_window;
-
     if show {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = webview.with_webview(move |wv| unsafe {
+                let _ = wv.controller().SetIsVisible(true);
+            });
+        }
         let _ = webview.show();
     }
     Ok(())

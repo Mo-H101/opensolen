@@ -33,9 +33,11 @@ from app.services.chat.regeneration_service import (
     prepare_regeneration,
     regenerate_response,
 )
+from app.services.browser_live import browser_live_broker
 from app.services.chat.smart_intent import (
     build_contextual_search_query,
     needs_auto_web_search,
+    needs_live_browser,
 )
 from app.services.auth import active_remote_streams
 from app.services.chat.stop_generation_service import stop_generation
@@ -219,6 +221,8 @@ class ChatStreamRequest(BaseModel):
     search_all_documents: bool = False
     image_file_ids: Optional[list[str]] = Field(default=None, max_length=4)
     incognito: bool = False
+    browser_open: bool = False
+    browser_url: Optional[str] = Field(default=None, max_length=2048)
 
 
 class StopGenerationRequest(BaseModel):
@@ -474,10 +478,17 @@ async def chat_stream_endpoint(
         has_attachments=has_attachments,
     )
 
+    auto_live_browser = bool(
+        not body.deep_research
+        and not body.agent_mode
+        and effective_message_text.strip()
+        and needs_live_browser(effective_message_text, browser_open=body.browser_open)
+    )
     auto_web_search = bool(
         not body.web_search
         and not body.deep_research
         and not body.agent_mode
+        and not auto_live_browser
         and effective_message_text.strip()
         and needs_auto_web_search(effective_message_text, recent_messages=prior_history)
     )
@@ -709,6 +720,10 @@ async def chat_stream_endpoint(
                     "persist_tool_messages": True,
                     "agent_mode": body.agent_mode,
                 }
+                if body.browser_open:
+                    agent_stream_kwargs["browser_open"] = True
+                    if body.browser_url:
+                        agent_stream_kwargs["browser_url"] = body.browser_url
                 if structured_web_sources:
                     agent_stream_kwargs["web_search_sources"] = structured_web_sources
                     agent_stream_kwargs["web_search_query"] = (
@@ -816,6 +831,8 @@ async def chat_stream_endpoint(
             active_remote_streams.unregister(stream_reg_id)
             finish_generation(conv_id)
             approval_broker.cancel_for_conversation(conv_id)
+            if browser_live_broker.is_agent_browsing(conv_id):
+                _publish("browser_state", browser_live_broker.mark_agent_idle(conv_id))
 
             msg_metadata: dict[str, Any] = {}
             if outcome.incomplete:

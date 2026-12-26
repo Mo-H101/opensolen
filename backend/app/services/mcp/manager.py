@@ -467,6 +467,7 @@ def select_relevant_server_ids(
     messages: list[dict[str, Any]],
     *,
     agent_mode: bool = False,
+    browser_open: bool = False,
 ) -> Optional[set[str]]:
     """
     Decide which MCP server IDs to attach for a turn.
@@ -479,6 +480,8 @@ def select_relevant_server_ids(
     """
     if agent_mode:
         return None
+
+    from app.services.chat.smart_intent import needs_live_browser
 
     selected: set[str] = set(CORE_ALWAYS_ATTACHED_SERVERS)
     recent_user_texts: list[str] = []
@@ -499,6 +502,10 @@ def select_relevant_server_ids(
             txt = _extract_message_text(msg.get("content"))
             if txt:
                 recent_user_texts.append(txt)
+
+    latest_user_text = recent_user_texts[-1] if recent_user_texts else ""
+    if latest_user_text and needs_live_browser(latest_user_text, browser_open=browser_open):
+        selected.add("playwright")
 
     combined_text = "\n".join(recent_user_texts[-4:])
     if combined_text:

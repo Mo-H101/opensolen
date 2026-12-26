@@ -524,6 +524,7 @@ export default function App() {
 
   const [activeResearchReport, setActiveResearchReport] = useState<ResearchReport | null>(null);
   const [activeLiveBrowser, setActiveLiveBrowser] = useState<BrowserLiveState | null>(null);
+  const [isAgentBrowsing, setIsAgentBrowsing] = useState<boolean>(false);
   const prevConvIdRef = useRef<string | null>(activeConvId);
 
   // Scope right-side panes strictly to the active conversation so switching chats
@@ -538,6 +539,7 @@ export default function App() {
       setActiveResearchReport(null);
       setActiveArtifact(null);
       setActiveLiveBrowser(null);
+      setIsAgentBrowsing(false);
       if (isTauriDesktop()) {
         void setEmbeddedBrowserVisible(false).catch(() => {});
         void closeEmbeddedBrowser().catch(() => {});
@@ -548,6 +550,7 @@ export default function App() {
   const handleOpenResearchReport = useCallback((report: ResearchReport) => {
     setActiveArtifact(null);
     setActiveLiveBrowser(null);
+    setIsAgentBrowsing(false);
     setActiveResearchReport(report);
   }, []);
 
@@ -555,12 +558,34 @@ export default function App() {
     if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
       setActiveArtifact(null);
       setActiveLiveBrowser(null);
+      setIsAgentBrowsing(false);
       setActiveResearchReport(report);
     }
   }, []);
 
   const handleBrowserStateUpdate = useCallback((state: BrowserLiveState) => {
-    if (!state || !state.active) return;
+    if (!state) return;
+    const isIdle =
+      state.status === 'idle' || state.agent_browsing === false;
+    if (isIdle) {
+      setIsAgentBrowsing(false);
+      setActiveLiveBrowser((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...state,
+              control_mode: 'user',
+              status: 'idle',
+              agent_browsing: false,
+              status_text: '',
+              last_frame_b64: state.last_frame_b64 ?? prev.last_frame_b64,
+            }
+          : prev
+      );
+      return;
+    }
+    if (!state.active) return;
+    setIsAgentBrowsing(true);
     setActiveArtifact(null);
     setActiveResearchReport(null);
     setActiveLiveBrowser((prev) =>
@@ -575,6 +600,7 @@ export default function App() {
       const convId = activeConvId || 'standalone-browser';
       setActiveArtifact(null);
       setActiveResearchReport(null);
+      setIsAgentBrowsing(false);
       setActiveLiveBrowser({
         conversation_id: convId,
         active: true,
@@ -583,7 +609,9 @@ export default function App() {
         viewport_width: 1280,
         viewport_height: 720,
         control_mode: 'user',
-        status_text: 'Opening page…',
+        status: 'idle',
+        agent_browsing: false,
+        status_text: '',
         updated_at: new Date().toISOString(),
       });
       if (!isTauriDesktop()) {
@@ -595,7 +623,12 @@ export default function App() {
         })
           .then((res) => {
             if (res.state) {
-              setActiveLiveBrowser(res.state);
+              setActiveLiveBrowser({
+                ...res.state,
+                control_mode: 'user',
+                status: 'idle',
+                agent_browsing: false,
+              });
             }
           })
           .catch((err) => {
@@ -653,7 +686,30 @@ export default function App() {
     onBrowserState: handleBrowserStateUpdate,
     onUserDisplayNameDetected: setUserDisplayName,
     showToast,
+    browserOpen: Boolean(activeLiveBrowser),
+    browserUrl: activeLiveBrowser?.url || '',
   });
+
+  // Return browser cleanly to free user browsing whenever the agent turn finishes, errors, or is stopped
+  const prevIsGeneratingRef = useRef<boolean>(isGenerating);
+  useEffect(() => {
+    const wasGenerating = prevIsGeneratingRef.current;
+    prevIsGeneratingRef.current = isGenerating;
+    if (wasGenerating && !isGenerating) {
+      setIsAgentBrowsing(false);
+      setActiveLiveBrowser((prev) =>
+        prev
+          ? {
+              ...prev,
+              control_mode: 'user',
+              status: 'idle',
+              agent_browsing: false,
+              status_text: '',
+            }
+          : prev
+      );
+    }
+  }, [isGenerating]);
 
   // Clean up timers on unmount
   useEffect(() => {
@@ -2689,6 +2745,7 @@ export default function App() {
           onOpenBrowser={() => {
             setActiveArtifact(null);
             setActiveResearchReport(null);
+            setIsAgentBrowsing(false);
             setActiveLiveBrowser((prev) =>
               prev || {
                 conversation_id: activeConversation?.id || 'desktop-live',
@@ -2698,6 +2755,8 @@ export default function App() {
                 viewport_width: 1280,
                 viewport_height: 720,
                 control_mode: 'user',
+                status: 'idle',
+                agent_browsing: false,
                 status_text: '',
                 updated_at: new Date().toISOString(),
               }
@@ -3120,11 +3179,18 @@ export default function App() {
                   conversationId={activeLiveBrowser.conversation_id}
                   initialState={activeLiveBrowser}
                   isDark={isDark}
-                  onClose={() => setActiveLiveBrowser(null)}
+                  onClose={() => {
+                    setIsAgentBrowsing(false);
+                    setActiveLiveBrowser(null);
+                  }}
                   embeddedInSplit
                   overlayObscured={embeddedBrowserObscured}
                   isResizing={isResizingRightPane}
                   rightPaneWidthPct={rightPaneWidthPct}
+                  isAgentBrowsing={isAgentBrowsing}
+                  onUrlChange={(nextUrl) =>
+                    setActiveLiveBrowser((prev) => (prev ? { ...prev, url: nextUrl } : prev))
+                  }
                 />
               </Suspense>
             ) : null}

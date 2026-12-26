@@ -226,21 +226,36 @@ async def probe_lmstudio(
     v1_url = f"{host_base}/v1/models"
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=timeout)
+    offline_result: dict[str, Any] = {
+        "available": False,
+        "models": [],
+        "model_details": [],
+        "base_url": f"{host_base}/v1",
+    }
     try:
         raw_models: list[dict[str, Any]] | None = None
+        should_fallback = False
         # Prefer LM Studio /api/v0/models (exposes `type` and `state: "loaded"`)
         try:
             resp_v0 = await asyncio.wait_for(client.get(v0_url), timeout=timeout)
-            if resp_v0.status_code == 200:
+        except (httpx.ConnectError, httpx.TimeoutException, asyncio.TimeoutError, OSError):
+            return offline_result
+
+        if resp_v0.status_code == 200:
+            try:
                 payload = resp_v0.json()
                 data = payload.get("data") if isinstance(payload, dict) else payload
                 if isinstance(data, list):
                     raw_models = [m for m in data if isinstance(m, dict)]
-        except Exception:
-            raw_models = None
+                else:
+                    should_fallback = True
+            except ValueError:
+                should_fallback = True
+        elif resp_v0.status_code in {404, 405, 501}:
+            should_fallback = True
 
-        # Fallback to OpenAI-compatible /v1/models
-        if raw_models is None:
+        # Fallback to OpenAI-compatible /v1/models only when /api/v0/models is unsupported
+        if raw_models is None and should_fallback:
             resp_v1 = await asyncio.wait_for(client.get(v1_url), timeout=timeout)
             if resp_v1.status_code == 200:
                 payload = resp_v1.json()
@@ -279,12 +294,7 @@ async def probe_lmstudio(
     finally:
         if owns_client:
             await client.aclose()
-    return {
-        "available": False,
-        "models": [],
-        "model_details": [],
-        "base_url": f"{host_base}/v1",
-    }
+    return offline_result
 
 
 async def _run_probe_subprocess(*argv: str, timeout: float = PROBE_TIMEOUT_SECONDS) -> tuple[int, str]:

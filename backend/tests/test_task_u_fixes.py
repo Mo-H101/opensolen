@@ -106,6 +106,58 @@ async def test_probe_lmstudio_filters_embeddings_and_sorts_loaded_first():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda req: httpx.ConnectError("Connection refused", request=req),
+        lambda req: httpx.ReadTimeout("Timed out", request=req),
+        lambda _req: OSError("Network unreachable"),
+    ],
+    ids=["connect_error", "timeout_exception", "os_error"],
+)
+async def test_probe_lmstudio_short_circuits_on_connection_or_timeout_errors(exc_factory):
+    call_count = 0
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        seen_paths.append(request.url.path)
+        raise exc_factory(request)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        res = await probe_lmstudio(http_client=client)
+
+    assert res["available"] is False
+    assert res["models"] == []
+    assert call_count == 1
+    assert seen_paths == ["/api/v0/models"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("v0_response", [httpx.Response(404), httpx.Response(200, text="<html>old</html>")])
+async def test_probe_lmstudio_falls_back_to_v1_when_v0_unsupported(v0_response):
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/api/v0/models":
+            return v0_response
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "qwen/qwen3.5-4b"}]})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        res = await probe_lmstudio(http_client=client)
+
+    assert res["available"] is True
+    assert res["models"] == ["qwen/qwen3.5-4b"]
+    assert seen_paths == ["/api/v0/models", "/v1/models"]
+
+
+@pytest.mark.asyncio
 async def test_list_models_merges_lmstudio_and_ollama_and_supports_refresh(monkeypatch):
     models_api.reset_local_models_cache()
 

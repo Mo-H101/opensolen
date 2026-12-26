@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, Webview};
 
 use crate::services::append_desktop_log;
 
@@ -125,7 +125,7 @@ impl PowerManager {
     /// transitions from `UnfocusedLow` to `TraySuspended`.
     pub fn set_active_work(
         &self,
-        window: &WebviewWindow,
+        webview: &Webview,
         active_streams: u32,
         tts_playing: bool,
     ) {
@@ -157,13 +157,13 @@ impl PowerManager {
         };
 
         if let Some((prev, next)) = transition {
-            self.apply_transition(window, prev, next);
+            self.apply_transition(webview, prev, next);
         }
     }
 
     /// Called when the `"main"` window gains focus (`WindowEvent::Focused(true)`).
     /// Immediately cancels any pending 60s timer and restores `Active` mode.
-    pub fn on_focused(&self, window: &WebviewWindow) {
+    pub fn on_focused(&self, webview: &Webview) {
         self.debounce_gen.fetch_add(1, Ordering::SeqCst);
 
         let transition = {
@@ -182,7 +182,7 @@ impl PowerManager {
         };
 
         if let Some((prev, next)) = transition {
-            self.apply_transition(window, prev, next);
+            self.apply_transition(webview, prev, next);
         }
     }
 
@@ -232,8 +232,8 @@ impl PowerManager {
             };
 
             if let Some((prev, next)) = transition {
-                if let Some(win) = app.get_webview_window("main") {
-                    pm.apply_transition(&win, prev, next);
+                if let Some(wv) = app.get_webview("main") {
+                    pm.apply_transition(&wv, prev, next);
                 }
             }
         });
@@ -241,7 +241,7 @@ impl PowerManager {
 
     /// Called when the `"main"` window is hidden or minimized to the system tray.
     /// Enters `TraySuspended` when idle, or `UnfocusedLow` if SSE/TTS work is active.
-    pub fn on_hidden_to_tray(&self, window: &WebviewWindow) {
+    pub fn on_hidden_to_tray(&self, webview: &Webview) {
         self.debounce_gen.fetch_add(1, Ordering::SeqCst);
 
         let transition = {
@@ -266,17 +266,17 @@ impl PowerManager {
         };
 
         if let Some((prev, next)) = transition {
-            self.apply_transition(window, prev, next);
+            self.apply_transition(webview, prev, next);
         }
     }
 
     /// Called when the `"main"` window is restored from tray or via global hotkey `Ctrl+Shift+O`.
     /// Immediately disables EcoQoS, resumes WebView2 if suspended, and restores `NORMAL` memory target.
-    pub fn on_restored_from_tray(&self, window: &WebviewWindow) {
-        self.on_focused(window);
+    pub fn on_restored_from_tray(&self, webview: &Webview) {
+        self.on_focused(webview);
     }
 
-    fn apply_transition(&self, window: &WebviewWindow, prev: PowerState, next: PowerState) {
+    fn apply_transition(&self, webview: &Webview, prev: PowerState, next: PowerState) {
         append_desktop_log(
             &self.opensolen_root,
             &format!(
@@ -291,20 +291,20 @@ impl PowerManager {
             PowerState::Active => {
                 set_process_eco_qos(false);
                 if prev == PowerState::TraySuspended {
-                    resume_webview(window);
+                    resume_webview(webview);
                 }
-                set_webview_memory_target_low(window, false);
+                set_webview_memory_target_low(webview, false);
             }
             PowerState::UnfocusedLow => {
                 if prev == PowerState::TraySuspended {
                     set_process_eco_qos(false);
-                    resume_webview(window);
+                    resume_webview(webview);
                 }
-                set_webview_memory_target_low(window, true);
+                set_webview_memory_target_low(webview, true);
             }
             PowerState::TraySuspended => {
-                set_webview_memory_target_low(window, true);
-                try_suspend_webview(window, self.opensolen_root.clone());
+                set_webview_memory_target_low(webview, true);
+                try_suspend_webview(webview, self.opensolen_root.clone());
                 empty_current_process_working_set();
                 set_process_eco_qos(true);
             }
@@ -313,15 +313,15 @@ impl PowerManager {
 }
 
 #[cfg(target_os = "windows")]
-fn set_webview_memory_target_low(window: &WebviewWindow, low: bool) {
+fn set_webview_memory_target_low(webview: &Webview, low: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     };
     use windows_core::Interface;
 
-    let _ = window.with_webview(move |webview| unsafe {
-        if let Ok(core) = webview.controller().CoreWebView2() {
+    let _ = webview.with_webview(move |wv| unsafe {
+        if let Ok(core) = wv.controller().CoreWebView2() {
             if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
                 let level = if low {
                     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
@@ -335,16 +335,16 @@ fn set_webview_memory_target_low(window: &WebviewWindow, low: bool) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn set_webview_memory_target_low(_window: &WebviewWindow, _low: bool) {}
+fn set_webview_memory_target_low(_webview: &Webview, _low: bool) {}
 
 #[cfg(target_os = "windows")]
-fn try_suspend_webview(window: &WebviewWindow, opensolen_root: PathBuf) {
+fn try_suspend_webview(webview: &Webview, opensolen_root: PathBuf) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use webview2_com::TrySuspendCompletedHandler;
     use windows_core::Interface;
 
-    let _ = window.with_webview(move |webview| unsafe {
-        if let Ok(core) = webview.controller().CoreWebView2() {
+    let _ = webview.with_webview(move |wv| unsafe {
+        if let Ok(core) = wv.controller().CoreWebView2() {
             if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
                 let handler = TrySuspendCompletedHandler::create(Box::new(
                     move |hr, is_successful| {
@@ -364,15 +364,15 @@ fn try_suspend_webview(window: &WebviewWindow, opensolen_root: PathBuf) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn try_suspend_webview(_window: &WebviewWindow, _opensolen_root: PathBuf) {}
+fn try_suspend_webview(_webview: &Webview, _opensolen_root: PathBuf) {}
 
 #[cfg(target_os = "windows")]
-fn resume_webview(window: &WebviewWindow) {
+fn resume_webview(webview: &Webview) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use windows_core::Interface;
 
-    let _ = window.with_webview(move |webview| unsafe {
-        if let Ok(core) = webview.controller().CoreWebView2() {
+    let _ = webview.with_webview(move |wv| unsafe {
+        if let Ok(core) = wv.controller().CoreWebView2() {
             if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
                 let _ = core3.Resume();
             }
@@ -381,7 +381,7 @@ fn resume_webview(window: &WebviewWindow) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn resume_webview(_window: &WebviewWindow) {}
+fn resume_webview(_webview: &Webview) {}
 
 /// Trims the Rust host process working set using Win32 `K32EmptyWorkingSet`.
 #[cfg(target_os = "windows")]

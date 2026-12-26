@@ -229,9 +229,9 @@ fn build_rs_registers_app_manifest_commands_for_tauri_acl() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn remote_url_pattern_matches_loopback_and_rejects_external_origins() {
     use std::str::FromStr;
-    #[allow(deprecated)]
     use tauri::utils::acl::RemoteUrlPattern;
     use tauri::Url;
 
@@ -745,4 +745,92 @@ fn embedded_browser_state_machine_reuses_child_across_close_and_reload_and_scale
     assert_eq!(logical_to_physical_rect(pos, size, 1.0), (400, 100, 1000, 600));
     assert_eq!(logical_to_physical_rect(pos, size, 1.25), (500, 125, 1250, 750));
     assert_eq!(logical_to_physical_rect(pos, size, 1.5), (600, 150, 1500, 900));
+}
+
+/// Permanent Task Z multi-webview regression guard:
+/// Once `Window::add_child(...)` attaches `"live-browser"` to `"main"`, Tauri v2 no longer
+/// treats `"main"` as a single-webview `WebviewWindow`. Any `#[tauri::command]` taking
+/// `WebviewWindow` fails with `"current webview is not a WebviewWindow"`, and any runtime
+/// `.get_webview_window(...)` call silently returns `None`.
+#[test]
+fn no_webview_window_extractor_or_lookup_in_multi_webview_app() {
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let entries = fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", dir.display()));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn strip_test_modules_and_comments(src: &str) -> String {
+        let runtime_part = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let mut cleaned = String::with_capacity(runtime_part.len());
+        for line in runtime_part.lines() {
+            let code_only = line.split("//").next().unwrap_or("");
+            cleaned.push_str(code_only);
+            cleaned.push('\n');
+        }
+        cleaned
+    }
+
+    let src_dir = manifest_dir().join("src");
+    let mut rs_files = Vec::new();
+    collect_rs_files(&src_dir, &mut rs_files);
+    assert!(!rs_files.is_empty(), "Expected Rust source files under {}", src_dir.display());
+
+    let mut command_violations = Vec::new();
+    let mut lookup_violations = Vec::new();
+
+    for path in rs_files {
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if file_name == "security_tests.rs" || file_name.ends_with("_tests.rs") {
+            continue;
+        }
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
+        let cleaned = strip_test_modules_and_comments(&raw);
+        let rel = path
+            .strip_prefix(&src_dir)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+
+        // 1. Assert zero runtime `.get_webview_window(` calls.
+        for (idx, line) in cleaned.lines().enumerate() {
+            if line.contains(".get_webview_window(") {
+                lookup_violations.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
+            }
+        }
+
+        // 2. Assert zero `#[tauri::command]` functions take `WebviewWindow`.
+        let mut search_from = 0usize;
+        while let Some(pos) = cleaned[search_from..].find("#[tauri::command]") {
+            let abs_pos = search_from + pos;
+            let after_attr = &cleaned[abs_pos..];
+            let sig_end = after_attr.find('{').unwrap_or(after_attr.len());
+            let signature = &after_attr[..sig_end];
+            if signature.contains("WebviewWindow") {
+                let line_no = cleaned[..abs_pos].lines().count() + 1;
+                let compact_sig = signature.split_whitespace().collect::<Vec<_>>().join(" ");
+                command_violations.push(format!("{rel}:{line_no}: {compact_sig}"));
+            }
+            search_from = abs_pos + "#[tauri::command]".len();
+        }
+    }
+
+    assert!(
+        command_violations.is_empty(),
+        "Found #[tauri::command] taking WebviewWindow (must use tauri::Webview for multi-webview mode):\n{}",
+        command_violations.join("\n")
+    );
+    assert!(
+        lookup_violations.is_empty(),
+        "Found runtime .get_webview_window(...) lookup (must use .get_webview(...) or .get_window(...)):\n{}",
+        lookup_violations.join("\n")
+    );
 }

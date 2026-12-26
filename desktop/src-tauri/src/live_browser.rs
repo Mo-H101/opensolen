@@ -374,7 +374,7 @@ pub fn hide_child_webview(webview: &tauri::Webview) {
 /// Applies DPI-consistent logical + physical `ICoreWebView2Controller::SetBounds`
 /// and optionally shows the child WebView2 (`SetIsVisible(true)` + `webview.show()`).
 fn apply_child_bounds_and_visibility(
-    parent_window: Option<&tauri::WebviewWindow>,
+    parent_window: Option<&tauri::Window>,
     webview: &tauri::Webview,
     pos: LogicalPosition<f64>,
     size: LogicalSize<f64>,
@@ -499,7 +499,7 @@ fn emit_browser_navigated(app: &AppHandle, payload: &BrowserNavigatedPayload) {
 
 /// Opens (or reuses, updates bounds & shows) the isolated child WebView2 inside `"main"`.
 pub fn open_or_update_embedded_browser(
-    window: &tauri::WebviewWindow,
+    parent_window: &tauri::Window,
     app: &AppHandle,
     fallback_root: &std::path::Path,
     state: &Arc<EmbeddedBrowserState>,
@@ -523,7 +523,7 @@ pub fn open_or_update_embedded_browser(
     if let Some(existing) = app.get_webview(&active_label) {
         // Reuse existing child webview without calling add_child again!
         let bounds_ok =
-            apply_child_bounds_and_visibility(Some(window), &existing, pos, size, true).is_ok();
+            apply_child_bounds_and_visibility(Some(parent_window), &existing, pos, size, true).is_ok();
         let url_ok = existing.url().is_ok();
         let cdp_alive = is_cdp_endpoint_ready(cdp_port);
 
@@ -595,16 +595,12 @@ pub fn open_or_update_embedded_browser(
             }
         });
 
-    let parent_window = app
-        .get_window(window.label())
-        .ok_or_else(|| "Main window unavailable for embedded live-browser.".to_string())?;
-
     let child_wv = parent_window
         .add_child(builder, pos, size)
         .map_err(|e| format!("Failed to create embedded live-browser child webview: {e}"))?;
 
     // Explicitly apply DPI-consistent bounds and show after creation so WebView2 never starts hidden or 0x0.
-    let _ = apply_child_bounds_and_visibility(Some(window), &child_wv, pos, size, true);
+    let _ = apply_child_bounds_and_visibility(Some(parent_window), &child_wv, pos, size, true);
 
     state.record_opened(cdp_port, target_url.to_string());
     Ok((
@@ -618,7 +614,7 @@ pub fn open_or_update_embedded_browser(
 }
 
 pub fn update_embedded_browser_bounds(
-    window: &tauri::WebviewWindow,
+    parent_window: &tauri::Window,
     app: &AppHandle,
     state: &Arc<EmbeddedBrowserState>,
     x: f64,
@@ -634,13 +630,13 @@ pub fn update_embedded_browser_bounds(
     }
     let label = state.active_label();
     if let Some(wv) = app.get_webview(&label) {
-        apply_child_bounds_and_visibility(Some(window), &wv, pos, size, false)?;
+        apply_child_bounds_and_visibility(Some(parent_window), &wv, pos, size, false)?;
     }
     Ok(())
 }
 
 pub fn update_embedded_browser_visible(
-    window: &tauri::WebviewWindow,
+    parent_window: &tauri::Window,
     app: &AppHandle,
     state: &Arc<EmbeddedBrowserState>,
     visible: bool,
@@ -651,7 +647,7 @@ pub fn update_embedded_browser_visible(
         if visible {
             if let Some((bx, by, bw, bh)) = state.last_bounds() {
                 let (pos, size) = sanitize_bounds(bx, by, bw, bh);
-                let _ = apply_child_bounds_and_visibility(Some(window), &wv, pos, size, true);
+                let _ = apply_child_bounds_and_visibility(Some(parent_window), &wv, pos, size, true);
             } else {
                 #[cfg(target_os = "windows")]
                 {

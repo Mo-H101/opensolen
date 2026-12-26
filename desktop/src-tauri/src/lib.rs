@@ -268,7 +268,7 @@ fn open_with_os_default(target: &str) -> Result<(), String> {
 }
 
 /// Applies Tauri window theme and native Win32 DWM immersive dark/light titlebar.
-fn apply_native_titlebar_theme(window: &tauri::WebviewWindow, dark: bool) {
+fn apply_native_titlebar_theme(window: &tauri::Window, dark: bool) {
     let tauri_theme = if dark {
         tauri::Theme::Dark
     } else {
@@ -309,10 +309,12 @@ fn apply_native_titlebar_theme(window: &tauri::WebviewWindow, dark: bool) {
 }
 
 fn reveal_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(wv) = app.get_webview("main") {
         if let Some(power) = app.try_state::<Arc<PowerManager>>() {
-            power.on_restored_from_tray(&win);
+            power.on_restored_from_tray(&wv);
         }
+    }
+    if let Some(win) = app.get_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -320,18 +322,22 @@ fn reveal_main_window(app: &AppHandle) {
 }
 
 fn toggle_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         let visible = win.is_visible().unwrap_or(false);
         let minimized = win.is_minimized().unwrap_or(false);
         let focused = win.is_focused().unwrap_or(false);
         if visible && !minimized && focused {
             let _ = win.hide();
             if let Some(power) = app.try_state::<Arc<PowerManager>>() {
-                power.on_hidden_to_tray(&win);
+                if let Some(wv) = app.get_webview("main") {
+                    power.on_hidden_to_tray(&wv);
+                }
             }
         } else {
             if let Some(power) = app.try_state::<Arc<PowerManager>>() {
-                power.on_restored_from_tray(&win);
+                if let Some(wv) = app.get_webview("main") {
+                    power.on_restored_from_tray(&wv);
+                }
             }
             let _ = win.unminimize();
             let _ = win.show();
@@ -359,20 +365,20 @@ fn open_folder_in_explorer(dir: &std::path::Path) {
 }
 
 fn navigate_main_to_backend(app: &AppHandle, backend_url: &str) {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(wv) = app.get_webview("main") {
         if let Ok(target) = Url::parse(backend_url) {
-            let same_origin = win.url().ok().map_or(false, |cur| {
+            let same_origin = wv.url().ok().map_or(false, |cur| {
                 cur.scheme() == target.scheme()
                     && cur.host_str() == target.host_str()
                     && cur.port_or_known_default() == target.port_or_known_default()
             });
             if same_origin {
                 // WebView2 treats navigate() to the identical URL as a no-op; force a real reload.
-                if win.eval("window.location.reload()").is_err() {
-                    let _ = win.navigate(target);
+                if wv.eval("window.location.reload()").is_err() {
+                    let _ = wv.navigate(target);
                 }
             } else {
-                let _ = win.navigate(target);
+                let _ = wv.navigate(target);
             }
         }
     }
@@ -411,11 +417,11 @@ fn spawn_health_watcher(app: AppHandle, supervisor: Arc<ServiceSupervisor>) {
 
 #[tauri::command]
 fn get_desktop_bootstrap(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     supervisor: State<'_, Arc<ServiceSupervisor>>,
 ) -> Result<DesktopBootstrap, String> {
-    let label = window.label();
-    let current_url = window.url().ok().map(|u| u.to_string());
+    let label = webview.label();
+    let current_url = webview.url().ok().map(|u| u.to_string());
     let backend_port = supervisor.backend_port();
     let logged_origin = current_url
         .as_deref()
@@ -488,12 +494,12 @@ async fn retry_services(
 
 #[tauri::command]
 async fn restart_services(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     app: AppHandle,
     supervisor: State<'_, Arc<ServiceSupervisor>>,
 ) -> Result<RestartServicesResult, String> {
-    let label = window.label();
-    let current_url = window.url().ok().map(|u| u.to_string());
+    let label = webview.label();
+    let current_url = webview.url().ok().map(|u| u.to_string());
     let backend_port = supervisor.backend_port();
     validate_restart_services_caller(label, current_url.as_deref(), backend_port)?;
 
@@ -599,27 +605,27 @@ fn open_logs_folder(supervisor: State<'_, Arc<ServiceSupervisor>>) {
 }
 
 #[tauri::command]
-fn set_window_theme(window: tauri::WebviewWindow, dark: bool) -> Result<(), String> {
-    validate_window_theme_caller(window.label())?;
-    apply_native_titlebar_theme(&window, dark);
+fn set_window_theme(webview: tauri::Webview, dark: bool) -> Result<(), String> {
+    validate_window_theme_caller(webview.label())?;
+    apply_native_titlebar_theme(&webview.window(), dark);
     Ok(())
 }
 
 #[tauri::command]
 fn set_desktop_active_work(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     power: State<'_, Arc<PowerManager>>,
     active_streams: u32,
     tts_playing: bool,
 ) -> Result<(), String> {
-    validate_active_work_caller(window.label())?;
-    power.set_active_work(&window, active_streams, tts_playing);
+    validate_active_work_caller(webview.label())?;
+    power.set_active_work(&webview, active_streams, tts_playing);
     Ok(())
 }
 
 #[tauri::command]
 async fn export_pdf_from_html(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     app: AppHandle,
     supervisor: State<'_, Arc<ServiceSupervisor>>,
     allowlist: State<'_, Arc<ExportedFileAllowlist>>,
@@ -628,7 +634,7 @@ async fn export_pdf_from_html(
     output_path: Option<String>,
     a4_paper: Option<bool>,
 ) -> Result<String, String> {
-    pdf_export::validate_pdf_export_caller(window.label())?;
+    pdf_export::validate_pdf_export_caller(webview.label())?;
     let target_path =
         pdf_export::resolve_pdf_output_path(&suggested_filename, output_path.as_deref())?;
     let saved = pdf_export::export_html_to_pdf(
@@ -644,19 +650,19 @@ async fn export_pdf_from_html(
 }
 
 #[tauri::command]
-fn open_external_url(window: tauri::WebviewWindow, url: String) -> Result<(), String> {
-    validate_main_window_caller(window.label(), "open_external_url")?;
+fn open_external_url(webview: tauri::Webview, url: String) -> Result<(), String> {
+    validate_main_window_caller(webview.label(), "open_external_url")?;
     let validated = validate_external_url(&url)?;
     open_with_os_default(&validated)
 }
 
 #[tauri::command]
 fn open_exported_file(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     allowlist: State<'_, Arc<ExportedFileAllowlist>>,
     path: String,
 ) -> Result<(), String> {
-    validate_main_window_caller(window.label(), "open_exported_file")?;
+    validate_main_window_caller(webview.label(), "open_exported_file")?;
     let canonical = allowlist.validate_exported_file(&path)?;
     open_with_os_default(&canonical.to_string_lossy())
 }
@@ -745,10 +751,10 @@ fn open_native_folder_dialog(_owner_hwnd: isize) -> Result<Option<String>, Strin
 }
 
 #[tauri::command]
-async fn pick_workspace_folder(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
-    validate_main_window_caller(window.label(), "pick_workspace_folder")?;
+async fn pick_workspace_folder(webview: tauri::Webview) -> Result<Option<String>, String> {
+    validate_main_window_caller(webview.label(), "pick_workspace_folder")?;
     #[cfg(windows)]
-    let owner_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    let owner_hwnd = webview.window().hwnd().map(|h| h.0 as isize).unwrap_or(0);
     #[cfg(not(windows))]
     let owner_hwnd = 0isize;
 
@@ -758,14 +764,14 @@ async fn pick_workspace_folder(window: tauri::WebviewWindow) -> Result<Option<St
 }
 
 #[tauri::command]
-fn get_update_capabilities(window: tauri::WebviewWindow) -> Result<UpdateCapabilities, String> {
-    validate_updater_caller(window.label())?;
+fn get_update_capabilities(webview: tauri::Webview) -> Result<UpdateCapabilities, String> {
+    validate_updater_caller(webview.label())?;
     Ok(current_update_capabilities())
 }
 
 #[tauri::command]
 async fn open_embedded_browser(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     app: AppHandle,
     supervisor: State<'_, Arc<ServiceSupervisor>>,
     browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
@@ -775,9 +781,10 @@ async fn open_embedded_browser(
     width: f64,
     height: f64,
 ) -> Result<live_browser::EmbeddedBrowserInfo, String> {
-    live_browser::validate_embedded_browser_caller(window.label(), "open_embedded_browser")?;
+    live_browser::validate_embedded_browser_caller(webview.label(), "open_embedded_browser")?;
+    let parent_window = webview.window();
     let (info, open_gen) = live_browser::open_or_update_embedded_browser(
-        &window,
+        &parent_window,
         &app,
         &supervisor.opensolen_root(),
         browser_state.inner(),
@@ -812,7 +819,7 @@ async fn open_embedded_browser(
 
 #[tauri::command]
 fn set_embedded_browser_bounds(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     app: AppHandle,
     browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
     x: f64,
@@ -820,59 +827,61 @@ fn set_embedded_browser_bounds(
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    live_browser::validate_embedded_browser_caller(window.label(), "set_embedded_browser_bounds")?;
-    live_browser::update_embedded_browser_bounds(&window, &app, browser_state.inner(), x, y, width, height)
+    live_browser::validate_embedded_browser_caller(webview.label(), "set_embedded_browser_bounds")?;
+    let parent_window = webview.window();
+    live_browser::update_embedded_browser_bounds(&parent_window, &app, browser_state.inner(), x, y, width, height)
 }
 
 #[tauri::command]
 fn set_embedded_browser_visible(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     app: AppHandle,
     browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
     visible: bool,
 ) -> Result<(), String> {
-    live_browser::validate_embedded_browser_caller(window.label(), "set_embedded_browser_visible")?;
-    live_browser::update_embedded_browser_visible(&window, &app, browser_state.inner(), visible)
+    live_browser::validate_embedded_browser_caller(webview.label(), "set_embedded_browser_visible")?;
+    let parent_window = webview.window();
+    live_browser::update_embedded_browser_visible(&parent_window, &app, browser_state.inner(), visible)
 }
 
 #[tauri::command]
 fn embedded_browser_navigate(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     app: AppHandle,
     browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
     url: String,
 ) -> Result<live_browser::EmbeddedBrowserInfo, String> {
-    live_browser::validate_embedded_browser_caller(window.label(), "embedded_browser_navigate")?;
+    live_browser::validate_embedded_browser_caller(webview.label(), "embedded_browser_navigate")?;
     live_browser::navigate_embedded_browser(&app, browser_state.inner(), &url)
 }
 
 #[tauri::command]
 fn embedded_browser_nav_action(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     app: AppHandle,
     browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
     action: String,
 ) -> Result<(), String> {
-    live_browser::validate_embedded_browser_caller(window.label(), "embedded_browser_nav_action")?;
+    live_browser::validate_embedded_browser_caller(webview.label(), "embedded_browser_nav_action")?;
     live_browser::run_embedded_browser_nav_action(&app, browser_state.inner(), &action)
 }
 
 #[tauri::command]
 fn close_embedded_browser(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     app: AppHandle,
     browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
 ) -> Result<(), String> {
-    live_browser::validate_embedded_browser_caller(window.label(), "close_embedded_browser")?;
+    live_browser::validate_embedded_browser_caller(webview.label(), "close_embedded_browser")?;
     live_browser::hide_and_close_embedded_browser(&app, browser_state.inner())
 }
 
 #[tauri::command]
 fn get_embedded_browser_cdp_info(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     browser_state: State<'_, Arc<live_browser::EmbeddedBrowserState>>,
 ) -> Result<Option<live_browser::EmbeddedBrowserInfo>, String> {
-    live_browser::validate_embedded_browser_caller(window.label(), "get_embedded_browser_cdp_info")?;
+    live_browser::validate_embedded_browser_caller(webview.label(), "get_embedded_browser_cdp_info")?;
     Ok(browser_state.get_info())
 }
 
@@ -880,12 +889,12 @@ fn get_embedded_browser_cdp_info(
 /// Precision Touchpad two-finger pinch delivers `wheel` (`ctrlKey: true`) events to JS
 /// (e.g., `ArtifactPreviewPane`) while preserving normal zoom controls.
 #[cfg(target_os = "windows")]
-fn configure_main_webview_pinch_zoom(window: &tauri::WebviewWindow) {
+fn configure_main_webview_pinch_zoom(webview: &tauri::Webview) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings5;
     use windows_core::Interface;
 
-    let _ = window.with_webview(move |webview| unsafe {
-        if let Ok(core) = webview.controller().CoreWebView2() {
+    let _ = webview.with_webview(move |wv| unsafe {
+        if let Ok(core) = wv.controller().CoreWebView2() {
             if let Ok(settings) = core.Settings() {
                 let _ = settings.SetIsZoomControlEnabled(true);
                 if let Ok(settings5) = settings.cast::<ICoreWebView2Settings5>() {
@@ -897,7 +906,7 @@ fn configure_main_webview_pinch_zoom(window: &tauri::WebviewWindow) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn configure_main_webview_pinch_zoom(_window: &tauri::WebviewWindow) {}
+fn configure_main_webview_pinch_zoom(_webview: &tauri::Webview) {}
 
 /// Formats the native error dialog message shown when the Microsoft Edge WebView2
 /// Evergreen Runtime is missing or corrupted on Windows.
@@ -1238,16 +1247,16 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                     if let Some(power) = app_handle.try_state::<Arc<PowerManager>>() {
-                        if let Some(main_win) = app_handle.get_webview_window("main") {
-                            power.on_hidden_to_tray(&main_win);
+                        if let Some(main_wv) = app_handle.get_webview("main") {
+                            power.on_hidden_to_tray(&main_wv);
                         }
                     }
                 }
                 WindowEvent::Focused(focused) => {
                     if let Some(power) = app_handle.try_state::<Arc<PowerManager>>() {
                         if *focused {
-                            if let Some(main_win) = app_handle.get_webview_window("main") {
-                                power.on_focused(&main_win);
+                            if let Some(main_wv) = app_handle.get_webview("main") {
+                                power.on_focused(&main_wv);
                             }
                         } else {
                             power.on_unfocused(app_handle.clone());
@@ -1257,8 +1266,8 @@ pub fn run() {
                 WindowEvent::Resized(_) => {
                     if window.is_minimized().unwrap_or(false) {
                         if let Some(power) = app_handle.try_state::<Arc<PowerManager>>() {
-                            if let Some(main_win) = app_handle.get_webview_window("main") {
-                                power.on_hidden_to_tray(&main_win);
+                            if let Some(main_wv) = app_handle.get_webview("main") {
+                                power.on_hidden_to_tray(&main_wv);
                             }
                         }
                     }
@@ -1269,9 +1278,11 @@ pub fn run() {
         .setup(move |app| {
             // Apply Atelier Clay dark native Win32 titlebar immediately on startup
             // before first paint so there is zero white titlebar flash.
-            if let Some(main_win) = app.get_webview_window("main") {
+            if let Some(main_win) = app.get_window("main") {
                 apply_native_titlebar_theme(&main_win, true);
-                configure_main_webview_pinch_zoom(&main_win);
+            }
+            if let Some(main_wv) = app.get_webview("main") {
+                configure_main_webview_pinch_zoom(&main_wv);
             }
 
             setup_tray(app, Arc::clone(&supervisor_for_setup))?;

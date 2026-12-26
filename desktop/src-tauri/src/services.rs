@@ -534,6 +534,7 @@ pub fn build_service_specs_with_tokens(
 }
 
 /// Build the 2 service command specs with router token only (wrapper for tests).
+#[allow(dead_code)]
 pub fn build_service_specs_with_router_token(
     root: &Path,
     router_token: Option<&str>,
@@ -599,6 +600,7 @@ pub fn wait_for_port_ready(port: u16, timeout: Duration, poll_interval: Duration
 }
 
 /// Polls loopback TCP until `port` is no longer listening, or `timeout` elapses.
+#[allow(dead_code)]
 pub fn wait_for_port_free(port: u16, timeout: Duration, poll_interval: Duration) -> bool {
     wait_for_ports_free(&[port], timeout, poll_interval)
 }

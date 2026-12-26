@@ -175,7 +175,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onStop,
   personas = [],
   onOpenPersonasSettings,
-  simplifyChatControls = false,
+  simplifyChatControls = true,
   contextFillPct = 0,
   lastTurnTokens = null,
   routerCooldownLabel = null,

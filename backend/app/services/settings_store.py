@@ -209,6 +209,7 @@ def default_settings_payload() -> dict[str, Any]:
             "onboarding_completed": False,
             "skipped_demo": False,
             "onboarding_path": "",
+            "simplify_chat_controls": True,
         },
         "models": {
             "default_model": settings.default_model or "auto",

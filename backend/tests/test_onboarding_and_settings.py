@@ -510,3 +510,22 @@ async def test_fail_closed_docker_and_wsl_terminal_modes(monkeypatch: pytest.Mon
     assert auto_status["effective_mode"] == "local"
     assert auto_status["recovery_required"] is False
     assert auto_status["degraded_to_local"] is True
+
+
+def test_simplify_chat_controls_defaults_true_and_respects_false_override():
+    client = TestClient(app)
+
+    initial = client.get("/api/settings")
+    assert initial.status_code == 200
+    assert initial.json()["general"]["simplify_chat_controls"] is True
+
+    updated = client.patch(
+        "/api/settings",
+        json={"general": {"simplify_chat_controls": False}},
+    )
+    assert updated.status_code == 200
+
+    reloaded = client.get("/api/settings")
+    assert reloaded.status_code == 200
+    assert reloaded.json()["general"]["simplify_chat_controls"] is False
+

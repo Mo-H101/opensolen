@@ -56,6 +56,12 @@ import zipfile
 import httpx
 
 from app.core.config import settings
+from app.core.node_runtime import (
+    prepend_bundled_node_to_env,
+    resolve_node_executable,
+    resolve_npx_command,
+    resolve_npx_executable,
+)
 from app.core.vault import atomic_write_bytes
 from app.services.backup import (
     MAX_COMPRESSION_RATIO,
@@ -1043,7 +1049,7 @@ class PackDownloadManager:
             error=None,
         )
 
-        env = dict(os.environ)
+        env = prepend_bundled_node_to_env(dict(os.environ))
         env["PLAYWRIGHT_BROWSERS_PATH"] = str(install_dir)
 
         try:
@@ -1082,12 +1088,13 @@ class PackDownloadManager:
                 "No module named playwright" in err_text
                 or "no module named 'playwright'" in err_text.lower()
             )
-            npx_bin = shutil.which("npx") or shutil.which("npx.cmd")
-            if missing_py_pw and npx_bin:
+            npx_cmd = resolve_npx_command(["--yes", "playwright", "install", "chromium"])
+            if missing_py_pw and npx_cmd is not None:
+                npx_exe, npx_args = npx_cmd
                 try:
                     npx_outcome, npx_rc, npx_err = await self._run_playwright_subprocess(
                         pack_id,
-                        [npx_bin, "--yes", "playwright", "install", "chromium"],
+                        [npx_exe, *npx_args],
                         env,
                         expected_bytes,
                         pause_event,

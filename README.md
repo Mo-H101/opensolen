@@ -64,9 +64,8 @@ flowchart LR
 
 - **Direct Download (Recommended):** Grab `OpenSolen-Setup.exe` (`< 200 MB`, no Python/Node install required) or `OpenSolen-v2.1.0-portable.zip` from [GitHub Releases](https://github.com/Mo-H101/opensolen/releases/latest).
 - **WinGet (Pending Microsoft Review):** The `OpenSolen.OpenSolen` manifest is submitted and awaiting review in [microsoft/winget-pkgs#518738](https://github.com/microsoft/winget-pkgs/pull/518738). Once merged, you will be able to install via `winget install OpenSolen.OpenSolen`.
-- **Scoop:** Coming soon (official `opensolen` bucket manifest pending publication).
 
-> **Windows SmartScreen & Signing Notice:** `v2.1.0` binaries are currently unsigned while our SignPath Foundation application is under review. If Windows SmartScreen warns *"Windows protected your PC"*, click **More info → Run anyway** after verifying the download with `SHA256SUMS.txt` below.
+> **Windows SmartScreen & Signing Notice:** Current Windows releases are unsigned. If Windows SmartScreen warns *"Windows protected your PC"*, click **More info → Run anyway** after verifying your download against `SHA256SUMS.txt` below and the public GitHub Actions builds — see [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md).
 
 <details>
 <summary>Verify SHA-256 checksum (PowerShell)</summary>
@@ -102,7 +101,7 @@ $file = "OpenSolen-Setup.exe"; $actual = (Get-FileHash -LiteralPath $file -Algor
 | [Development & Release Guide](./docs/DEVELOPMENT.md) | Local dev setup, test & compliance gates, performance benchmarks, 5-job release pipeline, and winget/Scoop packaging |
 | [Privacy Policy](./PRIVACY.md) | Zero-telemetry pledge, on-device vs. outbound data flows, and free-tier provider notices |
 | [Security Policy](./SECURITY.md) | Private vulnerability reporting, DPAPI vault, IPC auth, CSP/EchoLeak defense, and threat scope |
-| [Code Signing Policy](./CODE_SIGNING_POLICY.md) | SignPath Foundation OSS signing scope, governance, and third-party binary rules |
+| [Code Signing Policy](./CODE_SIGNING_POLICY.md) | Current unsigned release verification, future Authenticode signing governance, and third-party binary rules |
 | [Contributing](./CONTRIBUTING.md) | Contribution workflow and DCO (`Signed-off-by:`) requirement |
 | [Disclaimer](./DISCLAIMER.md) & [Remote Access](./REMOTE_ACCESS.md) | Usage disclaimers and optional LAN/mobile PWA access guide |
 
@@ -112,4 +111,4 @@ $file = "OpenSolen-Setup.exe"; $actual = (Get-FileHash -LiteralPath $file -Algor
 
 OpenSolen is open-source software licensed under the **Apache License, Version 2.0** — see [LICENSE](./LICENSE), [NOTICE](./NOTICE), [THIRD_PARTY_LICENSES.txt](./THIRD_PARTY_LICENSES.txt), and [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md).
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). *(Note: `v2.1.0` binaries are currently unsigned while our SignPath Foundation application is under review; if Windows SmartScreen warns "Windows protected your PC", click **More info → Run anyway** and verify with `SHA256SUMS.txt`.)*
+Current Windows releases are unsigned. If Windows SmartScreen warns *"Windows protected your PC"*, click **More info → Run anyway** after verifying your download against `SHA256SUMS.txt` and the public GitHub Actions builds — see [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md).

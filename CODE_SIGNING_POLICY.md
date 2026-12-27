@@ -28,7 +28,7 @@ OpenSolen is maintained by a sole maintainer who holds the following SignPath ro
 
 Only first-party executables compiled from this repository are submitted to SignPath Foundation for Authenticode signing. Artifact names are driven by `brand.json` (`OpenSolen` v2.0.0):
 
-1. **Application Executable (Signing Gate 1):** `OpenSolen.exe` — compiled from `desktop/src-tauri` by Tauri in Job 1 (`stage-and-build`) and signed in Job 2 (`sign-app-exe`). This signed `OpenSolen.exe` is also packaged inside `OpenSolen-v<version>-Portable.zip`.
+1. **Application Executable (Signing Gate 1):** `OpenSolen.exe` — compiled from `desktop/src-tauri` by Tauri in Job 1 (`stage-and-build`) and signed in Job 2 (`sign-app-exe`). This signed `OpenSolen.exe` is also packaged inside `OpenSolen-v<version>-portable.zip`.
 2. **Windows Installer (Signing Gate 2):** `OpenSolen-Setup.exe` — NSIS installer packaged in Job 3 (`package-artifacts`) containing the already-signed `OpenSolen.exe`, signed in Job 4 (`sign-installer`).
 
 Post-Authenticode Tauri updater signatures (`.sig`) are generated **after** Authenticode signing completes so updater verification covers the final signed installer bytes.

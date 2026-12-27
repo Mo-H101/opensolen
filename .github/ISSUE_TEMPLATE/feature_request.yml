@@ -1,0 +1,35 @@
+name: Feature Request
+description: Suggest a new capability, workflow improvement, or UI enhancement for OpenSolen.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea that would make OpenSolen calmer, faster, or more useful? Share the problem and your proposed solution below.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow is frustrating, missing, or harder than it should be?
+      placeholder: "I'm trying to... but currently OpenSolen..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe how you'd like this feature to work.
+      placeholder: "It would help if OpenSolen..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (Optional)
+      description: Any workarounds, other tools, or alternative designs you've considered.
+    validations:
+      required: false

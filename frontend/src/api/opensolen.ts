@@ -1591,6 +1591,7 @@ async function consumeSSE(
         parsed as { conversation_id: string; title: string }
       );
     } else if (eventName === 'done') {
+      streamDoneReceived = true;
       callbacks.onDone?.(
         parsed as {
           conversation_id: string;
@@ -1612,6 +1613,7 @@ async function consumeSSE(
     }
   };
 
+  let streamDoneReceived = false;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -1624,11 +1626,15 @@ async function consumeSSE(
       buffer = buffer.slice(sepIndex + (match ? match[0].length : 2));
       if (block.trim()) {
         dispatchBlock(block);
+        if (streamDoneReceived) {
+          void reader.cancel().catch(() => {});
+          return;
+        }
       }
     }
   }
 
-  if (buffer.trim()) {
+  if (buffer.trim() && !streamDoneReceived) {
     dispatchBlock(buffer);
   }
 }
@@ -2250,6 +2256,8 @@ export interface SettingsPayload {
     theme: 'dark' | 'light' | 'system' | string;
     palette?: 'atelier-clay' | 'doomsday-parchment' | string;
     density: 'comfortable' | 'compact' | string;
+    chat_width?: 'default' | 'wide' | 'full' | string;
+    font_scale?: 'sm' | 'md' | 'lg' | string;
     language: 'auto' | 'ltr' | 'rtl' | string;
     user_display_name?: string;
     simplify_chat_controls?: boolean;
@@ -2316,6 +2324,11 @@ export interface SettingsPayload {
     memory_vector_enabled: boolean;
     memory_auto_approve_writes: boolean;
     auto_backup_enabled: boolean;
+  };
+  updates?: {
+    auto_check: boolean;
+    auto_download: boolean;
+    last_checked_at: string | null;
   };
   about: {
     catalog_sync_disabled: boolean;
@@ -2384,6 +2397,12 @@ export interface AboutInfoResponse {
   name: string;
   version: string;
   license: string;
+  creator?: string;
+  repo_url?: string;
+  discussions_url?: string;
+  issues_url?: string;
+  releases_url?: string;
+  release_notes?: string;
   telemetry_enabled: boolean;
   catalog_sync_disabled: boolean;
   installed_pack_model_cards: Array<{
@@ -2403,6 +2422,24 @@ export interface AboutInfoResponse {
       provenance_notice?: string;
     }>;
   };
+}
+
+export interface ReleaseUpdateCheckResponse {
+  status: 'up_to_date' | 'available' | 'offline' | string;
+  current_version: string;
+  latest_version: string | null;
+  release_notes: string | null;
+  download_url: string | null;
+  checked_at: string;
+  message: string;
+}
+
+export async function checkReleaseUpdate(
+  currentVersion?: string
+): Promise<ReleaseUpdateCheckResponse> {
+  const query = currentVersion ? `?current_version=${encodeURIComponent(currentVersion)}` : '';
+  const res = await apiFetch(`/api/updates/check${query}`);
+  return parseJsonResponse<ReleaseUpdateCheckResponse>(res);
 }
 
 export async function getSettings(): Promise<SettingsPayload> {

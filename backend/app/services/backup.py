@@ -74,7 +74,7 @@ from app.services.memory_engine.sync import incremental_sync_sync
 logger = logging.getLogger("opensolen.backup")
 
 BACKUP_SCHEMA_VERSION = 1
-APP_VERSION = "2.0.0"
+APP_VERSION = get_brand().version
 
 # Streaming Zip-Bomb protection caps (SPEC_04)
 ZIP_CHUNK_SIZE = 64 * 1024  # 64 KB

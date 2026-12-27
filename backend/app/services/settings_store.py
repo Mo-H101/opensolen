@@ -35,7 +35,7 @@ from app.core.config import (
     validate_terminal_isolation_mode,
     validate_terminal_wsl_distro,
 )
-from app.core.redaction import secret_redactor
+from app.core.redaction import redact_user_paths_obj, secret_redactor
 from app.core.vault import SecretsVault, atomic_write_bytes, get_vault
 from app.services.auth import hash_passphrase_async
 from app.services.llm.router_key_sync import (
@@ -50,8 +50,18 @@ from app.services.packs.download_manager import download_manager
 
 logger = logging.getLogger("opensolen.settings")
 
-APP_VERSION = "2.0.0"
+APP_VERSION = get_brand().version
 APP_LICENSE = "Apache-2.0"
+APP_CREATOR = "Mo-H101"
+APP_REPO_URL = "https://github.com/Mo-H101/opensolen"
+APP_RELEASES_JSON_URL = "https://github.com/Mo-H101/opensolen/releases/latest/download/latest.json"
+APP_CACHED_RELEASE_NOTES = (
+    "## OpenSolen v2.1 — Flagship Desktop Edition\n\n"
+    "- **Flagship 7-Tab Settings & Slide-Over Drawers:** Progressive disclosure with calm four-layer surfaces, keyboard-first Esc focus restoration, and quiet inline auto-save.\n"
+    "- **In-App Signed Auto-Updates:** 6-state bottom-left update pill with Ed25519 signature verification, WAL-safe service shutdown, and active-work restart guard.\n"
+    "- **Fast Startup & SSE Performance:** Lazy-loaded startup views, decoupled post-turn indexing, and circuit-breaker routing.\n"
+    "- **Privacy First:** DPAPI-encrypted secret vault, zero telemetry, and redacted diagnostic exports."
+)
 
 DUCKDUCKGO_LABEL = "Experimental Keyless Search (unofficial; low-volume personal use)"
 RUNTIME_BIND_FILENAME = "runtime-bind.json"
@@ -202,6 +212,8 @@ def default_settings_payload() -> dict[str, Any]:
         "general": {
             "theme": "system",
             "density": "comfortable",
+            "chat_width": "default",
+            "font_scale": "md",
             "language": "auto",
             "user_display_name": "",
             "workspace_dir": ws_str,
@@ -274,6 +286,11 @@ def default_settings_payload() -> dict[str, Any]:
             "memory_vector_enabled": bool(settings.memory_vector_enabled),
             "memory_auto_approve_writes": bool(settings.memory_auto_approve_writes),
             "auto_backup_enabled": False,
+        },
+        "updates": {
+            "auto_check": True,
+            "auto_download": False,
+            "last_checked_at": None,
         },
         "about": {
             "catalog_sync_disabled": bool(getattr(settings, "catalog_sync_disabled", True)),
@@ -612,7 +629,7 @@ class SettingsStore:
             conn["duckduckgo_label"] = DUCKDUCKGO_LABEL
             updated["connectors"] = conn
 
-            # Hard privacy invariants
+            # Hard privacy invariants & update preferences
             updated["privacy"]["telemetry_enabled"] = False
             updated["about"]["telemetry_enabled"] = False
             updated["privacy"]["cross_chat_memory_enabled"] = bool(
@@ -624,6 +641,13 @@ class SettingsStore:
             updated["privacy"]["memory_workspace_strict"] = bool(
                 updated["privacy"].get("memory_workspace_strict", False)
             )
+            updates_cfg = updated.get("updates") if isinstance(updated.get("updates"), dict) else {}
+            last_checked = updates_cfg.get("last_checked_at")
+            updated["updates"] = {
+                "auto_check": bool(updates_cfg.get("auto_check", True)),
+                "auto_download": bool(updates_cfg.get("auto_download", False)),
+                "last_checked_at": str(last_checked).strip()[:64] if isinstance(last_checked, str) and last_checked.strip() else None,
+            }
 
             # Detect restart-required field changes
             for dotted, reason in RESTART_REQUIRED_PATHS.items():
@@ -1361,11 +1385,95 @@ async def build_diagnostics_bundle() -> dict[str, Any]:
         },
         "settings": current_settings,
     }
-    return secret_redactor.redact_obj(bundle)
+    return redact_user_paths_obj(secret_redactor.redact_obj(bundle))
+
+
+def _parse_semver_tuple(raw: str) -> tuple[int, int, int]:
+    cleaned = str(raw or "").strip().lstrip("vV").split("-", 1)[0]
+    parts = cleaned.split(".")
+    nums: list[int] = []
+    for p in parts[:3]:
+        try:
+            nums.append(int(p))
+        except ValueError:
+            nums.append(0)
+    while len(nums) < 3:
+        nums.append(0)
+    return (nums[0], nums[1], nums[2])
+
+
+async def check_for_release_update(
+    *, current_version: str | None = None, endpoint_url: str | None = None
+) -> dict[str, Any]:
+    """Check GitHub Releases `latest.json` with zero user IDs or telemetry."""
+    cur = (current_version or APP_VERSION).strip().lstrip("vV") or APP_VERSION
+    url = (endpoint_url or APP_RELEASES_JSON_URL).strip()
+    checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            resp = await client.get(
+                url,
+                headers={"Accept": "application/json", "User-Agent": f"OpenSolen/{cur}"},
+            )
+        if resp.status_code == 404:
+            return {
+                "status": "up_to_date",
+                "current_version": cur,
+                "latest_version": cur,
+                "release_notes": APP_CACHED_RELEASE_NOTES,
+                "download_url": f"{APP_REPO_URL}/releases",
+                "checked_at": checked_at,
+                "message": "You're up to date.",
+            }
+        if resp.status_code >= 400:
+            return {
+                "status": "offline",
+                "current_version": cur,
+                "latest_version": None,
+                "release_notes": None,
+                "download_url": f"{APP_REPO_URL}/releases",
+                "checked_at": checked_at,
+                "message": "Unable to reach GitHub Releases.",
+            }
+        data = resp.json()
+        latest_raw = str(data.get("version") or "").strip().lstrip("vV")
+        notes = str(data.get("notes") or "").strip() or APP_CACHED_RELEASE_NOTES
+        platforms = data.get("platforms") if isinstance(data.get("platforms"), dict) else {}
+        win_plat = platforms.get("windows-x86_64") or platforms.get("windows-x86_64-nsis") or {}
+        dl_url = str(win_plat.get("url") or f"{APP_REPO_URL}/releases/latest")
+        if latest_raw and _parse_semver_tuple(latest_raw) > _parse_semver_tuple(cur):
+            return {
+                "status": "available",
+                "current_version": cur,
+                "latest_version": latest_raw,
+                "release_notes": notes,
+                "download_url": dl_url,
+                "checked_at": checked_at,
+                "message": f"Update v{latest_raw} available.",
+            }
+        return {
+            "status": "up_to_date",
+            "current_version": cur,
+            "latest_version": latest_raw or cur,
+            "release_notes": notes,
+            "download_url": f"{APP_REPO_URL}/releases",
+            "checked_at": checked_at,
+            "message": "You're up to date.",
+        }
+    except Exception:
+        return {
+            "status": "offline",
+            "current_version": cur,
+            "latest_version": None,
+            "release_notes": None,
+            "download_url": f"{APP_REPO_URL}/releases",
+            "checked_at": checked_at,
+            "message": "Unable to reach GitHub Releases.",
+        }
 
 
 def build_about_payload() -> dict[str, Any]:
-    """Return About tab metadata: version, license, zero telemetry, catalog sync status, and pack model cards."""
+    """Return About tab metadata: version, license, creator, support links, zero telemetry, and pack model cards."""
     current = settings_store.load_raw()
     packs_info = download_manager.list_packs()
     installed_cards: list[dict[str, Any]] = []
@@ -1396,6 +1504,12 @@ def build_about_payload() -> dict[str, Any]:
         "name": get_brand().display_name,
         "version": APP_VERSION,
         "license": APP_LICENSE,
+        "creator": APP_CREATOR,
+        "repo_url": APP_REPO_URL,
+        "discussions_url": f"{APP_REPO_URL}/discussions",
+        "issues_url": f"{APP_REPO_URL}/issues/new",
+        "releases_url": f"{APP_REPO_URL}/releases",
+        "release_notes": APP_CACHED_RELEASE_NOTES,
         "telemetry_enabled": False,
         "catalog_sync_disabled": bool((current.get("privacy") or {}).get("catalog_sync_disabled", True)),
         "installed_pack_model_cards": installed_cards,

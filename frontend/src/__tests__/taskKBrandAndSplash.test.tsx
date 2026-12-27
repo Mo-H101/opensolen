@@ -259,7 +259,8 @@ describe('Task K — Interlocking "S" Solenoid Logo & Emerald Pine Rename', () =
     const dialog = await screen.findByTestId('settings-view-dialog');
     expect(dialog.textContent).not.toMatch(/doomsday/i);
 
-    const emeraldBtn = screen.getByRole('button', { name: 'Emerald Pine' });
+    await user.click(screen.getByTestId('settings-tab-appearance'));
+    const emeraldBtn = await screen.findByRole('button', { name: 'Emerald Pine' });
     expect(emeraldBtn).toBeInTheDocument();
 
     await user.click(emeraldBtn);

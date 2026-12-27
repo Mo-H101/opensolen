@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from app.services.settings_store import (
     build_about_payload,
     build_diagnostics_bundle,
+    check_for_release_update,
     settings_store,
     test_search_provider,
 )
@@ -40,7 +41,7 @@ class ImportKeysRequest(BaseModel):
 
 @router.get("/api/settings")
 async def get_settings_endpoint():
-    """Return 8-tab user preferences with strictly masked secret statuses."""
+    """Return user preferences with strictly masked secret statuses."""
     return settings_store.get_settings()
 
 
@@ -84,5 +85,11 @@ async def test_search_endpoint(body: TestSearchRequest):
 
 @router.get("/api/about")
 async def get_about_endpoint():
-    """Return app version, license, zero-telemetry status, catalog sync status, and pack model cards."""
+    """Return app version, license, creator, support links, zero-telemetry status, and pack model cards."""
     return build_about_payload()
+
+
+@router.get("/api/updates/check")
+async def check_updates_endpoint(current_version: Optional[str] = None):
+    """Check GitHub Releases latest.json with zero user IDs or telemetry."""
+    return await check_for_release_update(current_version=current_version)

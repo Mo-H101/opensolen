@@ -7,7 +7,7 @@ use serde::Deserialize;
 const RAW_BRAND_JSON: &str = include_str!("../../../brand.json");
 
 fn default_version() -> String {
-    "2.0.0".to_string()
+    "2.1.0".to_string()
 }
 
 fn default_executable() -> String {
@@ -50,9 +50,13 @@ mod tests {
     #[test]
     fn embedded_brand_matches_brand_json_fields() {
         let cfg = brand();
+        let raw: serde_json::Value =
+            serde_json::from_str(RAW_BRAND_JSON).expect("brand.json must be valid JSON");
+        let expected_version = raw["version"].as_str().expect("brand.json version string");
         assert_eq!(cfg.display_name, "OpenSolen");
         assert_eq!(cfg.slug, "opensolen");
-        assert_eq!(cfg.version, "2.0.0");
+        assert_eq!(cfg.version, expected_version);
+        assert!(!cfg.version.is_empty());
         assert_eq!(cfg.executable, "OpenSolen.exe");
         assert_eq!(cfg.env_prefix, "OPENSOLEN");
         assert_eq!(cfg.ipc_header, "X-OpenSolen-IPC-Token");

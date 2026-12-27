@@ -42,7 +42,8 @@ def test_brand_loader_matches_repo_brand_json() -> None:
     cfg = get_brand()
     assert cfg.display_name == brand_json["display_name"] == "OpenSolen"
     assert cfg.slug == brand_json["slug"] == "opensolen"
-    assert cfg.version == brand_json["version"] == "2.0.0"
+    assert cfg.version == brand_json["version"]
+    assert cfg.version and cfg.version.count(".") >= 2
     assert cfg.executable == brand_json["executable"] == "OpenSolen.exe"
     assert cfg.env_prefix == brand_json["env_prefix"] == "OPENSOLEN"
     assert cfg.ipc_header == brand_json["ipc_header"] == "X-OpenSolen-IPC-Token"

@@ -11,6 +11,7 @@ paths = [
   '''^backend/tests/''',
   '''^frontend/src/.*\.test\.tsx?$''',
   '''^router/freellmapi/\.env\.example$''',
+  '''^router/patches/.*\.test\.ts$''',
   '''^reference/''',
 ]
 regexes = [

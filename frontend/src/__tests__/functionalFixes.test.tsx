@@ -307,11 +307,19 @@ describe('Functional fixes: Web Search vs Deep Research, NVIDIA NIM, Base URL, D
       />
     );
 
+    const nvidiaRow = await screen.findByTestId('provider-row-nvidia');
+    expect(nvidiaRow).toBeTruthy();
+    const nvidiaConfigureBtn = nvidiaRow.querySelector('button[type="button"]') as HTMLButtonElement;
+    fireEvent.click(nvidiaConfigureBtn);
     const nvidiaInput = await screen.findByPlaceholderText('nvapi-...');
     expect(nvidiaInput).toBeTruthy();
-    expect(screen.getByTestId('provider-status-nvidia')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
 
-    const baseUrlInput = screen.getByLabelText(/Custom OpenAI-Compatible Base URL/i);
+    const customRow = await screen.findByTestId('provider-row-custom');
+    const customConfigureBtn = customRow.querySelector('button[type="button"]') as HTMLButtonElement;
+    fireEvent.click(customConfigureBtn);
+
+    const baseUrlInput = await screen.findByLabelText(/OpenAI-Compatible Base URL/i);
     fireEvent.change(baseUrlInput, { target: { value: 'nvapi-test-key-12345' } });
     const errEl = await screen.findByTestId('custom-base-url-error');
     expect(errEl.textContent).toContain('That looks like an API key');

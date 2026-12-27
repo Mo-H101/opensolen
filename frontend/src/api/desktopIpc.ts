@@ -586,6 +586,119 @@ export async function listenDesktopServicesRestarted(
   }
 }
 
+export interface UpdateCapabilitiesSnapshot {
+  canSelfUpdate: boolean;
+  managedBy: string | null;
+  guidanceUrl: string;
+  autoCheck: boolean;
+  requireSignedVersion: boolean;
+  currentVersion: string;
+}
+
+export interface DesktopUpdateCheckResult {
+  status: 'up_to_date' | 'available' | 'managed' | 'offline' | string;
+  currentVersion: string;
+  availableVersion: string | null;
+  releaseNotes: string | null;
+  downloadUrl: string | null;
+  message: string;
+  canSelfUpdate: boolean;
+  managedBy: string | null;
+  guidanceUrl: string;
+}
+
+export interface DesktopUpdateDownloadResult {
+  downloaded: boolean;
+  version: string;
+  verifiedSignature: boolean;
+  message: string;
+}
+
+export interface DesktopUpdateInstallResult {
+  started: boolean;
+  walCheckpointed: boolean;
+  message: string;
+}
+
+export async function getDesktopAppVersion(): Promise<string | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    const version = await invoke<string>('get_app_version');
+    return typeof version === 'string' && version.trim() ? version.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getDesktopUpdateCapabilities(): Promise<UpdateCapabilitiesSnapshot | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke<UpdateCapabilitiesSnapshot>('get_update_capabilities');
+  } catch {
+    return null;
+  }
+}
+
+export async function checkDesktopForUpdate(): Promise<DesktopUpdateCheckResult | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke<DesktopUpdateCheckResult>('check_for_update');
+  } catch {
+    return null;
+  }
+}
+
+export async function downloadDesktopUpdate(
+  version?: string
+): Promise<DesktopUpdateDownloadResult | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return invoke<DesktopUpdateDownloadResult>('download_update', {
+    version: version ?? null,
+  });
+}
+
+export async function installDesktopDownloadedUpdate(): Promise<DesktopUpdateInstallResult | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return invoke<DesktopUpdateInstallResult>('install_downloaded_update');
+}
+
+export async function listenDesktopUpdateProgress(
+  handler: (payload: { percent: number; version?: string }) => void
+): Promise<(() => void) | null> {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as { __TAURI__?: TauriInvokeRuntime };
+  const listenFn = win.__TAURI__?.event?.listen;
+  if (typeof listenFn !== 'function') return null;
+  try {
+    return await listenFn<{ percent: number; version?: string }>(
+      'opensolen-update-progress',
+      (evt) => {
+        if (evt && evt.payload) {
+          handler(evt.payload);
+        }
+      }
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function openDesktopLogsFolder(): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return false;
+  try {
+    await invoke<void>('open_logs_folder');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Test-only reset helper for Vitest isolation. */
 export function resetDesktopBootstrapForTests(): void {
   _bootstrapState = null;

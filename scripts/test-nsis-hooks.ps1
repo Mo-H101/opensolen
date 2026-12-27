@@ -73,7 +73,7 @@ InstallDir "`$LOCALAPPDATA\Programs\OpenSolen"
 
 !define PRODUCTNAME "OpenSolen"
 !define MAINBINARYNAME "OpenSolen"
-!define VERSION "2.0.0"
+!define VERSION "2.1.0"
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"

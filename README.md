@@ -6,7 +6,7 @@
 
 **A calm, local-first AI desktop workbench for Windows — multi-model routing, private memory, Deep Research Studio, and live browser automation.**
 
-`Apache-2.0` · `Windows 10 / 11 x64` · `v2.0.0` · `Zero Telemetry`
+`Apache-2.0` · `Windows 10 / 11 x64` · `v2.1.0` · `Zero Telemetry`
 
 [Download Latest Release](https://github.com/Mo-H101/opensolen/releases/latest) · [Architecture](./docs/ARCHITECTURE.md) · [Development](./docs/DEVELOPMENT.md) · [Privacy](./PRIVACY.md) · [Security](./SECURITY.md)
 
@@ -55,7 +55,7 @@ flowchart LR
 
 ## Quick Install (Windows 10 / 11 x64)
 
-- **Direct Download (Recommended):** Grab `OpenSolen-Setup.exe` (`< 200 MB`, no Python/Node install required) or `OpenSolen-v2.0.0-Portable.zip` from [GitHub Releases](https://github.com/Mo-H101/opensolen/releases/latest).
+- **Direct Download (Recommended):** Grab `OpenSolen-Setup.exe` (`< 200 MB`, no Python/Node install required) or `OpenSolen-v2.1.0-Portable.zip` from [GitHub Releases](https://github.com/Mo-H101/opensolen/releases/latest).
 - **winget:**
   ```powershell
   winget install OpenSolen.OpenSolen
@@ -69,7 +69,7 @@ flowchart LR
 <details>
 <summary>Verify SHA-256 checksum (PowerShell)</summary>
 
-Before running `OpenSolen-Setup.exe` (or `OpenSolen-v2.0.0-Portable.zip`), verify its SHA-256 digest against `SHA256SUMS.txt` from the release page:
+Before running `OpenSolen-Setup.exe` (or `OpenSolen-v2.1.0-Portable.zip`), verify its SHA-256 digest against `SHA256SUMS.txt` from the release page:
 
 ```powershell
 $file = "OpenSolen-Setup.exe"; $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant(); $expected = (Select-String -Path .\SHA256SUMS.txt -Pattern ([regex]::Escape($file))).Line.Split()[0].ToLowerInvariant(); if ($actual -eq $expected) { Write-Host "SHA-256 VERIFIED: $actual" -ForegroundColor Green } else { throw "HASH MISMATCH: expected $expected, got $actual" }

@@ -1,0 +1,2 @@
+# Keep patch files strictly LF across Windows and Linux CI runners
+*.patch text eol=lf

@@ -41,6 +41,8 @@ import {
   ToolServerInfo,
 } from '../api/opensolen';
 import { DownloadsPill } from './DownloadsPill';
+import { UpdateStatusPill } from './UpdateStatusPill';
+import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import {
   DrawerBackdrop,
   DrawerPopup,
@@ -129,6 +131,8 @@ interface SidebarProps {
   onLogout?: () => void;
   // M4.2 Settings & Non-Blocking Downloads Pill
   onOpenSettings?: () => void;
+  onOpenAboutSettings?: () => void;
+  updater?: AppUpdaterState;
   packs?: PackItem[];
   onPausePack?: (packId: string) => void | Promise<void>;
   onResumePack?: (packId: string) => void | Promise<void>;
@@ -214,6 +218,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   showLogout = false,
   onLogout,
   onOpenSettings,
+  onOpenAboutSettings,
+  updater,
   packs = [],
   onPausePack,
   onResumePack,
@@ -947,7 +953,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         />
       )}
 
-      {/* Clean Bottom-Left Utility Footer: Theme Toggle + Settings */}
+      {/* Clean Bottom-Left Utility Footer: Update Pill + Version Chip + Settings + Theme */}
       <div className="p-2.5 border-t border-[var(--border-subtle)] space-y-1.5">
         {!routerOnline && (
           <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-l2)] text-[11px] text-[var(--warning)]">
@@ -956,20 +962,63 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        <div className="flex items-center gap-1.5">
+        {updater &&
+          (updater.pendingActiveWorkConfirm ||
+            updater.phase === 'ready' ||
+            updater.phase === 'downloading' ||
+            (updater.phase === 'available' && !updater.dismissedForSession)) && (
+            <UpdateStatusPill
+              currentVersion={updater.currentVersion}
+              phase={updater.phase}
+              availableVersion={updater.availableVersion}
+              downloadPercent={updater.downloadPercent}
+              dismissedForSession={updater.dismissedForSession}
+              pendingActiveWorkConfirm={updater.pendingActiveWorkConfirm}
+              hasActiveWork={isGenerating || hasActiveBackgroundTasks}
+              onOpenAbout={() => (onOpenAboutSettings ? onOpenAboutSettings() : onOpenSettings?.())}
+              onDownloadUpdate={() => void updater.downloadUpdate()}
+              onRequestInstall={(active) => void updater.requestInstall(active)}
+              onConfirmInstallNow={() => void updater.confirmInstallNow()}
+              onCancelInstallConfirm={updater.cancelInstallConfirm}
+              onDismissPill={updater.dismissPill}
+            />
+          )}
+
+        <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={onOpenSettings}
             aria-label="Open Settings"
             title="Settings (Ctrl+,)"
-            className="flex-1 flex items-center justify-between px-3 py-2 rounded-xl text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-l2)] border border-transparent hover:border-[var(--border-subtle)] transition-colors"
+            className="flex-1 min-w-0 flex items-center justify-between px-2.5 py-2 rounded-xl text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-l2)] border border-transparent hover:border-[var(--border-subtle)] transition-colors"
           >
-            <span className="flex items-center gap-2.5">
+            <span className="flex items-center gap-2 min-w-0">
               <Settings className="w-4 h-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.7} />
-              <span>Settings</span>
+              <span className="truncate">Settings</span>
             </span>
-            <kbd className="hidden md:inline-flex text-[10px] font-mono text-[var(--text-muted)]">Ctrl+,</kbd>
           </button>
+
+          {updater &&
+            !(updater.pendingActiveWorkConfirm ||
+              updater.phase === 'ready' ||
+              updater.phase === 'downloading' ||
+              (updater.phase === 'available' && !updater.dismissedForSession)) && (
+              <UpdateStatusPill
+                currentVersion={updater.currentVersion}
+                phase={updater.phase}
+                availableVersion={updater.availableVersion}
+                downloadPercent={updater.downloadPercent}
+                dismissedForSession={updater.dismissedForSession}
+                pendingActiveWorkConfirm={updater.pendingActiveWorkConfirm}
+                hasActiveWork={isGenerating || hasActiveBackgroundTasks}
+                onOpenAbout={() => (onOpenAboutSettings ? onOpenAboutSettings() : onOpenSettings?.())}
+                onDownloadUpdate={() => void updater.downloadUpdate()}
+                onRequestInstall={(active) => void updater.requestInstall(active)}
+                onConfirmInstallNow={() => void updater.confirmInstallNow()}
+                onCancelInstallConfirm={updater.cancelInstallConfirm}
+                onDismissPill={updater.dismissPill}
+              />
+            )}
 
           <button
             type="button"

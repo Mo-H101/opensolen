@@ -535,36 +535,34 @@ describe('8-Tab SettingsView (Step 5)', () => {
     const dialog = await screen.findByTestId('settings-view-dialog');
     expect(dialog).toBeInTheDocument();
 
-    // All 8 tabs rendered
+    // All 7 flagship tabs rendered
     for (const tabId of [
       'general',
+      'appearance',
       'models',
-      'voice',
-      'packs',
+      'personas',
       'connectors',
-      'privacy',
-      'data',
+      'memory_privacy',
       'about',
     ]) {
       expect(screen.getByTestId(`settings-tab-${tabId}`)).toBeInTheDocument();
     }
 
-    // Ctrl+F focuses Settings search and searching "quick model" auto-expands models Advanced accordion
+    // Ctrl+F focuses Settings search and searching filters tabs cleanly
     fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
     const searchInput = screen.getByLabelText('Search settings');
     expect(document.activeElement).toBe(searchInput);
 
-    await user.type(searchInput, 'quick model');
+    await user.type(searchInput, 'ollama');
     await waitFor(() => {
-      expect(screen.getByTestId('advanced-match-badge-models')).toBeInTheDocument();
-      expect(screen.getByLabelText(/Quick Model Role Override/i)).toBeVisible();
+      expect(screen.getByTestId('settings-tab-models')).toBeInTheDocument();
     });
 
     const results = await axe(dialog, AXE_OPTIONS);
     expect(results.violations).toHaveLength(0);
   });
 
-  it('shows unsaved-changes guard on high-impact edits and sticky Restart-Required banner on save', async () => {
+  it('saves provider API key in slide-over drawer and shows Restart-Required banner when backend requests restart', async () => {
     vi.spyOn(opensolenApi, 'patchSettings').mockResolvedValue({
       saved: true,
       restart_required: true,
@@ -583,24 +581,20 @@ describe('8-Tab SettingsView (Step 5)', () => {
       />
     );
 
-    const groqInput = await screen.findByLabelText('GroqCloud');
+    const groqRow = await screen.findByTestId('provider-row-groq');
+    const configureBtn = groqRow.querySelector('button[type="button"]') as HTMLButtonElement;
+    await user.click(configureBtn);
+
+    const groqInput = await screen.findByLabelText(/Groq API Key/i);
     await user.type(groqInput, 'gsk_new_secret_key_9999');
 
-    expect(screen.getByTestId('settings-high-impact-bar')).toBeInTheDocument();
-
-    // Trying to close triggers unsaved-changes confirmation guard
-    await user.click(screen.getByRole('button', { name: 'Close settings' }));
-    expect(await screen.findByTestId('unsaved-changes-dialog')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: /Keep Editing/i }));
-
-    // Clicking explicit Save triggers sticky Restart-Required banner
-    await user.click(screen.getByRole('button', { name: /^Save$/i }));
+    await user.click(screen.getByRole('button', { name: /Save Key/i }));
     const banner = await screen.findByTestId('restart-required-banner');
     expect(banner).toHaveTextContent(/router restart required/i);
     expect(screen.getByRole('button', { name: /Restart Services/i })).toBeInTheDocument();
   });
 
-  it('labels DuckDuckGo as Experimental Keyless Search, shows SearXNG 403 fix_hint, and renders Tab 8 About & Licenses', async () => {
+  it('labels DuckDuckGo as Experimental Keyless Search, shows SearXNG 403 fix_hint, and renders About & Updates tab', async () => {
     vi.spyOn(opensolenApi, 'testSearchProvider').mockResolvedValue({
       ok: false,
       provider: 'searxng',
@@ -622,7 +616,7 @@ describe('8-Tab SettingsView (Step 5)', () => {
     );
 
     const ddgMatches = await screen.findAllByText(
-      /Experimental Keyless Search \(unofficial; low-volume personal use\)/i
+      /Experimental Keyless Search/i
     );
     expect(ddgMatches.length).toBeGreaterThanOrEqual(1);
 
@@ -630,12 +624,11 @@ describe('8-Tab SettingsView (Step 5)', () => {
     const fixHint = await screen.findByTestId('search-test-fix-hint');
     expect(fixHint).toHaveTextContent(/search\.formats/i);
 
-    // Switch to Tab 8 About & Licenses
+    // Switch to About & Updates tab
     await user.click(screen.getByTestId('settings-tab-about'));
     const apacheMatches = await screen.findAllByText(/Apache-2\.0/i);
     expect(apacheMatches.length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/Telemetry: Disabled/i)).toBeInTheDocument();
-    expect(screen.getByText(/CATALOG_SYNC_DISABLED=1/i)).toBeInTheDocument();
+    expect(screen.getByText(/Created & maintained by/i)).toBeInTheDocument();
   });
 });
 

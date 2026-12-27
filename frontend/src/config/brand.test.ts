@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import rawBrand from '../../../brand.json';
 import { BRAND, getBrand } from './brand';
 
 describe('brand config', () => {
   it('loads single-source brand.json fields cleanly', () => {
     expect(BRAND.display_name).toBe('OpenSolen');
     expect(BRAND.slug).toBe('opensolen');
-    expect(BRAND.version).toBe('2.0.0');
+    expect(BRAND.version).toBe(rawBrand.version);
+    expect(BRAND.version).toMatch(/^\d+\.\d+\.\d+/);
     expect(BRAND.executable).toBe('OpenSolen.exe');
     expect(BRAND.env_prefix).toBe('OPENSOLEN');
     expect(BRAND.ipc_header).toBe('X-OpenSolen-IPC-Token');

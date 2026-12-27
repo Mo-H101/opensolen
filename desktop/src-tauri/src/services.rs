@@ -228,6 +228,7 @@ struct SupervisorInner {
 pub struct ServiceSupervisor {
     inner: Mutex<SupervisorInner>,
     backend_port: Arc<AtomicU16>,
+    backend_ready_emitted: Arc<AtomicBool>,
     shutdown_requested: AtomicBool,
     shutdown_completed: AtomicBool,
     restart_in_progress: AtomicBool,
@@ -1048,6 +1049,7 @@ impl ServiceSupervisor {
                 router_token,
             }),
             backend_port: Arc::new(AtomicU16::new(BACKEND_PORT)),
+            backend_ready_emitted: Arc::new(AtomicBool::new(false)),
             shutdown_requested: AtomicBool::new(false),
             shutdown_completed: AtomicBool::new(false),
             restart_in_progress: AtomicBool::new(false),
@@ -1105,7 +1107,8 @@ impl ServiceSupervisor {
         if is_external {
             is_backend_health_ok(port)
         } else {
-            is_backend_health_verified(port, &ipc_token)
+            self.backend_ready_emitted.load(Ordering::SeqCst)
+                && is_backend_health_verified(port, &ipc_token)
         }
     }
 
@@ -1234,6 +1237,7 @@ impl ServiceSupervisor {
                         (child.stdout.take(), backend_stdout_log.take())
                     {
                         let port_slot = Arc::clone(&self.backend_port);
+                        let ready_slot = Arc::clone(&self.backend_ready_emitted);
                         let root_for_log = opensolen_root.clone();
                         std::thread::spawn(move || {
                             let reader = BufReader::new(child_stdout);
@@ -1242,6 +1246,7 @@ impl ServiceSupervisor {
                                     Ok(line) => {
                                         if let Some(port) = parse_ready_port(&line) {
                                             port_slot.store(port, Ordering::SeqCst);
+                                            ready_slot.store(true, Ordering::SeqCst);
                                             append_desktop_log(
                                                 &root_for_log,
                                                 &format!("Backend READY on 127.0.0.1:{port}"),
@@ -1326,6 +1331,7 @@ impl ServiceSupervisor {
         self.shutdown_requested.store(false, Ordering::SeqCst);
         self.shutdown_completed.store(false, Ordering::SeqCst);
         self.backend_port.store(BACKEND_PORT, Ordering::SeqCst);
+        self.backend_ready_emitted.store(false, Ordering::SeqCst);
         let root = self.opensolen_root();
         let _ = fs::create_dir_all(logs_dir_for(&root));
         let _ = fs::create_dir_all(root.join("data").join("memories"));

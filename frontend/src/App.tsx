@@ -90,23 +90,14 @@ import {
   syncDesktopActiveWork,
 } from './api/desktopIpc';
 import type { ArtifactPayload } from './components/ArtifactPreviewPane';
-import { AuthLockScreen } from './components/AuthLockScreen';
 import { ChatHeader } from './components/ChatHeader';
 import { ChatTranscript } from './components/ChatTranscript';
-import { CommandPalette } from './components/CommandPalette';
 import { Composer, ComposerSurfaceMode } from './components/Composer';
-import { ConnectorsDrawer } from './components/ConnectorsDrawer';
-import { DashboardView } from './components/DashboardView';
 import {
   GracefulDegradationBanner,
   TerminalRecoveryCard,
 } from './components/GracefulDegradationBanner';
-import { KnowledgeDrawer } from './components/KnowledgeDrawer';
-import { MemoryDrawer } from './components/MemoryDrawer';
-import { MemoryExtractModal } from './components/MemoryExtractModal';
-import { NotebookModal } from './components/NotebookModal';
 import type { SettingsTabId } from './components/SettingsView';
-import { ShortcutsModal } from './components/ShortcutsModal';
 import { Sidebar } from './components/Sidebar';
 import {
   SplitPaneResizer,
@@ -114,7 +105,6 @@ import {
   loadStoredRightPaneWidth,
   saveStoredRightPaneWidth,
 } from './components/SplitPaneResizer';
-import { TasksDrawer } from './components/TasksDrawer';
 import { showAppToast } from './components/ui/Toast';
 import { OpenSolenLogo } from './components/OpenSolenLogo';
 import { useChatStream } from './hooks/useChatStream';
@@ -138,12 +128,43 @@ import {
   saveStickyComposerPrefs,
 } from './utils/chatHelpers';
 import { copyTextToClipboard } from './utils/clipboard';
+import { useAppUpdater } from './hooks/useAppUpdater';
 
 const ArtifactPreviewPane = lazy(() => import('./components/ArtifactPreviewPane'));
 const ResearchReportPane = lazy(() => import('./components/ResearchReportPane'));
 const LiveBrowserPane = lazy(() => import('./components/LiveBrowserPane'));
 const FirstRunWizard = lazy(() => import('./components/FirstRunWizard'));
 const SettingsView = lazy(() => import('./components/SettingsView'));
+const AuthLockScreen = lazy(() =>
+  import('./components/AuthLockScreen').then((m) => ({ default: m.AuthLockScreen }))
+);
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
+const ConnectorsDrawer = lazy(() =>
+  import('./components/ConnectorsDrawer').then((m) => ({ default: m.ConnectorsDrawer }))
+);
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const KnowledgeDrawer = lazy(() =>
+  import('./components/KnowledgeDrawer').then((m) => ({ default: m.KnowledgeDrawer }))
+);
+const MemoryDrawer = lazy(() =>
+  import('./components/MemoryDrawer').then((m) => ({ default: m.MemoryDrawer }))
+);
+const MemoryExtractModal = lazy(() =>
+  import('./components/MemoryExtractModal').then((m) => ({ default: m.MemoryExtractModal }))
+);
+const NotebookModal = lazy(() =>
+  import('./components/NotebookModal').then((m) => ({ default: m.NotebookModal }))
+);
+const ShortcutsModal = lazy(() =>
+  import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal }))
+);
+const TasksDrawer = lazy(() =>
+  import('./components/TasksDrawer').then((m) => ({ default: m.TasksDrawer }))
+);
 
 const MAX_IMAGES_PER_MESSAGE = 4;
 const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024;
@@ -233,6 +254,7 @@ export default function App() {
     setPalette,
     setDensity,
   } = useThemeManager();
+  const appUpdater = useAppUpdater();
 
   // v1.6 Auth Gate state
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -949,6 +971,41 @@ export default function App() {
       setRouterOnline(false);
     }
   }, []);
+
+  const handleModelsRefresh = useCallback(() => refreshModels(true), [refreshModels]);
+
+  const handleTerminalStatusChange = useCallback((st: TerminalIsolationStatus) => {
+    setTerminalStatus(st);
+    if (!st.recovery_required) setDismissedTerminalRecovery(false);
+  }, []);
+
+  // Subscribe to out-of-band /api/events SSE stream for async title_updated notifications
+  useEffect(() => {
+    if (!authChecked || isLocked || reconnectingDesktop || desktopReconnectFailed) return;
+    if (typeof EventSource === 'undefined') return;
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource('/api/events');
+      es.addEventListener('title_updated', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data || '{}');
+          const cid = typeof data?.conversation_id === 'string' ? data.conversation_id : '';
+          const nextTitle = typeof data?.title === 'string' ? data.title.trim() : '';
+          if (!cid || !nextTitle) return;
+          setConversations((prev) =>
+            prev.map((c) => (c.id === cid ? { ...c, title: nextTitle } : c))
+          );
+        } catch {
+          // ignore malformed SSE payload
+        }
+      });
+    } catch {
+      // Non-fatal in test/offline environments
+    }
+    return () => {
+      es?.close();
+    };
+  }, [authChecked, isLocked, reconnectingDesktop, desktopReconnectFailed]);
 
   // Load initial data once authenticated
   useEffect(() => {
@@ -2579,7 +2636,11 @@ export default function App() {
   }
 
   if (isLocked) {
-    return <AuthLockScreen isDark={isDark} onUnlocked={handleAuthUnlocked} />;
+    return (
+      <Suspense fallback={null}>
+        <AuthLockScreen isDark={isDark} onUnlocked={handleAuthUnlocked} />
+      </Suspense>
+    );
   }
 
   return (
@@ -2668,11 +2729,13 @@ export default function App() {
         showLogout={Boolean(authStatus?.auth_enabled && !authStatus.localhost_bypass)}
         onLogout={() => void handleLogout()}
         onOpenSettings={() => openSettingsAtTab('general')}
+        onOpenAboutSettings={() => openSettingsAtTab('about')}
+        updater={appUpdater}
         packs={packs}
         onPausePack={handlePausePack}
         onResumePack={handleResumePack}
         onCancelPack={handleCancelPack}
-        onOpenPacksSettings={() => openSettingsAtTab('packs')}
+        onOpenPacksSettings={() => openSettingsAtTab('memory_privacy')}
         onAnnounce={setPoliteAnnouncement}
       />
 
@@ -2805,41 +2868,43 @@ export default function App() {
         {!activeConversation || activeConversation.messages.length === 0 ? (
           showDashboard ? (
             <div className="flex-1 overflow-y-auto opensolen-scrollbar">
-              <DashboardView
-                isDark={isDark}
-                refreshTrigger={
-                  conversations.length +
-                  notebooks.length +
-                  knowledgeSources.length +
-                  tasks.length +
-                  taskPendingApprovals.length +
-                  memoryRefreshKey
-                }
-                fallbackRouterOnline={routerOnline}
-                onStartAgentMode={() => {
-                  setShowDashboard(false);
-                  handleStartAgentMode();
-                }}
-                onStartDeepResearch={() => {
-                  setShowDashboard(false);
-                  handleStartDeepResearch();
-                }}
-                onCreateNotebook={() => {
-                  setEditingNotebook(null);
-                  setNotebookModalOpen(true);
-                }}
-                onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-                onOpenMemoryDrawer={openMemoryDrawer}
-                onOpenKnowledgeDrawer={openKnowledgeDrawer}
-                onOpenConnectorsDrawer={openConnectorsDrawer}
-                onOpenTasksDrawer={openTasksDrawer}
-                onSelectNotebook={(nbId) => {
-                  setShowDashboard(false);
-                  setActiveNotebookId(nbId);
-                  setActiveConvId(null);
-                }}
-                onSelectConversation={(convId) => void handleSelectConversation(convId)}
-              />
+              <Suspense fallback={null}>
+                <DashboardView
+                  isDark={isDark}
+                  refreshTrigger={
+                    conversations.length +
+                    notebooks.length +
+                    knowledgeSources.length +
+                    tasks.length +
+                    taskPendingApprovals.length +
+                    memoryRefreshKey
+                  }
+                  fallbackRouterOnline={routerOnline}
+                  onStartAgentMode={() => {
+                    setShowDashboard(false);
+                    handleStartAgentMode();
+                  }}
+                  onStartDeepResearch={() => {
+                    setShowDashboard(false);
+                    handleStartDeepResearch();
+                  }}
+                  onCreateNotebook={() => {
+                    setEditingNotebook(null);
+                    setNotebookModalOpen(true);
+                  }}
+                  onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+                  onOpenMemoryDrawer={openMemoryDrawer}
+                  onOpenKnowledgeDrawer={openKnowledgeDrawer}
+                  onOpenConnectorsDrawer={openConnectorsDrawer}
+                  onOpenTasksDrawer={openTasksDrawer}
+                  onSelectNotebook={(nbId) => {
+                    setShowDashboard(false);
+                    setActiveNotebookId(nbId);
+                    setActiveConvId(null);
+                  }}
+                  onSelectConversation={(convId) => void handleSelectConversation(convId)}
+                />
+              </Suspense>
             </div>
           ) : (
             <div
@@ -2920,7 +2985,7 @@ export default function App() {
                   selectedModelId={selectedModelId}
                   onSelectModel={handleSelectModel}
                   personas={personas}
-                  onOpenPersonasSettings={() => openSettingsAtTab('general')}
+                  onOpenPersonasSettings={() => openSettingsAtTab('personas')}
                   simplifyChatControls={simplifyChatControls}
                   onSend={() => {
                     clearDraftForConversation(activeConvId);
@@ -3093,7 +3158,7 @@ export default function App() {
                 selectedModelId={selectedModelId}
                 onSelectModel={handleSelectModel}
                 personas={personas}
-                onOpenPersonasSettings={() => openSettingsAtTab('general')}
+                onOpenPersonasSettings={() => openSettingsAtTab('personas')}
                 simplifyChatControls={simplifyChatControls}
                 contextFillPct={Math.min(100, Math.round((activeConversation.messages.length / 40) * 100))}
                 onSend={() => {
@@ -3202,127 +3267,158 @@ export default function App() {
       )}
       </div>
 
-      <CommandPalette
-        isOpen={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        isDark={isDark}
-        conversations={conversations}
-        notebooks={notebooks}
-        activeConversation={activeConversation}
-        agentMode={agentMode}
-        deepResearch={deepResearch}
-        escalate={escalate}
-        onNewChat={handleNewChat}
-        onOpenDashboard={handleOpenDashboard}
-        onToggleTheme={toggleTheme}
-        onToggleAgentMode={() => setAgentMode((prev) => !prev)}
-        onToggleDeepResearch={() => setDeepResearch((prev) => !prev)}
-        onToggleEscalate={() => setEscalate((prev) => !prev)}
-        onExportChat={handleExportChat}
-        onExtractMemory={() => setMemoryExtractModalOpen(true)}
-        onSelectConversation={(id, msgId) => void handleSelectConversation(id, msgId)}
-        onSelectNotebook={(nbId) => {
-          setActiveNotebookId(nbId);
-          setActiveConvId(null);
-        }}
-        onOpenMemoryDrawer={openMemoryDrawer}
-        onOpenKnowledgeDrawer={openKnowledgeDrawer}
-        onOpenConnectorsDrawer={openConnectorsDrawer}
-        onOpenTasksDrawer={openTasksDrawer}
-      />
+      {commandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            isOpen={commandPaletteOpen}
+            onClose={() => setCommandPaletteOpen(false)}
+            isDark={isDark}
+            conversations={conversations}
+            notebooks={notebooks}
+            activeConversation={activeConversation}
+            agentMode={agentMode}
+            deepResearch={deepResearch}
+            escalate={escalate}
+            onNewChat={handleNewChat}
+            onOpenDashboard={handleOpenDashboard}
+            onToggleTheme={toggleTheme}
+            onToggleAgentMode={() => setAgentMode((prev) => !prev)}
+            onToggleDeepResearch={() => setDeepResearch((prev) => !prev)}
+            onToggleEscalate={() => setEscalate((prev) => !prev)}
+            onExportChat={handleExportChat}
+            onExtractMemory={() => setMemoryExtractModalOpen(true)}
+            onSelectConversation={(id, msgId) => void handleSelectConversation(id, msgId)}
+            onSelectNotebook={(nbId) => {
+              setActiveNotebookId(nbId);
+              setActiveConvId(null);
+            }}
+            onOpenMemoryDrawer={openMemoryDrawer}
+            onOpenKnowledgeDrawer={openKnowledgeDrawer}
+            onOpenConnectorsDrawer={openConnectorsDrawer}
+            onOpenTasksDrawer={openTasksDrawer}
+          />
+        </Suspense>
+      )}
 
+      {memoryExtractModalOpen && (
+        <Suspense fallback={null}>
+          <MemoryExtractModal
+            isOpen={memoryExtractModalOpen}
+            onClose={() => setMemoryExtractModalOpen(false)}
+            isDark={isDark}
+            conversationId={
+              activeConversation && !activeConversation.id.startsWith('temp-')
+                ? activeConversation.id
+                : null
+            }
+            conversationTitle={activeConversation?.title}
+            onSaved={handleMemoryExtractedSaved}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
 
-      <MemoryExtractModal
-        isOpen={memoryExtractModalOpen}
-        onClose={() => setMemoryExtractModalOpen(false)}
-        isDark={isDark}
-        conversationId={
-          activeConversation && !activeConversation.id.startsWith('temp-')
-            ? activeConversation.id
-            : null
-        }
-        conversationTitle={activeConversation?.title}
-        onSaved={handleMemoryExtractedSaved}
-        onToast={showToast}
-      />
+      {memoryDrawerOpen && (
+        <Suspense fallback={null}>
+          <MemoryDrawer
+            isOpen={memoryDrawerOpen}
+            onClose={() => setMemoryDrawerOpen(false)}
+            isDark={isDark}
+            memoryStatus={memoryStatus}
+            onStatusChange={setMemoryStatus}
+            onToast={showToast}
+            onOpenPrivacySettings={() => {
+              setMemoryDrawerOpen(false);
+              openSettingsAtTab('privacy');
+            }}
+            refreshTrigger={memoryRefreshKey}
+          />
+        </Suspense>
+      )}
 
-      <MemoryDrawer
-        isOpen={memoryDrawerOpen}
-        onClose={() => setMemoryDrawerOpen(false)}
-        isDark={isDark}
-        memoryStatus={memoryStatus}
-        onStatusChange={setMemoryStatus}
-        onToast={showToast}
-        onOpenPrivacySettings={() => {
-          setMemoryDrawerOpen(false);
-          openSettingsAtTab('privacy');
-        }}
-        refreshTrigger={memoryRefreshKey}
-      />
+      {knowledgeDrawerOpen && (
+        <Suspense fallback={null}>
+          <KnowledgeDrawer
+            isOpen={knowledgeDrawerOpen}
+            onClose={() => setKnowledgeDrawerOpen(false)}
+            isDark={isDark}
+            sources={knowledgeSources}
+            notebooks={notebooks}
+            ttlDays={ttlDays}
+            attachedIds={attachedSourceIds}
+            searchAllDocs={searchAllDocs}
+            uploading={uploadingKnowledge}
+            onToggleSearchAll={() => setSearchAllDocs((prev) => !prev)}
+            onToggleAttach={handleToggleAttachSource}
+            onUploadFiles={(files) => handleUploadKnowledgeFiles(files, true)}
+            onDeleteSource={handleDeleteKnowledgeSource}
+          />
+        </Suspense>
+      )}
 
-      <KnowledgeDrawer
-        isOpen={knowledgeDrawerOpen}
-        onClose={() => setKnowledgeDrawerOpen(false)}
-        isDark={isDark}
-        sources={knowledgeSources}
-        notebooks={notebooks}
-        ttlDays={ttlDays}
-        attachedIds={attachedSourceIds}
-        searchAllDocs={searchAllDocs}
-        uploading={uploadingKnowledge}
-        onToggleSearchAll={() => setSearchAllDocs((prev) => !prev)}
-        onToggleAttach={handleToggleAttachSource}
-        onUploadFiles={(files) => handleUploadKnowledgeFiles(files, true)}
-        onDeleteSource={handleDeleteKnowledgeSource}
-      />
+      {connectorsDrawerOpen && (
+        <Suspense fallback={null}>
+          <ConnectorsDrawer
+            isOpen={connectorsDrawerOpen}
+            onClose={() => setConnectorsDrawerOpen(false)}
+            isDark={isDark}
+            servers={toolServers}
+            loading={loadingToolServers}
+            onToggleServer={handleToggleToolServer}
+            onReconnectServer={handleReconnectToolServer}
+            onRefresh={refreshToolServers}
+            onChangeWorkspaceFolder={() => {
+              setConnectorsDrawerOpen(false);
+              openSettingsAtTab('data');
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ConnectorsDrawer
-        isOpen={connectorsDrawerOpen}
-        onClose={() => setConnectorsDrawerOpen(false)}
-        isDark={isDark}
-        servers={toolServers}
-        loading={loadingToolServers}
-        onToggleServer={handleToggleToolServer}
-        onReconnectServer={handleReconnectToolServer}
-        onRefresh={refreshToolServers}
-        onChangeWorkspaceFolder={() => {
-          setConnectorsDrawerOpen(false);
-          openSettingsAtTab('data');
-        }}
-      />
+      {tasksDrawerOpen && (
+        <Suspense fallback={null}>
+          <TasksDrawer
+            isOpen={tasksDrawerOpen}
+            onClose={() => setTasksDrawerOpen(false)}
+            isDark={isDark}
+            tasks={tasks}
+            pendingApprovals={taskPendingApprovals}
+            notebooks={notebooks}
+            selectedModel={selectedModelId}
+            loading={loadingTasks}
+            onRefresh={() => refreshTasks(false)}
+            onCreateTask={handleCreateTask}
+            onToggleEnabled={handleToggleTaskEnabled}
+            onRunNow={handleRunTaskNow}
+            onCancelRun={handleCancelTaskRun}
+            onDeleteTask={handleDeleteTask}
+            onApprovalDecision={handleTaskApprovalDecision}
+            onOpenConversation={handleOpenTaskConversation}
+          />
+        </Suspense>
+      )}
 
-      <TasksDrawer
-        isOpen={tasksDrawerOpen}
-        onClose={() => setTasksDrawerOpen(false)}
-        isDark={isDark}
-        tasks={tasks}
-        pendingApprovals={taskPendingApprovals}
-        notebooks={notebooks}
-        selectedModel={selectedModelId}
-        loading={loadingTasks}
-        onRefresh={() => refreshTasks(false)}
-        onCreateTask={handleCreateTask}
-        onToggleEnabled={handleToggleTaskEnabled}
-        onRunNow={handleRunTaskNow}
-        onCancelRun={handleCancelTaskRun}
-        onDeleteTask={handleDeleteTask}
-        onApprovalDecision={handleTaskApprovalDecision}
-        onOpenConversation={handleOpenTaskConversation}
-      />
+      {notebookModalOpen && (
+        <Suspense fallback={null}>
+          <NotebookModal
+            isOpen={notebookModalOpen}
+            onClose={() => setNotebookModalOpen(false)}
+            isDark={isDark}
+            editingNotebook={editingNotebook}
+            onSave={handleSaveNotebook}
+            onDelete={handleDeleteNotebook}
+          />
+        </Suspense>
+      )}
 
-      <NotebookModal
-        isOpen={notebookModalOpen}
-        onClose={() => setNotebookModalOpen(false)}
-        isDark={isDark}
-        editingNotebook={editingNotebook}
-        onSave={handleSaveNotebook}
-        onDelete={handleDeleteNotebook}
-      />
-
-      <ShortcutsModal
-        isOpen={shortcutsModalOpen}
-        onClose={() => setShortcutsModalOpen(false)}
-      />
+      {shortcutsModalOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal
+            isOpen={shortcutsModalOpen}
+            onClose={() => setShortcutsModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
 
 
@@ -3336,6 +3432,7 @@ export default function App() {
               if (res.default_model) {
                 setSelectedModelId(res.default_model);
               }
+              void refreshModels(true);
               if (selectedPackIds.length > 0) {
                 listPacks()
                   .then((p) => setPacks(p.packs || []))
@@ -3377,7 +3474,7 @@ export default function App() {
             models={models}
             selectedModelId={selectedModelId}
             onSelectModel={handleSelectModel}
-            onModelsRefresh={() => refreshModels(true)}
+            onModelsRefresh={handleModelsRefresh}
             toolServers={toolServers}
             onToggleToolServer={handleToggleToolServer}
             onReconnectToolServer={handleReconnectToolServer}
@@ -3386,10 +3483,7 @@ export default function App() {
             onSetTTSRate={setTTSRate}
             onPersonasChanged={setPersonas}
             onPacksChanged={setPacks}
-            onTerminalStatusChange={(st) => {
-              setTerminalStatus(st);
-              if (!st.recovery_required) setDismissedTerminalRecovery(false);
-            }}
+            onTerminalStatusChange={handleTerminalStatusChange}
             onUserDisplayNameChanged={(nextName) => setUserDisplayName(nextName.trim())}
             onWorkspaceDirChanged={(nextDir, nextRecent) => {
               if (nextDir) setWorkspaceDir(nextDir);
@@ -3401,6 +3495,8 @@ export default function App() {
               void refreshToolServers();
             }}
             onToast={showToast}
+            updater={appUpdater}
+            hasActiveWork={isGenerating || hasActiveBackgroundTasks}
           />
         </Suspense>
       )}

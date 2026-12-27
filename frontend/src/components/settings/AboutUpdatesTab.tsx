@@ -26,6 +26,7 @@ import {
   type SettingsPayload,
   getDiagnosticsBundle,
 } from '../../api/opensolen';
+import { BRAND } from '../../config/brand';
 import type { AppUpdaterState } from '../../hooks/useAppUpdater';
 import {
   OPENSOLEN_DISCUSSIONS_URL,
@@ -93,7 +94,7 @@ export const AboutUpdatesTab: React.FC<AboutUpdatesTabProps> = ({
   const [exportingDiag, setExportingDiag] = useState(false);
   const [restarting, setRestarting] = useState(false);
 
-  const liveVersion = (updater.currentVersion || about?.version || '2.0.0').replace(/^v/i, '');
+  const liveVersion = (updater.currentVersion || about?.version || BRAND.version).replace(/^v/i, '');
   const buildFlavor = updater.buildFlavor || (isTauriDesktopRuntime() ? 'Windows x64 NSIS' : 'Web / Local Server');
   const repoUrl = about?.repo_url || OPENSOLEN_REPO_URL;
   const discussionsUrl = about?.discussions_url || OPENSOLEN_DISCUSSIONS_URL;

@@ -35,8 +35,40 @@ jobs:
       - name: Python wheel license gate (Apache-2.0 — zero allowlist)
         run: python ../scripts/check_python_wheels.py
 
-      - name: Run pytest suite
+      - name: Run pytest suite (incl. Task AH/AI unmocked regression gates)
         run: pytest -v
+
+  router:
+    name: Model Router (Vitest circuit-breaker & routing gates)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Fetch pinned FreeLLMAPI router & apply OpenSolen patches
+        run: |
+          ROUTER_URL=$(grep -Po 'RouterRepoUrl\s*=\s*"\K[^"]+' scripts/stage-windows-runtimes.ps1)
+          ROUTER_SHA=$(grep -Po 'RouterCommitSha\s*=\s*"\K[^"]+' scripts/stage-windows-runtimes.ps1)
+          mkdir -p router/freellmapi
+          git -C router/freellmapi init -q
+          git -C router/freellmapi remote add origin "$ROUTER_URL"
+          git -C router/freellmapi fetch --depth 1 origin "$ROUTER_SHA"
+          git -C router/freellmapi checkout --detach -q FETCH_HEAD
+          git -C router/freellmapi apply ../../router/patches/task-ah-circuit-breaker.patch
+          cp router/patches/task-ah-circuit-breaker.test.ts router/freellmapi/server/src/__tests__/lib/task-ah-circuit-breaker.test.ts
+
+      - name: Install router workspace dependencies
+        working-directory: router/freellmapi
+        run: npm ci --workspace=shared --workspace=server --include=optional
+
+      - name: Run router circuit-breaker & fallback Vitest gates (G-09)
+        working-directory: router/freellmapi/server
+        run: npx vitest run src/__tests__/lib/task-ah-circuit-breaker.test.ts
 
   frontend:
     name: Frontend (TypeScript + Vite build)
@@ -65,10 +97,36 @@ jobs:
         run: npm run lint:a11y
 
       - name: Run frontend test suite (Vitest)
-        run: npm test
+        run: npm test -- --run
 
       - name: Production build (tsc + vite)
         run: npm run build
+
+      - name: Assert Vite JS chunk < 500 kB & zero inline scripts/styles
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const assetsDir = path.join("dist", "assets");
+            const jsFiles = fs.readdirSync(assetsDir).filter((f) => f.endsWith(".js"));
+            let maxBytes = 0;
+            let maxFile = "";
+            for (const f of jsFiles) {
+              const sz = fs.statSync(path.join(assetsDir, f)).size;
+              if (sz > maxBytes) { maxBytes = sz; maxFile = f; }
+            }
+            console.log(`Largest JS chunk: ${maxFile} (${(maxBytes / 1024).toFixed(2)} KiB / ${(maxBytes / 1000).toFixed(2)} kB)`);
+            if (maxBytes >= 500 * 1000) {
+              throw new Error(`Largest JS chunk ${maxFile} (${maxBytes} bytes) exceeds 500 kB hard gate`);
+            }
+            const html = fs.readFileSync(path.join("dist", "index.html"), "utf8");
+            const inlineScripts = (html.match(/<script(?![^>]*\bsrc=)[^>]*>/gi) || []).length;
+            const inlineStyles = (html.match(/<style\b[^>]*>/gi) || []).length;
+            console.log(`dist/index.html inline <script>: ${inlineScripts}, inline <style>: ${inlineStyles}`);
+            if (inlineScripts > 0 || inlineStyles > 0) {
+              throw new Error(`CSP violation: found ${inlineScripts} inline script(s) and ${inlineStyles} inline style(s) in dist/index.html`);
+            }
+          '
 
   desktop:
     name: Desktop (Rust cargo-deny license gate)
@@ -99,11 +157,23 @@ jobs:
           GITLEAKS_CONFIG: .gitleaks.toml
 
   nsis-hooks:
-    name: Desktop (NSIS hooks makensis gate)
+    name: Desktop (Rust unit tests + NSIS hooks makensis gate)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Run Rust desktop library unit tests
+        shell: pwsh
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib
 
       - name: Ensure NSIS (makensis) is available
         shell: pwsh

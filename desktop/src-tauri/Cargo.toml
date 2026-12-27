@@ -1,6 +1,6 @@
 [package]
 name = "opensolen-desktop"
-version = "2.0.0"
+version = "2.1.0"
 description = "OpenSolen native Windows desktop shell, system tray, silent service manager, and global hotkey"
 authors = ["OpenSolen"]
 license = "Apache-2.0"

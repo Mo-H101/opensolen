@@ -194,23 +194,24 @@ def test_release_workflow_five_jobs_and_gates() -> None:
 
 
 def test_m7_brand_cut_and_distribution_manifests() -> None:
-    """Verify M7.1 OpenSolen v2.0.0 brand cut, winget/Scoop manifests, and Clean-VM QA checklist."""
+    """Verify M7.1 OpenSolen brand cut, winget/Scoop manifests, and Clean-VM QA checklist."""
     brand_data = json.loads((REPO_ROOT / "brand.json").read_text(encoding="utf-8"))
+    expected_version = brand_data["version"]
     assert brand_data["display_name"] == "OpenSolen"
-    assert brand_data["version"] == "2.0.0"
+    assert isinstance(expected_version, str) and expected_version.count(".") >= 2
     assert brand_data["executable"] == "OpenSolen.exe"
     assert brand_data["bundle_id"] == "app.opensolen.desktop"
 
     tauri_conf = json.loads((REPO_ROOT / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
     assert tauri_conf["productName"] == "OpenSolen"
-    assert tauri_conf["version"] == "2.0.0"
+    assert tauri_conf["version"] == expected_version
     assert tauri_conf["identifier"] == "app.opensolen.desktop"
 
     scoop_path = REPO_ROOT / "packaging" / "scoop" / "opensolen.json"
     assert scoop_path.is_file(), "Missing packaging/scoop/opensolen.json"
     scoop_raw = scoop_path.read_text(encoding="utf-8")
     scoop_data = json.loads(scoop_raw)
-    assert scoop_data["version"] == "2.0.0"
+    assert scoop_data["version"] == expected_version
     assert "portable-data" in scoop_data.get("persist", [])
     assert ".managed-by-scoop" in scoop_raw
     assert "SHA256SUMS.txt" in scoop_raw
@@ -219,7 +220,7 @@ def test_m7_brand_cut_and_distribution_manifests() -> None:
     assert winget_manifest_path.is_file(), "Missing packaging/winget/OpenSolen.yaml"
     winget_manifest = yaml.safe_load(winget_manifest_path.read_text(encoding="utf-8"))
     assert isinstance(winget_manifest, dict)
-    assert winget_manifest["PackageVersion"] == "2.0.0"
+    assert winget_manifest["PackageVersion"] == expected_version
     assert winget_manifest["InstallerType"] == "nullsoft"
     assert winget_manifest["Scope"] == "user"
     assert winget_manifest["ManifestVersion"] == "1.12.0"

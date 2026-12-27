@@ -1,0 +1,118 @@
+diff --git a/server/src/lib/fallback-loop.ts b/server/src/lib/fallback-loop.ts
+index d7e202a1..4fd137af 100644
+--- a/server/src/lib/fallback-loop.ts
++++ b/server/src/lib/fallback-loop.ts
+@@ -108,6 +108,8 @@ export const FALLBACK_MAX_RETRIES = 20;
+ export const MODEL_FAILURE_WINDOW_MS = 15 * 60 * 1000;   // sliding window: 15 min
+ export const MODEL_FAILURE_THRESHOLD = 3;         // failures within window
+ export const MODEL_FAILURE_COOLDOWN_MS = 10 * 60 * 1000; // bench duration: 10 min
++export const MODEL_NOT_FOUND_COOLDOWN_MS = 12 * 60 * 60 * 1000; // 12h negative cache for 404/410
++export const PAYMENT_REQUIRED_MIN_BENCH_MS = 30 * 60 * 1000;    // 30m minimum key bench for 402 without Retry-After
+ const modelFailureTimestamps = new Map<number, number[]>(); // model_db_id ΓåÆ times
+ 
+ /** Record one retryable upstream failure for a model. Once the sliding window
+@@ -179,42 +181,57 @@ function benchKeyAcrossPlatform(
+   console.warn(`[FallbackLoop] ${route.platform} key ${route.keyId} ${reason}; benched it on ${benched + 1} model(s) for ${durationMs < 120_000 ? `${Math.round(durationMs / 1000)}s` : `${Math.round(durationMs / 60_000)}min`}`);
+ }
+ 
+-/** HuggingFace's free-tier router credit is one wallet for every model (#1239). */
++/** Platforms whose free/credit wallet is shared across all models behind a key. */
+ export function isSharedWallet402Platform(platform: string): boolean {
+-  return platform === 'huggingface';
++  return platform === 'huggingface' || platform === 'cerebras' || platform === 'mistral' || platform === 'openrouter';
+ }
+ 
+ function shouldBenchPaymentRequiredAcrossPlatform(route: RouteResult, err: any): boolean {
+-  return isApinexCheckinRequired(route.platform, err) || isSharedWallet402Platform(route.platform);
++  if (isApinexCheckinRequired(route.platform, err)) return true;
++  if (isSharedWallet402Platform(route.platform)) return true;
++  // A 402 without Retry-After (and not a per-request ElectronHub balance-exceeded message)
++  // indicates an unfunded / quota-exhausted provider key -> bench across the platform.
++  if (route.platform === 'electronhub' && /exceed remaining balance/i.test(String(err?.message ?? ''))) {
++    return false;
++  }
++  const retryAfterMs = Number(err?.retryAfterMs ?? 0);
++  return !(Number.isFinite(retryAfterMs) && retryAfterMs > 0);
++}
++
++function isHardModelNotFoundOrGone(err: any): boolean {
++  return err?.status === 404 || err?.status === 410 || isModelNotFoundError(err);
+ }
+ 
+ /**
+  * The cooldown for one failed attempt, shared by the fallback loop and the
+  * fusion panel so both book a failure the same way: bench the model+key with
+- * cooldownDecisionForError, extend a Workers AI daily-neurons verdict to the
++ * cooldownDecisionForError, extend a 404/410 negative cache across all keys
++ * for the retired model, extend a Workers AI daily-neurons verdict to the
+  * whole Cloudflare account, and extend an ACCOUNT verdict (a suspended plan,
+- * an empty shared wallet) to the key's other models on the platform. Returns
+- * the decision so the caller can reuse its duration and provenance.
++ * an empty wallet 402 without Retry-After) to the key's other models on the
++ * platform. Returns the decision so the caller can reuse its duration and provenance.
+  */
+ export function applyCooldownForError(route: RouteResult, err: any, skipKeys: Set<string>): CooldownDecision {
+   const decision = cooldownDecisionForError(route, err);
+   setCooldown(route.platform, route.modelId, route.keyId, decision.durationMs, decision.source);
++  // 404 / 410 (Retired / Unavailable / No-Free-Tier Model): 0 retries on same model;
++  // immediately bench (platform, modelId) across all routable keys for 12 hours.
++  if (isHardModelNotFoundOrGone(err)) {
++    const keyIds = routableKeyIdsForModel(route.modelDbId);
++    for (const keyId of keyIds) {
++      if (keyId === route.keyId) continue;
++      setCooldown(route.platform, route.modelId, keyId, MODEL_NOT_FOUND_COOLDOWN_MS, decision.source);
++      skipKeys.add(`${route.platform}:${route.modelId}:${keyId}`);
++    }
++    return decision;
++  }
+   // Workers AI's daily neurons pool is per ACCOUNT: bench every model on every
+   // token of the same account with this route's own duration and provenance.
+   if (route.platform === 'cloudflare') benchCloudflareAccount(route.apiKey, err, decision.durationMs, decision.source);
+-  // A suspended ACCOUNT fails every model behind the key identically. The
+-  // per-route cooldown above benches only the model that happened to be
+-  // tried, so the next request picks the platform's next model and pays the
+-  // same round trip again ΓÇö on a platform with a large catalog that is the
+-  // whole failover budget, every request, until each model has tripped
+-  // separately. Bench the key across the platform's catalog in one go.
++  // A suspended ACCOUNT fails every model behind the key identically. Bench the key across the platform.
+   if (isAccountSuspendedError(err)) {
+     benchKeyAcrossPlatform(route, decision.durationMs, decision.source, skipKeys, 'reports the account suspended');
+   } else if (isPaymentRequiredError(err) && shouldBenchPaymentRequiredAcrossPlatform(route, err)) {
+-    // Default: a 402 cools only the route that failed (#2309: ElectronHub
+-    // "this request would exceed remaining balance" still serves a smaller
+-    // prompt on sibling models). Cross-model bench is for account gates:
+-    // APINex daily check-in, and shared-wallet providers (HuggingFace, #1239).
+     benchKeyAcrossPlatform(route, decision.durationMs, decision.source, skipKeys,
+       isApinexCheckinRequired(route.platform, err) ? 'requires daily website check-in' : 'is out of credits (402)');
+   }
+@@ -434,11 +451,21 @@ export function isApinexCheckinRequired(platform: string, err: any): boolean {
+ }
+ 
+ export function cooldownDecisionForError(route: RouteResult, err: any): CooldownDecision {
++  // 404 / 410 (Retired / Unavailable / No-Free-Tier Model): immediate 12h negative cache.
++  if (isHardModelNotFoundOrGone(err)) {
++    return { durationMs: MODEL_NOT_FOUND_COOLDOWN_MS, source: 'tier' };
++  }
+   // Account-wide check-in gate. Persist its provenance, keep the existing
+   // cross-model bench, but re-attempt on real client traffic after 15 minutes.
+   // Never clear a proven 402 merely because /balance validated the key.
+   if (isApinexCheckinRequired(route.platform, err)) return { durationMs: 15 * 60_000, source: 'checkin' };
+-  if (isPaymentRequiredError(err)) return { durationMs: getPaymentRequiredCooldownMs(), source: 'credit' };
++  if (isPaymentRequiredError(err)) {
++    const retryAfterMs = Number(err?.retryAfterMs ?? 0);
++    const durationMs = Number.isFinite(retryAfterMs) && retryAfterMs > 0
++      ? retryAfterMs
++      : Math.max(getPaymentRequiredCooldownMs(), PAYMENT_REQUIRED_MIN_BENCH_MS);
++    return { durationMs, source: 'credit' };
++  }
+   // An invalid key (401, or a 403 that says so): the loop books it through
+   // recordAuthFailure and never gets here, but fusion books every retryable
+   // failure through this function, and a key-invalid 403 is retryable (403s
+@@ -846,6 +873,7 @@ function triggerKeyRevalidation(platform: string, keyId: number): void {
+ export function recordAuthFailure(route: RouteResult, state: FallbackState): void {
+   state.skipKeys.add(`${route.platform}:${route.modelId}:${route.keyId}`);
+   setCooldown(route.platform, route.modelId, route.keyId, AUTH_FAILURE_COOLDOWN_MS);
++  benchKeyAcrossPlatform(route, AUTH_FAILURE_COOLDOWN_MS, 'heuristic', state.skipKeys, 'failed authentication (401/403)');
+   triggerKeyRevalidation(route.platform, route.keyId);
+ }
+ 

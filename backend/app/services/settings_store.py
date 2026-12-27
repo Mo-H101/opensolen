@@ -50,13 +50,13 @@ from app.services.packs.download_manager import download_manager
 
 logger = logging.getLogger("opensolen.settings")
 
-APP_VERSION = "2.0.0"
+APP_VERSION = get_brand().version
 APP_LICENSE = "Apache-2.0"
 APP_CREATOR = "Mo-H101"
 APP_REPO_URL = "https://github.com/Mo-H101/opensolen"
 APP_RELEASES_JSON_URL = "https://github.com/Mo-H101/opensolen/releases/latest/download/latest.json"
 APP_CACHED_RELEASE_NOTES = (
-    "## OpenSolen v2.0 — Flagship Desktop Edition\n\n"
+    "## OpenSolen v2.1 — Flagship Desktop Edition\n\n"
     "- **Flagship 7-Tab Settings & Slide-Over Drawers:** Progressive disclosure with calm four-layer surfaces, keyboard-first Esc focus restoration, and quiet inline auto-save.\n"
     "- **In-App Signed Auto-Updates:** 6-state bottom-left update pill with Ed25519 signature verification, WAL-safe service shutdown, and active-work restart guard.\n"
     "- **Fast Startup & SSE Performance:** Lazy-loaded startup views, decoupled post-turn indexing, and circuit-breaker routing.\n"

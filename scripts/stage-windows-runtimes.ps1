@@ -775,11 +775,27 @@ if (-not (Test-Path -LiteralPath $RouterNodeModules) -and -not (Test-Path -Liter
 # Apply idempotent SSE flushHeaders() patch to router/freellmapi/server/src/routes/proxy.ts before building/bundling
 $RouterSsePatched = Apply-RouterSseFlushPatch -RouterServerRoot $RouterServerDir
 
+# Apply idempotent Task AH 404/410/402 circuit-breaker patch to router/freellmapi/server/src/lib/fallback-loop.ts
+$RouterCircuitBreakerPatched = $false
+$RouterCbPatchFile = Join-Path $RepoRoot "router\patches\task-ah-circuit-breaker.patch"
+$RouterFallbackTs = Join-Path $RouterServerDir "src\lib\fallback-loop.ts"
+if ((Test-Path -LiteralPath $RouterCbPatchFile) -and (Test-Path -LiteralPath $RouterFallbackTs)) {
+    $fallbackContent = Get-Content -LiteralPath $RouterFallbackTs -Raw -Encoding UTF8
+    if ($fallbackContent -notmatch 'MODEL_NOT_FOUND_COOLDOWN_MS') {
+        Write-StageLog "Applying Task AH circuit-breaker patch to FreeLLMAPI router..."
+        & git -C $RouterRootDir apply $RouterCbPatchFile
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to apply $RouterCbPatchFile to FreeLLMAPI router (exit code $LASTEXITCODE)."
+        }
+        $RouterCircuitBreakerPatched = $true
+    }
+}
+
 # Bundle FreeLLMAPI Model Router via esbuild (--external native addons better-sqlite3 & sharp)
 $RouterEntry = Join-Path $RouterServerDir "dist\index.js"
 $RouterProxyTs = Join-Path $RouterServerDir "src\routes\proxy.ts"
 $RouterProxyJs = Join-Path $RouterServerDir "dist\routes\proxy.js"
-$NeedsRouterBuild = (-not (Test-Path -LiteralPath $RouterEntry)) -or $RouterSsePatched -or (
+$NeedsRouterBuild = (-not (Test-Path -LiteralPath $RouterEntry)) -or $RouterSsePatched -or $RouterCircuitBreakerPatched -or (
     (Test-Path -LiteralPath $RouterProxyTs) -and (Test-Path -LiteralPath $RouterProxyJs) -and
     ((Get-Item -LiteralPath $RouterProxyTs).LastWriteTimeUtc -gt (Get-Item -LiteralPath $RouterProxyJs).LastWriteTimeUtc)
 )

@@ -8,7 +8,7 @@ index d7e202a1..4fd137af 100644
  export const MODEL_FAILURE_COOLDOWN_MS = 10 * 60 * 1000; // bench duration: 10 min
 +export const MODEL_NOT_FOUND_COOLDOWN_MS = 12 * 60 * 60 * 1000; // 12h negative cache for 404/410
 +export const PAYMENT_REQUIRED_MIN_BENCH_MS = 30 * 60 * 1000;    // 30m minimum key bench for 402 without Retry-After
- const modelFailureTimestamps = new Map<number, number[]>(); // model_db_id ΓåÆ times
+ const modelFailureTimestamps = new Map<number, number[]>(); // model_db_id → times
  
  /** Record one retryable upstream failure for a model. Once the sliding window
 @@ -179,42 +181,57 @@ function benchKeyAcrossPlatform(
@@ -71,7 +71,7 @@ index d7e202a1..4fd137af 100644
 -  // A suspended ACCOUNT fails every model behind the key identically. The
 -  // per-route cooldown above benches only the model that happened to be
 -  // tried, so the next request picks the platform's next model and pays the
--  // same round trip again ΓÇö on a platform with a large catalog that is the
+-  // same round trip again — on a platform with a large catalog that is the
 -  // whole failover budget, every request, until each model has tripped
 -  // separately. Bench the key across the platform's catalog in one go.
 +  // A suspended ACCOUNT fails every model behind the key identically. Bench the key across the platform.

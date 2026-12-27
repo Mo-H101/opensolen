@@ -9,14 +9,32 @@
 //!   -> `on_before_exit(|| {})` -> `install()`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 
 use crate::services::ServiceSupervisor;
 
 pub const DEFAULT_RELEASES_HOST: &str = "github.com";
-pub const DEFAULT_RELEASES_PATH: &str = "/Mo-H101/OpenSolen/releases";
+pub const DEFAULT_RELEASES_PATH: &str = "/Mo-H101/opensolen/releases";
 pub const SCOOP_UPDATE_GUIDANCE: &str = "scoop update opensolen";
+
+/// Single-execution latch preventing concurrent WAL-safe shutdown / update installs.
+static UPDATE_INSTALLING: AtomicBool = AtomicBool::new(false);
+
+pub fn try_acquire_update_install_latch() -> bool {
+    UPDATE_INSTALLING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+pub fn release_update_install_latch() {
+    UPDATE_INSTALLING.store(false, Ordering::SeqCst);
+}
+
+pub fn current_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
 
 fn default_releases_url() -> String {
     if let Some(url) = option_env!("OPENSOLEN_RELEASES_URL") {
@@ -37,6 +55,40 @@ pub struct UpdateCapabilities {
     pub auto_check: bool,
     pub require_signed_version: bool,
     pub current_version: String,
+}
+
+/// Structured result returned by `check_for_update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub status: String,
+    pub current_version: String,
+    pub available_version: Option<String>,
+    pub release_notes: Option<String>,
+    pub download_url: Option<String>,
+    pub message: String,
+    pub can_self_update: bool,
+    pub managed_by: Option<String>,
+    pub guidance_url: String,
+}
+
+/// Structured result returned by `download_update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadResult {
+    pub downloaded: bool,
+    pub version: String,
+    pub verified_signature: bool,
+    pub message: String,
+}
+
+/// Structured result returned by `install_downloaded_update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInstallResult {
+    pub started: bool,
+    pub wal_checkpointed: bool,
+    pub message: String,
 }
 
 /// Validates that updater IPC commands are invoked ONLY by the `"main"` window.
@@ -110,7 +162,6 @@ pub fn current_update_capabilities() -> UpdateCapabilities {
 /// after `download()` completes and before calling `install()` with
 /// `on_before_exit(|| {})`, cleanly shuts down the FastAPI backend and
 /// FreeLLMAPI router so all SQLite WAL files are checkpointed and truncated.
-#[allow(dead_code)]
 pub fn prepare_wal_safe_update_install(supervisor: &ServiceSupervisor) {
     supervisor.shutdown();
 }
@@ -190,5 +241,21 @@ mod tests {
         assert!(validate_updater_caller("preview").is_err());
         assert!(validate_updater_caller("settings-popup").is_err());
         assert!(validate_updater_caller("").is_err());
+    }
+
+    #[test]
+    fn update_install_latch_prevents_concurrent_execution() {
+        release_update_install_latch();
+        assert!(try_acquire_update_install_latch());
+        assert!(!try_acquire_update_install_latch());
+        release_update_install_latch();
+        assert!(try_acquire_update_install_latch());
+        release_update_install_latch();
+    }
+
+    #[test]
+    fn current_app_version_matches_cargo_package_version() {
+        assert_eq!(current_app_version(), env!("CARGO_PKG_VERSION"));
+        assert!(!current_app_version().trim().is_empty());
     }
 }

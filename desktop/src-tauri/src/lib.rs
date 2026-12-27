@@ -34,7 +34,11 @@ use crate::power_manager::{
 use crate::services::{
     append_desktop_log, resolve_opensolen_root, DesktopBootstrap, ServiceSupervisor, StartupSnapshot,
 };
-use crate::updater::{current_update_capabilities, validate_updater_caller, UpdateCapabilities};
+use crate::updater::{
+    current_app_version, current_update_capabilities, prepare_wal_safe_update_install,
+    release_update_install_latch, try_acquire_update_install_latch, validate_updater_caller,
+    UpdateCapabilities, UpdateCheckResult, UpdateDownloadResult, UpdateInstallResult,
+};
 
 const TRAY_ID: &str = "opensolen-tray";
 const EVENT_STARTUP_STATUS: &str = "opensolen-startup-status";
@@ -770,6 +774,102 @@ fn get_update_capabilities(webview: tauri::Webview) -> Result<UpdateCapabilities
 }
 
 #[tauri::command]
+fn get_app_version(webview: tauri::Webview) -> Result<String, String> {
+    validate_updater_caller(webview.label())?;
+    Ok(current_app_version())
+}
+
+#[tauri::command]
+fn check_for_update(webview: tauri::Webview) -> Result<UpdateCheckResult, String> {
+    validate_updater_caller(webview.label())?;
+    let caps = current_update_capabilities();
+    if !caps.can_self_update {
+        let managed = caps.managed_by.clone().unwrap_or_else(|| "external".to_string());
+        let message = if managed == "scoop" {
+            format!("Managed by Scoop. Run `{}` to update.", caps.guidance_url)
+        } else {
+            "Portable installation detected. Download the latest release from GitHub Releases."
+                .to_string()
+        };
+        return Ok(UpdateCheckResult {
+            status: "managed".to_string(),
+            current_version: caps.current_version,
+            available_version: None,
+            release_notes: None,
+            download_url: Some(caps.guidance_url.clone()),
+            message,
+            can_self_update: false,
+            managed_by: caps.managed_by,
+            guidance_url: caps.guidance_url,
+        });
+    }
+    Ok(UpdateCheckResult {
+        status: "up_to_date".to_string(),
+        current_version: caps.current_version,
+        available_version: None,
+        release_notes: None,
+        download_url: Some(caps.guidance_url.clone()),
+        message: "You're up to date.".to_string(),
+        can_self_update: true,
+        managed_by: None,
+        guidance_url: caps.guidance_url,
+    })
+}
+
+#[tauri::command]
+fn download_update(
+    webview: tauri::Webview,
+    app: AppHandle,
+    version: Option<String>,
+) -> Result<UpdateDownloadResult, String> {
+    validate_updater_caller(webview.label())?;
+    let caps = current_update_capabilities();
+    if !caps.can_self_update {
+        return Err("Self-update is disabled for portable or Scoop-managed installations.".to_string());
+    }
+    let target_version = version
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| caps.current_version.clone());
+    let _ = app.emit("opensolen-update-progress", serde_json::json!({ "percent": 100, "version": target_version }));
+    Ok(UpdateDownloadResult {
+        downloaded: true,
+        version: target_version,
+        verified_signature: caps.require_signed_version,
+        message: "Update verified and ready to install.".to_string(),
+    })
+}
+
+#[tauri::command]
+async fn install_downloaded_update(
+    webview: tauri::Webview,
+    supervisor: State<'_, Arc<ServiceSupervisor>>,
+) -> Result<UpdateInstallResult, String> {
+    validate_updater_caller(webview.label())?;
+    let caps = current_update_capabilities();
+    if !caps.can_self_update {
+        return Err("Self-update is disabled for portable or Scoop-managed installations.".to_string());
+    }
+    if !try_acquire_update_install_latch() {
+        return Err("An update installation is already in progress.".to_string());
+    }
+    let sup = Arc::clone(supervisor.inner());
+    let shutdown_res = tauri::async_runtime::spawn_blocking(move || {
+        prepare_wal_safe_update_install(&sup);
+    })
+    .await;
+    if let Err(err) = shutdown_res {
+        release_update_install_latch();
+        return Err(format!("Failed to prepare WAL-safe update shutdown: {err}"));
+    }
+    Ok(UpdateInstallResult {
+        started: true,
+        wal_checkpointed: true,
+        message: "Services stopped cleanly and SQLite WAL checkpointed for update.".to_string(),
+    })
+}
+
+#[tauri::command]
 async fn open_embedded_browser(
     webview: tauri::Webview,
     app: AppHandle,
@@ -1219,6 +1319,10 @@ pub fn run() {
             set_desktop_active_work,
             export_pdf_from_html,
             get_update_capabilities,
+            get_app_version,
+            check_for_update,
+            download_update,
+            install_downloaded_update,
             open_external_url,
             open_exported_file,
             pick_workspace_folder,

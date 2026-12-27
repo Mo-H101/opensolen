@@ -11,12 +11,11 @@ import { groupConversationsByDate } from '../utils/chatHelpers';
 
 const ALL_SETTINGS_TABS: SettingsTabId[] = [
   'general',
+  'appearance',
   'models',
-  'voice',
-  'packs',
+  'personas',
   'connectors',
-  'privacy',
-  'data',
+  'memory_privacy',
   'about',
 ];
 

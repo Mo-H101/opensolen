@@ -138,6 +138,7 @@ import {
   saveStickyComposerPrefs,
 } from './utils/chatHelpers';
 import { copyTextToClipboard } from './utils/clipboard';
+import { useAppUpdater } from './hooks/useAppUpdater';
 
 const ArtifactPreviewPane = lazy(() => import('./components/ArtifactPreviewPane'));
 const ResearchReportPane = lazy(() => import('./components/ResearchReportPane'));
@@ -233,6 +234,7 @@ export default function App() {
     setPalette,
     setDensity,
   } = useThemeManager();
+  const appUpdater = useAppUpdater();
 
   // v1.6 Auth Gate state
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -2703,11 +2705,13 @@ export default function App() {
         showLogout={Boolean(authStatus?.auth_enabled && !authStatus.localhost_bypass)}
         onLogout={() => void handleLogout()}
         onOpenSettings={() => openSettingsAtTab('general')}
+        onOpenAboutSettings={() => openSettingsAtTab('about')}
+        updater={appUpdater}
         packs={packs}
         onPausePack={handlePausePack}
         onResumePack={handleResumePack}
         onCancelPack={handleCancelPack}
-        onOpenPacksSettings={() => openSettingsAtTab('packs')}
+        onOpenPacksSettings={() => openSettingsAtTab('memory_privacy')}
         onAnnounce={setPoliteAnnouncement}
       />
 
@@ -2955,7 +2959,7 @@ export default function App() {
                   selectedModelId={selectedModelId}
                   onSelectModel={handleSelectModel}
                   personas={personas}
-                  onOpenPersonasSettings={() => openSettingsAtTab('general')}
+                  onOpenPersonasSettings={() => openSettingsAtTab('personas')}
                   simplifyChatControls={simplifyChatControls}
                   onSend={() => {
                     clearDraftForConversation(activeConvId);
@@ -3128,7 +3132,7 @@ export default function App() {
                 selectedModelId={selectedModelId}
                 onSelectModel={handleSelectModel}
                 personas={personas}
-                onOpenPersonasSettings={() => openSettingsAtTab('general')}
+                onOpenPersonasSettings={() => openSettingsAtTab('personas')}
                 simplifyChatControls={simplifyChatControls}
                 contextFillPct={Math.min(100, Math.round((activeConversation.messages.length / 40) * 100))}
                 onSend={() => {
@@ -3434,6 +3438,8 @@ export default function App() {
               void refreshToolServers();
             }}
             onToast={showToast}
+            updater={appUpdater}
+            hasActiveWork={isGenerating || hasActiveBackgroundTasks}
           />
         </Suspense>
       )}

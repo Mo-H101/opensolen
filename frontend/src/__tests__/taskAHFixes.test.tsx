@@ -255,12 +255,16 @@ describe('Task AH — Frontend Regression Gates (G-07 Fetch-Loop Ceiling & G-08 
       />
     );
 
-    // Wait for SettingsView to finish loading and show the Groq API key input
+    // Open Groq slide-over drawer from summary row, enter API key, and save
+    const groqRow = await screen.findByTestId('provider-row-groq');
+    const configureBtn = groqRow.querySelector('button') as HTMLButtonElement;
+    fireEvent.click(configureBtn);
+
     const groqInput = await screen.findByPlaceholderText(/gsk_/i);
     fireEvent.change(groqInput, { target: { value: 'gsk_test_key_value_1234' } });
 
-    const saveButtons = await screen.findAllByRole('button', { name: /save & verify/i });
-    fireEvent.click(saveButtons[0]);
+    const saveBtn = await screen.findByRole('button', { name: /save key/i });
+    fireEvent.click(saveBtn);
 
     await waitFor(() => {
       expect(onModelsRefresh).toHaveBeenCalledTimes(1);

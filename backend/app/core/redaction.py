@@ -42,24 +42,48 @@ SENSITIVE_KEYS: tuple[str, ...] = (
     "passphrase",
 )
 
-_SK_KEY = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b")
-_NVAPI_KEY = re.compile(r"\bnvapi-[A-Za-z0-9_\-]{8,}\b")
+_SK_KEY = re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}\b")
+_NVAPI_KEY = re.compile(r"\bnvapi-[A-Za-z0-9_\-]{6,}\b")
 _RL_KEY = re.compile(r"\brl_[A-Za-z0-9]{43}\b")
 _GH_PAT = re.compile(
     r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
 )
-_GOOGLE_KEY = re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b")
-_GROQ_KEY = re.compile(r"\bgsk_[A-Za-z0-9_\-]{12,}\b")
+_GOOGLE_KEY = re.compile(r"\bAIza[0-9A-Za-z_\-]{6,}\b")
+_GROQ_KEY = re.compile(r"\bgsk_[A-Za-z0-9_\-]{6,}\b")
 _HF_KEY = re.compile(r"\bhf_[A-Za-z0-9]{16,}\b")
-_BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=+\-]{4,}\b")
+_BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=+\-]{3,}\b")
 _AUTH_HEADER = re.compile(
     r"(?i)(['\"]?\b(?:authorization|x-relay-api-key|x-api-key|x-opensolen-ipc-token)\b['\"]?\s*[:=]\s*)"
     r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\r\n,}\]\[]+)"
 )
+_WIN_USER_PROFILE_BACKSLASH = re.compile(r"(?i)[A-Za-z]:\\Users\\[^\\\s\"'<>|]+")
+_WIN_USER_PROFILE_SLASH = re.compile(r"(?i)[A-Za-z]:/Users/[^/\s\"'<>|]+")
 
 REDACTED_PLACEHOLDER = "<redacted>"
 _MAX_PROVIDER_ERROR_BODY = 200
 _MIN_DYNAMIC_SECRET_LEN = 6
+
+
+def redact_user_paths(text: str) -> str:
+    """Replace Windows user profile prefixes (`C:\\Users\\<name>`) with `%USERPROFILE%`."""
+    if not isinstance(text, str) or not text:
+        return text
+    out = _WIN_USER_PROFILE_BACKSLASH.sub("%USERPROFILE%", text)
+    out = _WIN_USER_PROFILE_SLASH.sub("%USERPROFILE%", out)
+    return out
+
+
+def redact_user_paths_obj(value: Any) -> Any:
+    """Recursively scrub Windows user profile prefixes from strings in nested structures."""
+    if isinstance(value, dict):
+        return {k: redact_user_paths_obj(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_user_paths_obj(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(redact_user_paths_obj(v) for v in value)
+    if isinstance(value, str):
+        return redact_user_paths(value)
+    return value
 
 
 def _mask_auth_header(match: re.Match[str]) -> str:

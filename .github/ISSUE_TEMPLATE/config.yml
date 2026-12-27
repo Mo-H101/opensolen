@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerabilities
+    url: https://github.com/Mo-H101/opensolen/security/advisories/new
+    about: Report suspected security vulnerabilities privately (do not open a public issue).
+  - name: General Feedback & Q&A
+    url: https://github.com/Mo-H101/opensolen/discussions
+    about: Ask questions, share workflows, or discuss ideas in GitHub Discussions.

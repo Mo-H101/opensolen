@@ -6,25 +6,30 @@
 
 **A calm, local-first AI desktop workbench for Windows — multi-model routing, private memory, Deep Research Studio, and live browser automation.**
 
-`Apache-2.0` · `Windows 10 / 11 x64` · `v2.1.0` · `Zero Telemetry`
+`Apache-2.0` · `Windows 10 / 11 x64` · `v2.1.0` · `Zero Telemetry` · [CI Workflow](./.github/workflows/ci.yml)
 
 [Download Latest Release](https://github.com/Mo-H101/opensolen/releases/latest) · [Architecture](./docs/ARCHITECTURE.md) · [Development](./docs/DEVELOPMENT.md) · [Privacy](./PRIVACY.md) · [Security](./SECURITY.md)
 
 </div>
 
+> **Release status:** `v2.1.0` is the current stable release (`v2.0.0` was a pre-release — upgrade in place via `OpenSolen-Setup.exe`).
+
 ---
 
 ## Visual Overview
 
-<!-- Drop PNG screenshots into docs/images/ and uncomment when ready:
 <p align="center">
-  <img src="docs/images/opensolen-workbench.png" alt="OpenSolen Chat & Workspace" width="820" />
+  <img src="docs/images/workspace-dark.png" alt="OpenSolen v2.1.0 Workspace in Dark Atelier Clay theme" width="880" />
+  <br />
+  <sub><em>OpenSolen v2.1.0 Workspace — Dark Atelier Clay</em></sub>
 </p>
-<p align="center">
-  <img src="docs/images/opensolen-deep-research.png" alt="OpenSolen Deep Research Studio" width="405" />
-  <img src="docs/images/opensolen-live-browser.png" alt="OpenSolen Live Browser Agent" width="405" />
-</p>
--->
+
+| Light Atelier Clay | Embedded Live Browser Split-Pane | Redesigned 7-Tab Settings |
+| :---: | :---: | :---: |
+| <img src="docs/images/workspace-light.png" alt="OpenSolen v2.1.0 Workspace in Light Atelier Clay theme" width="280" /> | <img src="docs/images/live-browser.png" alt="OpenSolen Embedded Live Browser Split-Pane with Take Over control" width="280" /> | <img src="docs/images/settings.png" alt="OpenSolen Redesigned 7-Tab Settings panel" width="280" /> |
+
+<details>
+<summary>System Architecture Diagram</summary>
 
 ```mermaid
 flowchart LR
@@ -37,6 +42,8 @@ flowchart LR
     Browser --> Vault
     Memory --> Vault
 ```
+
+</details>
 
 ---
 
@@ -55,27 +62,35 @@ flowchart LR
 
 ## Quick Install (Windows 10 / 11 x64)
 
-- **Direct Download (Recommended):** Grab `OpenSolen-Setup.exe` (`< 200 MB`, no Python/Node install required) or `OpenSolen-v2.1.0-Portable.zip` from [GitHub Releases](https://github.com/Mo-H101/opensolen/releases/latest).
-- **winget:**
-  ```powershell
-  winget install OpenSolen.OpenSolen
-  ```
-- **Scoop:**
-  ```powershell
-  scoop bucket add opensolen https://github.com/Mo-H101/scoop-opensolen
-  scoop install opensolen/opensolen
-  ```
+- **Direct Download (Recommended):** Grab `OpenSolen-Setup.exe` (`< 200 MB`, no Python/Node install required) or `OpenSolen-v2.1.0-portable.zip` from [GitHub Releases](https://github.com/Mo-H101/opensolen/releases/latest).
+- **WinGet (Pending Microsoft Review):** The `OpenSolen.OpenSolen` manifest is submitted and awaiting review in [microsoft/winget-pkgs#518738](https://github.com/microsoft/winget-pkgs/pull/518738). Once merged, you will be able to install via `winget install OpenSolen.OpenSolen`.
+- **Scoop:** Coming soon (official `opensolen` bucket manifest pending publication).
+
+> **Windows SmartScreen & Signing Notice:** `v2.1.0` binaries are currently unsigned while our SignPath Foundation application is under review. If Windows SmartScreen warns *"Windows protected your PC"*, click **More info → Run anyway** after verifying the download with `SHA256SUMS.txt` below.
 
 <details>
 <summary>Verify SHA-256 checksum (PowerShell)</summary>
 
-Before running `OpenSolen-Setup.exe` (or `OpenSolen-v2.1.0-Portable.zip`), verify its SHA-256 digest against `SHA256SUMS.txt` from the release page:
+Before running `OpenSolen-Setup.exe` (or `OpenSolen-v2.1.0-portable.zip`), verify its SHA-256 digest against `SHA256SUMS.txt` from the release page:
 
 ```powershell
 $file = "OpenSolen-Setup.exe"; $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant(); $expected = (Select-String -Path .\SHA256SUMS.txt -Pattern ([regex]::Escape($file))).Line.Split()[0].ToLowerInvariant(); if ($actual -eq $expected) { Write-Host "SHA-256 VERIFIED: $actual" -ForegroundColor Green } else { throw "HASH MISMATCH: expected $expected, got $actual" }
 ```
 
 </details>
+
+---
+
+## Requirements, Data Location & Uninstall
+
+- **Requirements:** Windows 10 (1903+) or Windows 11 on 64-bit (`x64`) with Microsoft Edge WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). Python and Node.js are bundled — no separate runtime install is needed.
+- **First Run:** Bring your own API keys (Groq, Google AI Studio, OpenRouter, OpenAI, Anthropic, or DeepSeek) and/or connect a local **Ollama** or **LM Studio** instance during onboarding.
+- **Data & Binary Locations:**
+  - Installed app binaries: `%LOCALAPPDATA%\Programs\OpenSolen`
+  - App data, SQLite database, Markdown memory, and DPAPI vault: `%LOCALAPPDATA%\OpenSolen`
+  - Portable mode (`OpenSolen-v2.1.0-portable.zip`) keeps all data self-contained inside its extracted folder (`portable-data\`).
+  - Source-repo development uses the repository's `workspace/` directory as the default sandboxed task workspace.
+- **Clean Uninstall:** Open **Windows Settings → Apps → Installed apps → OpenSolen → Uninstall** to remove binaries from `%LOCALAPPDATA%\Programs\OpenSolen`. To also wipe local chats, memory, and settings, delete `%LOCALAPPDATA%\OpenSolen`. For the Portable ZIP, simply delete the extracted folder.
 
 ---
 
@@ -97,4 +112,4 @@ $file = "OpenSolen-Setup.exe"; $actual = (Get-FileHash -LiteralPath $file -Algor
 
 OpenSolen is open-source software licensed under the **Apache License, Version 2.0** — see [LICENSE](./LICENSE), [NOTICE](./NOTICE), [THIRD_PARTY_LICENSES.txt](./THIRD_PARTY_LICENSES.txt), and [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md).
 
-Free code signing provided by SignPath.io, certificate by SignPath Foundation.
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). *(Note: `v2.1.0` binaries are currently unsigned while our SignPath Foundation application is under review; if Windows SmartScreen warns "Windows protected your PC", click **More info → Run anyway** and verify with `SHA256SUMS.txt`.)*

@@ -1,0 +1,72 @@
+name: Bug Report
+description: Report a crash, incorrect behavior, or packaging issue in OpenSolen.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill in the fields below so we can reproduce and fix it quickly.
+        **Security issues:** Do not open a public issue — report privately via [GitHub Security Advisories](https://github.com/Mo-H101/opensolen/security/advisories/new).
+
+  - type: input
+    id: version
+    attributes:
+      label: OpenSolen Version
+      description: Found in Settings → About or the installer/archive filename.
+      placeholder: "e.g., v2.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_type
+    attributes:
+      label: Install Type
+      description: How did you install or run OpenSolen?
+      options:
+        - OpenSolen-Setup.exe (Installer)
+        - Portable ZIP (OpenSolen-vX.Y.Z-portable.zip)
+        - Built from source
+    validations:
+      required: true
+
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows Version
+      description: Run `winver` to see your Windows version and build number.
+      placeholder: "e.g., Windows 11 24H2 (Build 26100)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Clear, numbered steps that trigger the issue.
+      placeholder: |
+        1. Open OpenSolen and switch to...
+        2. Click on...
+        3. Observe...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What did you expect to happen, and what happened instead?
+      placeholder: |
+        **Expected:** ...
+        **Actual:** ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted Diagnostics Export (Optional)
+      description: "Paste relevant logs or output from Settings → Diagnostics Export. **Reminder: Never paste API keys, tokens, or personal data.**"
+      render: text
+    validations:
+      required: false

@@ -111,7 +111,7 @@ Releases are built exclusively in public GitHub Actions via [`.github/workflows/
 
 1. **`stage-and-build`:** Runs frontend lint/tests, stages isolated Python + Node.js runtimes via `scripts/stage-windows-runtimes.ps1` (enforcing the `scripts/verify-staged-runtime.py` smoke gate), regenerates verified compliance notices (`build_notices.py`), generates a CycloneDX 1.6 SBOM (`sbom.cdx.json`), and builds `OpenSolen.exe` (`tauri build --no-bundle`).
 2. **`sign-app-exe` (SignPath Gate 1):** Submits only first-party `OpenSolen.exe` to SignPath Foundation when `vars.SIGNPATH_ENABLED == 'true'`.
-3. **`package-artifacts`:** Packages `OpenSolen-v<version>-Portable.zip` (with `.portable` marker) and builds the NSIS installer `OpenSolen-Setup.exe` (`/SOLID lzma`), enforcing the hard **`< 200 MB`** (`209,715,200` bytes) size gate.
+3. **`package-artifacts`:** Packages `OpenSolen-v<version>-portable.zip` (with `.portable` marker) and builds the NSIS installer `OpenSolen-Setup.exe` (`/SOLID lzma`), enforcing the hard **`< 200 MB`** (`209,715,200` bytes) size gate.
 4. **`sign-installer` (SignPath Gate 2):** Submits `OpenSolen-Setup.exe` to SignPath Foundation when `vars.SIGNPATH_ENABLED == 'true'`.
 5. **`publish-draft-release`:** Signs the final installer post-Authenticode with `tauri signer sign --app-version`, generates `latest.json` and `SHA256SUMS.txt`, and publishes a **Draft** GitHub Release for clean-VM verification (see [`packaging/CLEAN_VM_QA_CHECKLIST.md`](../packaging/CLEAN_VM_QA_CHECKLIST.md)).
 

@@ -1,4 +1,4 @@
-"""Tests for Task V — 9 Modular Agent QA Skills (.agents/skills/) & Go/No-Go Aggregator."""
+"""Tests for Task V — 9 Modular Agent QA Skills (qa/skills/) & Go/No-Go Aggregator."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SKILLS_ROOT = REPO_ROOT / ".agents" / "skills"
+SKILLS_ROOT = REPO_ROOT / "qa" / "skills"
 AGGREGATOR_SCRIPT = REPO_ROOT / "qa" / "aggregate_signoff.py"
 SANDBOX_SCRIPT = REPO_ROOT / "qa" / "sandbox-scripts" / "verify-clean-machine.ps1"
 SANDBOX_TEMPLATE = REPO_ROOT / "qa" / "sandbox-scripts" / "opensolen-qa.wsb.template"

@@ -1,7 +1,5 @@
 # Privacy Policy
 
-Free code signing provided by SignPath.io, certificate by SignPath Foundation.
-
 ## 1. Zero-Telemetry and Zero-Unsolicited-Network-Transfer Pledge
 
 OpenSolen is a local-first desktop AI workbench licensed under the Apache License, Version 2.0. By design:

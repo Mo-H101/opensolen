@@ -108,6 +108,8 @@ def test_repo_policy_pack_files_and_signpath_invariants() -> None:
 
     signing_policy = (REPO_ROOT / "CODE_SIGNING_POLICY.md").read_text(encoding="utf-8")
     assert "PRIVACY.md" in signing_policy
+    assert "unsigned" in signing_policy.lower()
+    assert "Free code signing provided by SignPath.io" not in signing_policy
     assert "Author" in signing_policy and "Reviewer" in signing_policy and "Approver" in signing_policy
     assert "MFA" in signing_policy
     assert "OpenSolen.exe" in signing_policy
@@ -118,7 +120,7 @@ def test_repo_policy_pack_files_and_signpath_invariants() -> None:
     assert "NEVER" in signing_policy or "never" in signing_policy
 
     privacy_policy = (REPO_ROOT / "PRIVACY.md").read_text(encoding="utf-8")
-    assert "Free code signing provided by SignPath.io, certificate by SignPath Foundation" in privacy_policy
+    assert "Free code signing provided by SignPath.io" not in privacy_policy
     assert "Telemetry: Disabled" in privacy_policy
     assert "CATALOG_SYNC_DISABLED=1" in privacy_policy
     assert "On-Device vs. Outbound Data Flow" in privacy_policy

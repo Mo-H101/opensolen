@@ -18,7 +18,18 @@
 
 ## Visual Overview
 
-<!-- screenshots: drop PNGs in docs/images/ -->
+<p align="center">
+  <img src="docs/images/workspace-dark.png" alt="OpenSolen v2.1.0 Workspace in Dark Atelier Clay theme" width="880" />
+  <br />
+  <sub><em>OpenSolen v2.1.0 Workspace — Dark Atelier Clay</em></sub>
+</p>
+
+| Light Atelier Clay | Embedded Live Browser Split-Pane | Redesigned 7-Tab Settings |
+| :---: | :---: | :---: |
+| <img src="docs/images/workspace-light.png" alt="OpenSolen v2.1.0 Workspace in Light Atelier Clay theme" width="280" /> | <img src="docs/images/live-browser.png" alt="OpenSolen Embedded Live Browser Split-Pane with Take Over control" width="280" /> | <img src="docs/images/settings.png" alt="OpenSolen Redesigned 7-Tab Settings panel" width="280" /> |
+
+<details>
+<summary>System Architecture Diagram</summary>
 
 ```mermaid
 flowchart LR
@@ -31,6 +42,8 @@ flowchart LR
     Browser --> Vault
     Memory --> Vault
 ```
+
+</details>
 
 ---
 

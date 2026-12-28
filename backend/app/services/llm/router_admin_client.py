@@ -165,6 +165,7 @@ class RouterAdminClient:
         self._login_lock: Optional[asyncio.Lock] = None
         self._login_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._last_early_recovery_at: float = 0.0
+        self._disabled_dead_models: set[str] = set()
 
     def _get_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -177,6 +178,7 @@ class RouterAdminClient:
         """Clear cached admin session token (used in tests or on logout)."""
         self._session_token = None
         self._last_early_recovery_at = 0.0
+        self._disabled_dead_models.clear()
 
     def get_router_root_url(self) -> str:
         """Resolve the router base root URL (without trailing `/v1`)."""
@@ -475,6 +477,63 @@ class RouterAdminClient:
 
         freellmapi_client.reset_model_catalog_cache()
         return data if isinstance(data, dict) else {"success": True, "id": int(model_db_id), "enabled": bool(enabled)}
+
+    async def adisable_dead_models(
+        self,
+        model_identifiers: list[str],
+        *,
+        reason: str = "model_not_found",
+    ) -> list[int]:
+        """
+        Asynchronously disable retired/missing (404/410) router models via
+        `PATCH /api/models/:id {"enabled": false}` so virtual routes (`auto`, `opus`)
+        stop retrying dead models on subsequent turns.
+        """
+        targets: set[str] = set()
+        for raw in model_identifiers or []:
+            cleaned = str(raw or "").strip().lower()
+            if not cleaned or cleaned in self._disabled_dead_models:
+                continue
+            targets.add(cleaned)
+        if not targets:
+            return []
+
+        try:
+            admin_models = await self.alist_admin_models()
+        except Exception as exc:
+            logger.debug("Could not list admin models to disable dead slugs (%s): %s", reason, exc)
+            return []
+
+        disabled_ids: list[int] = []
+        for row in admin_models:
+            if row.get("enabled", True) is False:
+                continue
+            row_id = row.get("id")
+            if not isinstance(row_id, int):
+                continue
+            plat = str(row.get("platform") or "").strip().lower()
+            mid = str(row.get("modelId") or row.get("model_id") or "").strip().lower()
+            if not mid:
+                continue
+            candidates = {mid}
+            if plat:
+                candidates.add(f"{plat}/{mid}")
+                candidates.add(f"{plat}:{mid}")
+                if plat == "google":
+                    candidates.add(f"gemini/{mid}")
+                    candidates.add(f"gemini:{mid}")
+            if not (candidates & targets):
+                continue
+            try:
+                await self.aupdate_model(row_id, enabled=False)
+                disabled_ids.append(row_id)
+                self._disabled_dead_models.update(candidates & targets)
+                logger.info("Auto-disabled dead router model id=%s (%s/%s, reason=%s).", row_id, plat, mid, reason)
+            except Exception as exc:
+                logger.debug("Failed to auto-disable dead model id=%s: %s", row_id, exc)
+
+        self._disabled_dead_models.update(targets)
+        return disabled_ids
 
     # ------------------------------------------------------------------
     # Active-Use Early Cooldown Recovery (Rate-Limited)

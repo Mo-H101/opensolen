@@ -855,10 +855,17 @@ export function useChatStream({
                               isError: false,
                             };
                           }
+                          const isLocalTransportError = /econnrefused|connection refused|failed to fetch|connecterror|networkerror|all connection attempts failed|unreachable/i.test(
+                            errMsg
+                          );
+                          const formattedErr = isLocalTransportError
+                            ? `Could not reach Model Router: ${errMsg}`
+                            : errMsg ||
+                              'All attempted AI providers returned temporary errors — try again or switch models.';
                           return {
                             ...m,
                             statusLabel: null,
-                            content: `Could not reach Model Router: ${errMsg}`,
+                            content: formattedErr,
                             isError: true,
                           };
                         }),
@@ -2210,32 +2217,51 @@ export function useChatStream({
           m.researchPlan?.plan_id === payload.planId
       );
       const targetUiId = targetMsg?.id;
+      const liveProgressMsgId = `a-research-${Date.now()}`;
+      const initialProgress = {
+        stage: 'searching' as const,
+        message: 'Starting adaptive multi-wave research…',
+        queries: [] as string[],
+        sources: [],
+        source_count: 0,
+        scanned_count: 0,
+      };
 
+      // Immediately update the Plan Card AND mount a live assistant progress bubble
+      // (matching resumeActiveStream / GET /api/conversations/{id}) so Planned Queries,
+      // Verified Sources, and section progress render in real time without refreshing.
       setConversations((prev) =>
-        prev.map((c) =>
-          c.id === convId
-            ? {
-                ...c,
-                messages: c.messages.map((m) =>
-                  m.id === targetUiId
-                    ? {
-                        ...m,
-                        researchPlan: m.researchPlan
-                          ? { ...m.researchPlan, steps: payload.steps, status: 'running' }
-                          : m.researchPlan,
-                        researchProgress: {
-                          stage: 'searching',
-                          message: 'Starting adaptive multi-wave research…',
-                          queries: [],
-                          sources: [],
-                          source_count: 0,
-                        },
-                      }
-                    : m
-                ),
-              }
-            : c
-        )
+        prev.map((c) => {
+          if (c.id !== convId) return c;
+          const updatedMessages = c.messages.map((m) =>
+            m.id === targetUiId
+              ? {
+                  ...m,
+                  researchPlan: m.researchPlan
+                    ? { ...m.researchPlan, steps: payload.steps, status: 'running' as const }
+                    : m.researchPlan,
+                  researchProgress: initialProgress,
+                }
+              : m
+          );
+          return {
+            ...c,
+            messages: [
+              ...updatedMessages,
+              {
+                id: liveProgressMsgId,
+                role: 'assistant' as const,
+                model: selectedModelId === 'auto' ? 'OpenSolen' : selectedModelId,
+                content: '',
+                reasoning: null,
+                timestamp: formatTime(),
+                feedback: null,
+                isDeepResearch: true,
+                researchProgress: initialProgress,
+              },
+            ],
+          };
+        })
       );
 
       setIsGenerating(true);
@@ -2243,6 +2269,31 @@ export function useChatStream({
       setStreamingConvId(convId);
       const controller = new AbortController();
       abortControllerRef.current = controller;
+
+      const revertPlanOnFailure = (errMsg?: string) => {
+        setConversations((prev) =>
+          prev.map((c) => {
+            if (c.id !== convId) return c;
+            return {
+              ...c,
+              messages: c.messages
+                .filter((m) => m.id !== liveProgressMsgId || Boolean(m.researchReport))
+                .map((m) =>
+                  m.id === targetUiId
+                    ? {
+                        ...m,
+                        researchPlan: m.researchPlan
+                          ? { ...m.researchPlan, status: 'awaiting_approval' as const }
+                          : m.researchPlan,
+                        researchProgress: null,
+                      }
+                    : m
+                ),
+            };
+          })
+        );
+        if (errMsg) showToast(`Deep Research failed: ${errMsg}`);
+      };
 
       try {
         await streamExecuteResearchPlan(
@@ -2263,9 +2314,34 @@ export function useChatStream({
                   c.id === convId
                     ? {
                         ...c,
-                        messages: c.messages.map((m) =>
-                          m.id === targetUiId ? { ...m, researchProgress: progress } : m
-                        ),
+                        messages: c.messages.map((m) => {
+                          if (m.id !== targetUiId && m.id !== liveProgressMsgId) return m;
+                          const mergedQueries =
+                            progress.queries && progress.queries.length > 0
+                              ? progress.queries
+                              : m.researchProgress?.queries || [];
+                          const mergedSources =
+                            progress.sources && progress.sources.length > 0
+                              ? progress.sources
+                              : m.researchProgress?.sources || [];
+                          const syncedCount = Math.max(
+                            progress.scanned_count ?? 0,
+                            progress.source_count ?? 0,
+                            mergedSources.length
+                          );
+                          return {
+                            ...m,
+                            isDeepResearch: true,
+                            researchProgress: {
+                              ...m.researchProgress,
+                              ...progress,
+                              queries: mergedQueries,
+                              sources: mergedSources,
+                              source_count: syncedCount,
+                              scanned_count: syncedCount,
+                            },
+                          };
+                        }),
                       }
                     : c
                 )
@@ -2277,21 +2353,55 @@ export function useChatStream({
                   c.id === convId
                     ? {
                         ...c,
-                        messages: c.messages.map((m) =>
-                          m.id === targetUiId
-                            ? {
-                                ...m,
-                                researchReport: report,
-                                researchPlan: m.researchPlan
-                                  ? { ...m.researchPlan, status: 'completed' }
-                                  : m.researchPlan,
-                                webSources: report.used_sources || m.webSources,
-                                content: report.summary || m.content,
-                                statusLabel: null,
-                                isDeepResearch: true,
-                              }
-                            : m
-                        ),
+                        messages: c.messages.map((m) => {
+                          if (m.id === targetUiId) {
+                            const finalCount = Math.max(
+                              report.total_scanned ?? 0,
+                              report.used_sources?.length ?? 0,
+                              m.researchProgress?.scanned_count ?? 0
+                            );
+                            return {
+                              ...m,
+                              researchPlan: m.researchPlan
+                                ? { ...m.researchPlan, status: 'completed' as const }
+                                : m.researchPlan,
+                              researchProgress: m.researchProgress
+                                ? {
+                                    ...m.researchProgress,
+                                    stage: 'complete',
+                                    message: 'Research complete',
+                                    source_count: finalCount,
+                                    scanned_count: finalCount,
+                                  }
+                                : m.researchProgress,
+                            };
+                          }
+                          if (m.id === liveProgressMsgId) {
+                            const finalCount = Math.max(
+                              report.total_scanned ?? 0,
+                              report.used_sources?.length ?? 0,
+                              m.researchProgress?.scanned_count ?? 0
+                            );
+                            return {
+                              ...m,
+                              researchReport: report,
+                              webSources: report.used_sources || m.webSources,
+                              content: report.summary || m.content,
+                              statusLabel: null,
+                              isDeepResearch: true,
+                              researchProgress: m.researchProgress
+                                ? {
+                                    ...m.researchProgress,
+                                    stage: 'complete',
+                                    message: 'Research complete',
+                                    source_count: finalCount,
+                                    scanned_count: finalCount,
+                                  }
+                                : m.researchProgress,
+                            };
+                          }
+                          return m;
+                        }),
                       }
                     : c
                 )
@@ -2299,14 +2409,14 @@ export function useChatStream({
               onResearchReportReady?.(report);
             },
             onError: (errMsg) => {
-              showToast(`Deep Research failed: ${errMsg}`);
+              revertPlanOnFailure(errMsg);
             },
           },
           controller.signal
         );
       } catch (err) {
         if ((err as Error).name !== 'AbortError') {
-          showToast(
+          revertPlanOnFailure(
             err instanceof Error ? err.message : 'Deep Research execution failed'
           );
         }

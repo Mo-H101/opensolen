@@ -761,13 +761,17 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 )}
                 {!isLastStreaming &&
                   msg.isError &&
-                  /429|rate limit|cooldown|free limit|exhaust/i.test(msg.content || '') && (
+                  /429|rate limit|cooldown|free limit|exhaust|temporary error|timed out|timeout|provider error|unavailable|model_not_found|retry time budget/i.test(
+                    msg.content || ''
+                  ) && (
                     <div
                       data-testid="rate-limit-recovery-banner"
                       className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] px-3.5 py-2.5 text-xs"
                     >
                       <span className="text-[var(--text-secondary)]">
-                        Providers are cooling down. Check live availability or reset cooldowns to retry.
+                        {/429|rate limit|cooldown|free limit/i.test(msg.content || '')
+                          ? 'Providers are cooling down. Check live availability or reset cooldowns to retry.'
+                          : 'Upstream providers returned a temporary error or timed out. Check live availability or retry.'}
                       </span>
                       <div className="flex items-center gap-2 shrink-0">
                         <button

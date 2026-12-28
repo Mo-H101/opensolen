@@ -392,6 +392,82 @@ def parse_search_results(raw_output: str) -> list[dict[str, str]]:
     return results
 
 
+_CONVERSATIONAL_LEADIN_RE = re.compile(
+    r"^(?:please\s+)?(?:i\s+(?:need|want)\s+you\s+to\s+|can\s+you\s+|could\s+you\s+|help\s+me\s+)?"
+    r"(?:do\s+(?:a\s+)?(?:deep\s+)?research\s+(?:on|about)\s+|research\s+(?:on|about)?\s+|"
+    r"investigate\s+|analyze\s+|look\s+into\s+|tell\s+me\s+(?:everything\s+)?about\s+)"
+    r"(?:this\s+(?:github\s+)?(?:repo(?:sitory)?|project|paper|article|link|page)\s*[:\-]?\s*)?",
+    re.IGNORECASE,
+)
+_GITHUB_REPO_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.IGNORECASE)
+
+
+def _normalize_query_key(query: str) -> str:
+    """Case-insensitive normalized deduplication key for planned search queries."""
+    return re.sub(r"\s+", " ", str(query or "").strip().lower()).strip(" .,:;!?\"'")
+
+
+def _extract_concise_search_subject(topic: str, max_len: int = 72) -> str:
+    """
+    Distill a conversational user prompt into a concise keyword-focused search subject
+    so fallback/expansion queries never repeat the raw prompt string verbatim.
+    """
+    raw = re.sub(r"\s+", " ", str(topic or "").strip())
+    if not raw:
+        return "topic"
+    gh_match = _GITHUB_REPO_URL_RE.search(raw)
+    if gh_match:
+        repo_slug = gh_match.group(1).rstrip("/.")
+        if repo_slug.endswith(".git"):
+            repo_slug = repo_slug[:-4]
+        return f"github {repo_slug}"[:max_len].strip()
+    stripped = _CONVERSATIONAL_LEADIN_RE.sub("", raw).strip(" :,-")
+    candidate = stripped if len(stripped) >= 4 else raw
+    if len(candidate) <= max_len:
+        return candidate
+    cut = candidate[:max_len]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.strip(" ,;:-.") or candidate[:max_len].strip()
+
+
+def _dedupe_planned_queries(
+    queries: list[str],
+    *,
+    seen_keys: Optional[set[str]] = None,
+    raw_prompt: str = "",
+    limit: Optional[int] = None,
+) -> list[str]:
+    """
+    Deduplicate planned queries (case-insensitive normalized set) and prevent the
+    raw verbose user prompt from being emitted repeatedly as a fallback query chip.
+    """
+    seen = seen_keys if seen_keys is not None else set()
+    raw_norm = _normalize_query_key(raw_prompt)
+    concise_subject = _extract_concise_search_subject(raw_prompt) if raw_prompt else ""
+    out: list[str] = []
+    for item in queries or []:
+        q = re.sub(r"\s+", " ", str(item or "").strip())[:200]
+        if not q:
+            continue
+        key = _normalize_query_key(q)
+        if not key:
+            continue
+        if raw_norm and len(raw_norm) > 80 and (key == raw_norm or key.startswith(raw_norm[:75])):
+            suffix = q[len(raw_prompt.strip()):].strip() if len(q) > len(raw_prompt.strip()) else ""
+            q = f"{concise_subject} {suffix}".strip()[:200] if concise_subject else q
+            key = _normalize_query_key(q)
+            if not key:
+                continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(q)
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
 def _parse_planned_queries(raw_text: str, topic: str, max_queries: int) -> list[str]:
     cleaned = (raw_text or "").strip()
     queries: list[str] = []
@@ -434,24 +510,19 @@ def _parse_planned_queries(raw_text: str, topic: str, max_queries: int) -> list[
             if len(item) >= 4:
                 queries.append(item)
 
-    # Deduplicate preserving order
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for q in queries:
-        key = q.lower()
-        if key not in seen:
-            seen.add(key)
-            deduped.append(q[:240])
-        if len(deduped) >= max_queries:
-            break
+    deduped = _dedupe_planned_queries(queries, raw_prompt=topic, limit=max_queries)
 
     if not deduped:
-        base = topic.strip()[:180]
-        deduped = [
-            base,
-            f"{base} technical overview",
-            f"{base} benchmarks comparisons",
-        ][:max_queries]
+        subject = _extract_concise_search_subject(topic)
+        deduped = _dedupe_planned_queries(
+            [
+                f"{subject} overview architecture",
+                f"{subject} documentation features",
+                f"{subject} benchmarks comparisons",
+            ],
+            raw_prompt=topic,
+            limit=max_queries,
+        )
 
     return deduped
 
@@ -2403,9 +2474,11 @@ def _parse_plan_json(raw_text: str, topic: str, budget: dict[str, Any]) -> dict[
     max_steps = max(3, min(int(budget.get("max_output_sections") or 5), 6))
     queries_per_wave = max(3, int(budget.get("queries_per_wave") or 5))
     base_topic = topic.strip()[:160]
-    title = base_topic
-    overview = f"Structured multi-angle investigation of {base_topic}."
+    search_subject = _extract_concise_search_subject(topic)
+    title = search_subject or base_topic
+    overview = f"Structured multi-angle investigation of {search_subject or base_topic}."
     steps: list[dict[str, Any]] = []
+    seen_step_queries: set[str] = set()
 
     if parsed:
         if isinstance(parsed.get("title"), str) and parsed["title"].strip():
@@ -2419,34 +2492,43 @@ def _parse_plan_json(raw_text: str, topic: str, budget: dict[str, Any]) -> dict[
                     continue
                 step_title = _clean_text(str(item.get("title") or ""), max_len=140)
                 raw_qs = item.get("queries")
-                step_queries: list[str] = []
-                if isinstance(raw_qs, list):
-                    for q in raw_qs:
-                        qs = _clean_text(str(q or ""), max_len=200)
-                        if qs:
-                            step_queries.append(qs)
+                step_queries = _dedupe_planned_queries(
+                    [_clean_text(str(q or ""), max_len=200) for q in raw_qs]
+                    if isinstance(raw_qs, list)
+                    else [],
+                    seen_keys=seen_step_queries,
+                    raw_prompt=topic,
+                    limit=3,
+                )
                 if step_title:
+                    if not step_queries:
+                        step_queries = _dedupe_planned_queries(
+                            [f"{search_subject} {step_title}"[:180]],
+                            seen_keys=seen_step_queries,
+                            raw_prompt=topic,
+                            limit=1,
+                        )
                     steps.append(
                         {
                             "id": str(item.get("id") or f"step-{idx}"),
                             "title": step_title,
-                            "queries": step_queries[:3] or [f"{base_topic} {step_title}"[:180]],
+                            "queries": step_queries,
                         }
                     )
 
     if not steps:
         fallback_angles = [
-            ("Core landscape & current state", [f"{base_topic} overview", f"{base_topic} current state"]),
-            ("Primary sources, data & benchmarks", [f"{base_topic} benchmarks data", f"{base_topic} primary analysis"]),
-            ("Key trade-offs, risks & counter-evidence", [f"{base_topic} trade-offs limitations", f"{base_topic} criticism risks"]),
-            ("Recent developments & future outlook", [f"{base_topic} latest developments", f"{base_topic} future outlook"]),
+            ("Core landscape & current state", [f"{search_subject} overview", f"{search_subject} architecture"]),
+            ("Primary sources, data & benchmarks", [f"{search_subject} benchmarks data", f"{search_subject} documentation"]),
+            ("Key trade-offs, risks & counter-evidence", [f"{search_subject} trade-offs limitations", f"{search_subject} issues risks"]),
+            ("Recent developments & future outlook", [f"{search_subject} latest releases", f"{search_subject} roadmap"]),
         ]
         for idx, (angle_title, angle_qs) in enumerate(fallback_angles[: min(max_steps, max(3, queries_per_wave // 2 + 1))], start=1):
             steps.append(
                 {
                     "id": f"step-{idx}",
                     "title": angle_title,
-                    "queries": angle_qs,
+                    "queries": _dedupe_planned_queries(angle_qs, seen_keys=seen_step_queries, raw_prompt=topic),
                 }
             )
 
@@ -2717,28 +2799,27 @@ def _collect_plan_queries(
     topic: str,
     additional_instructions: Optional[str] = None,
 ) -> list[str]:
-    queries: list[str] = []
-    seen: set[str] = set()
+    raw_candidates: list[str] = []
+    subject = _extract_concise_search_subject(topic)
     for step in steps or []:
         if not isinstance(step, dict):
             continue
         step_qs = step.get("queries")
+        added_step_q = False
         if isinstance(step_qs, list):
             for q in step_qs:
                 cleaned = _clean_text(str(q or ""), max_len=200)
-                if cleaned and cleaned.lower() not in seen:
-                    seen.add(cleaned.lower())
-                    queries.append(cleaned)
+                if cleaned:
+                    raw_candidates.append(cleaned)
+                    added_step_q = True
         step_title = _clean_text(str(step.get("title") or ""), max_len=120)
-        if step_title and not step_qs:
-            fallback_q = f"{topic.strip()[:100]} {step_title}"[:200]
-            if fallback_q.lower() not in seen:
-                seen.add(fallback_q.lower())
-                queries.append(fallback_q)
+        if step_title and not added_step_q:
+            raw_candidates.append(f"{subject} {step_title}"[:200])
     if additional_instructions and additional_instructions.strip():
-        extra_q = _clean_text(f"{topic.strip()[:90]} {additional_instructions.strip()[:90]}", max_len=200)
-        if extra_q and extra_q.lower() not in seen:
-            queries.append(extra_q)
+        extra_q = _clean_text(f"{subject} {additional_instructions.strip()[:90]}", max_len=200)
+        if extra_q:
+            raw_candidates.append(extra_q)
+    queries = _dedupe_planned_queries(raw_candidates, raw_prompt=topic)
     if not queries:
         queries = _parse_planned_queries("", topic, 5)
     return queries
@@ -2759,8 +2840,8 @@ def _generate_followup_wave_queries(
     steps: list[dict[str, Any]],
     limit: int,
 ) -> list[str]:
-    """Generate deterministic follow-up verification / gap-fill / counter-evidence queries."""
-    base = topic.strip()[:120]
+    """Generate deterministic, concise follow-up verification / gap-fill / counter-evidence queries."""
+    base = _extract_concise_search_subject(topic)
     wave_templates = {
         2: [
             f"{base} technical deep dive architecture",
@@ -2789,15 +2870,12 @@ def _generate_followup_wave_queries(
         st = _clean_text(str(step.get("title") or ""), max_len=80)
         if st:
             candidates.append(f"{base} {st} evidence")
-    out: list[str] = []
-    for q in candidates:
-        key = q.lower()
-        if key not in existing_queries:
-            existing_queries.add(key)
-            out.append(q[:200])
-        if len(out) >= limit:
-            break
-    return out
+    return _dedupe_planned_queries(
+        candidates,
+        seen_keys=existing_queries,
+        raw_prompt=topic,
+        limit=limit,
+    )
 
 
 async def _plan_gap_filling_queries(
@@ -2863,13 +2941,14 @@ async def _plan_gap_filling_queries(
         )
         raw = data.get("choices", [{}])[0].get("message", {}).get("content", "")
         parsed = _parse_planned_queries(raw, topic, limit)
-        for q in parsed:
-            key = q.lower()
-            if key not in seen_query_keys:
-                seen_query_keys.add(key)
-                llm_queries.append(q[:200])
-            if len(llm_queries) >= limit:
-                break
+        llm_queries.extend(
+            _dedupe_planned_queries(
+                parsed,
+                seen_keys=seen_query_keys,
+                raw_prompt=topic,
+                limit=limit,
+            )
+        )
     except Exception as exc:
         logger.warning(
             "Exhaustive Wave-4 gap-filling planner fell back to deterministic queries: %s",
@@ -3623,9 +3702,12 @@ async def execute_research_plan_stream(
             return
 
         if wave_idx == 1:
-            wave_queries = all_queries[:queries_per_wave]
-            for q in wave_queries:
-                seen_query_keys.add(q.lower())
+            wave_queries = _dedupe_planned_queries(
+                all_queries,
+                seen_keys=seen_query_keys,
+                raw_prompt=topic,
+                limit=queries_per_wave,
+            )
         elif use_gap_filling_wave and wave_idx == max_waves and all_sources:
             yield (
                 "research_progress",
@@ -3654,10 +3736,12 @@ async def execute_research_plan_stream(
                 seen_query_keys=seen_query_keys,
             )
         else:
-            remaining_planned = [q for q in all_queries if q.lower() not in seen_query_keys][:queries_per_wave]
-            for q in remaining_planned:
-                seen_query_keys.add(q.lower())
-            wave_queries = remaining_planned
+            wave_queries = _dedupe_planned_queries(
+                all_queries,
+                seen_keys=seen_query_keys,
+                raw_prompt=topic,
+                limit=queries_per_wave,
+            )
             if len(wave_queries) < queries_per_wave:
                 wave_queries.extend(
                     _generate_followup_wave_queries(

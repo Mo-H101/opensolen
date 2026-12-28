@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any, AsyncIterator, Optional
@@ -56,6 +57,9 @@ async def _stream_error_text_async(response: httpx.Response) -> str:
 _VIRTUAL_ALIAS_MODELS: frozenset[str] = frozenset(
     {
         "fusion",
+        "opus",
+        "sonnet",
+        "haiku",
         "claude-opus-4-5",
         "claude-sonnet-4-5",
         "claude-haiku-4-5",
@@ -72,6 +76,34 @@ _PROVIDER_PREFIX_ALIASES: dict[str, str] = {
     "google-ai": "google",
     "google_ai": "google",
 }
+
+_HEALTHY_FAILOVER_PROVIDER_ORDER: tuple[str, ...] = (
+    "google",
+    "groq",
+    "cohere",
+    "mistral",
+    "cerebras",
+    "nvidia",
+    "openrouter",
+)
+
+_HEALTHY_FAILOVER_PREFERRED_MODELS: tuple[str, ...] = (
+    "google/gemini-2.5-flash",
+    "google/gemini-2.5-pro",
+    "google/gemini-2.0-flash",
+    "groq/llama-3.3-70b-versatile",
+    "groq/qwen/qwen3-32b",
+    "groq/llama-3.1-8b-instant",
+    "cohere/command-a-03-2025",
+    "cohere/command-r-plus-08-2024",
+    "mistral/mistral-large-latest",
+    "mistral/mistral-small-latest",
+)
+
+_DEAD_MODEL_TRAIL_RE = re.compile(
+    r"([a-z0-9_-]+/[A-Za-z0-9._:/-]+)\s*(?:[:(]\s*(?:404|410|model_not_found|not_found|retired))",
+    re.IGNORECASE,
+)
 
 _GROQ_PREFERRED_ORDER: tuple[str, ...] = (
     "groq/llama-3.3-70b-versatile",
@@ -198,15 +230,21 @@ def parse_routing_provenance(
 
 
 def is_virtual_alias_model(model_id: str) -> bool:
-    """Return True for router virtual aliases (`fusion`, `claude-*`, `auto:*`) not backed by a single model."""
+    """Return True for router virtual aliases (`fusion`, `opus`, `sonnet`, `haiku`, `claude-*`, `auto:*`) not backed by a single model."""
     low = str(model_id or "").strip().lower()
     if not low:
         return True
     if low in _VIRTUAL_ALIAS_MODELS:
         return True
-    if low.startswith("auto:") or low.startswith("claude-"):
+    if low.startswith("auto:") or low.startswith("fusion:") or low.startswith("claude-"):
         return True
     return False
+
+
+def is_virtual_route_target(model_id: str) -> bool:
+    """Return True for virtual routing targets (`auto`, `fusion`, `opus`, `sonnet`, `haiku`, `auto:*`, `claude-*`)."""
+    low = str(model_id or "").strip().lower()
+    return low == "auto" or is_virtual_alias_model(low)
 
 
 def filter_configured_candidates(
@@ -287,6 +325,27 @@ class FreeLLMAPIClient:
         self._discovered_router_key_db_path: str = ""
         self._first_token_timeout_seconds: float = MIN_ROUTER_READ_HEADER_TIMEOUT_SECONDS
         self._rate_pressure_until: float = 0.0
+        self._benched_models: set[str] = set()
+
+    def bench_model(self, model_id: str) -> None:
+        """Bench a dead (404/410) model in-memory so failover avoids it immediately."""
+        cleaned = str(model_id or "").strip().lower()
+        if cleaned and not is_virtual_route_target(cleaned):
+            self._benched_models.add(cleaned)
+
+    def is_model_benched(self, model_id: str) -> bool:
+        cleaned = str(model_id or "").strip().lower()
+        if not cleaned:
+            return False
+        if cleaned in self._benched_models:
+            return True
+        if "/" in cleaned and cleaned.split("/", 1)[1] in self._benched_models:
+            return True
+        return False
+
+    def reset_benched_models(self) -> None:
+        """Clear in-memory benched dead models (used in tests)."""
+        self._benched_models.clear()
 
     def mark_rate_pressure(self, seconds: float = 30.0) -> None:
         """Record transient provider rate pressure so background tasks defer gracefully."""
@@ -487,7 +546,7 @@ class FreeLLMAPIClient:
     @staticmethod
     def _is_stale_model_error(status_code: int, body: str) -> bool:
         lower = (body or "").lower()
-        return status_code in (400, 404) and any(
+        return status_code in (400, 404, 410) and any(
             marker in lower
             for marker in (
                 "model not found",
@@ -495,8 +554,181 @@ class FreeLLMAPIClient:
                 "catalog entry looks stale",
                 "model_not_found",
                 "does not exist",
+                "retired",
+                "410",
             )
         )
+
+    @staticmethod
+    def _is_upstream_exhaustion_error(status_code: int, body: str) -> bool:
+        lower = (body or "").lower()
+        if "no_providers_configured" in lower:
+            return False
+        if status_code not in (400, 404, 410, 429, 500, 502, 503, 504):
+            return False
+        return any(
+            marker in lower
+            for marker in (
+                "routed attempt",
+                "upstream provider error",
+                "model_not_found",
+                "empty_completion",
+                "out_of_credits",
+                "upstream_error",
+                "retry time budget",
+                "stopped early",
+                "all fallback",
+                "no healthy",
+            )
+        )
+
+    @staticmethod
+    def _extract_dead_model_slugs(
+        status_code: int,
+        body: str,
+        fallback_trail: Optional[str],
+        requested_model: str,
+    ) -> list[str]:
+        dead: list[str] = []
+        seen: set[str] = set()
+
+        def _add(slug: str) -> None:
+            cleaned = str(slug or "").strip()
+            if not cleaned or is_virtual_route_target(cleaned):
+                return
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                dead.append(cleaned)
+
+        if fallback_trail:
+            raw_parts = [
+                p.strip()
+                for p in fallback_trail.replace("->", ",").replace(";", ",").split(",")
+                if p.strip()
+            ]
+            for part in raw_parts:
+                low_part = part.lower()
+                if any(tok in low_part for tok in ("404", "410", "model_not_found", "not_found", "retired")):
+                    if "(" in part:
+                        _add(part.split("(", 1)[0].strip())
+                    elif ":" in part:
+                        _add(part.rsplit(":", 1)[0].strip())
+
+        for match in _DEAD_MODEL_TRAIL_RE.finditer(body or ""):
+            _add(match.group(1))
+
+        raw = (body or "").strip()
+        if raw.startswith("{"):
+            try:
+                parsed = json.loads(raw)
+                err_obj = parsed.get("error") if isinstance(parsed, dict) else None
+                if isinstance(err_obj, dict):
+                    for list_key in ("attempts", "failed_models", "trail", "errors"):
+                        items = err_obj.get(list_key)
+                        if isinstance(items, list):
+                            for item in items:
+                                if isinstance(item, dict):
+                                    st = str(item.get("status") or item.get("code") or item.get("reason") or "").lower()
+                                    if any(tok in st for tok in ("404", "410", "model_not_found", "not_found", "retired")):
+                                        _add(str(item.get("model") or item.get("model_id") or item.get("id") or ""))
+            except Exception:
+                pass
+
+        lower_body = (body or "").lower()
+        if (
+            status_code in (404, 410)
+            or any(tok in lower_body for tok in ("model_not_found", "model not found", "removed upstream", "does not exist"))
+        ) and not is_virtual_route_target(requested_model):
+            _add(requested_model)
+
+        return dead
+
+    def _schedule_disable_dead_models(self, dead_models: list[str], *, reason: str) -> None:
+        if not dead_models:
+            return
+        for slug in dead_models:
+            self.bench_model(slug)
+        try:
+            from app.services.llm.router_admin_client import router_admin_client
+
+            asyncio.create_task(router_admin_client.adisable_dead_models(dead_models, reason=reason))
+        except RuntimeError:
+            pass
+
+    async def _pick_healthy_failover_model(
+        self,
+        *,
+        exclude_models: Optional[set[str]] = None,
+    ) -> Optional[str]:
+        """
+        Select the highest-priority known-ready concrete model across healthy,
+        non-cooling configured providers (preferring google / groq / cohere / mistral).
+        """
+        from app.services.llm.router_admin_client import router_admin_client
+
+        excluded = {str(m).strip().lower() for m in (exclude_models or set()) if str(m).strip()}
+        try:
+            keys_health = await asyncio.wait_for(
+                router_admin_client.aget_configured_keys_with_health(),
+                timeout=2.5,
+            )
+        except Exception:
+            return None
+
+        ready_platforms: set[str] = set()
+        for key_row in (keys_health or {}).get("keys") or []:
+            if not isinstance(key_row, dict):
+                continue
+            if str(key_row.get("capacity_status") or "").strip().lower() == "ready":
+                plat = str(key_row.get("platform") or "").strip().lower()
+                if plat:
+                    ready_platforms.add(_PROVIDER_PREFIX_ALIASES.get(plat, plat))
+        if not ready_platforms:
+            return None
+
+        candidate_ids = list(self.get_cached_model_ids())
+        if not candidate_ids:
+            try:
+                admin_models = await asyncio.wait_for(
+                    router_admin_client.alist_admin_models(),
+                    timeout=2.5,
+                )
+                for row in admin_models:
+                    if row.get("enabled", True) is False:
+                        continue
+                    plat = str(row.get("platform") or "").strip().lower()
+                    mid = str(row.get("modelId") or row.get("model_id") or "").strip()
+                    if plat and mid:
+                        norm_plat = _PROVIDER_PREFIX_ALIASES.get(plat, plat)
+                        candidate_ids.append(f"{norm_plat}/{mid}")
+            except Exception:
+                candidate_ids = []
+        if not candidate_ids:
+            candidate_ids = await self.aget_cached_model_ids(refresh_if_stale=True)
+
+        provider_rank = {p: i for i, p in enumerate(_HEALTHY_FAILOVER_PROVIDER_ORDER)}
+        preferred_model_rank = {m.lower(): i for i, m in enumerate(_HEALTHY_FAILOVER_PREFERRED_MODELS)}
+
+        eligible: list[tuple[int, int, int, str]] = []
+        for idx, raw_mid in enumerate(candidate_ids):
+            mid = str(raw_mid or "").strip()
+            if not mid or is_virtual_route_target(mid):
+                continue
+            low_mid = mid.lower()
+            if low_mid in excluded or self.is_model_benched(mid):
+                continue
+            plat = extract_model_platform(mid)
+            if not plat or plat not in ready_platforms:
+                continue
+            p_rank = provider_rank.get(plat, 100)
+            m_rank = preferred_model_rank.get(low_mid, 1000)
+            eligible.append((p_rank, m_rank, idx, mid))
+
+        if not eligible:
+            return None
+        eligible.sort(key=lambda item: (item[0], item[1], item[2]))
+        return eligible[0][3]
 
     @staticmethod
     def _is_rate_limit_or_cooldown_error(status_code: int, body: str) -> bool:
@@ -529,6 +761,8 @@ class FreeLLMAPIClient:
                 "NVIDIA NIM, Google AI Studio, or OpenRouter) in Settings -> AI Models & Providers "
                 "for automatic failover."
             )
+        if self._is_upstream_exhaustion_error(status_code, effective_body):
+            return "All attempted AI providers returned temporary errors — try again or switch models."
         return redact_provider_error(
             self._effective_api_key() or None,
             status_code,
@@ -677,6 +911,8 @@ class FreeLLMAPIClient:
             return response.json(), local_routed_via
 
         url = f"{settings.normalized_freellmapi_base_url}/chat/completions"
+        original_model = str(request_payload.get("model") or "").strip()
+        failover_model_used: Optional[str] = None
 
         try:
             client = await self._get_client()
@@ -703,9 +939,19 @@ class FreeLLMAPIClient:
                             headers=self._headers(include_content_type=True, session_id=effective_session_id),
                             json=request_payload,
                         )
+            if response.status_code >= 400:
+                dead_models = self._extract_dead_model_slugs(
+                    response.status_code,
+                    response.text,
+                    response.headers.get("x-fallback-trail"),
+                    str(request_payload.get("model") or ""),
+                )
+                if dead_models:
+                    self._schedule_disable_dead_models(dead_models, reason="chat_404")
+
             if (
                 response.status_code >= 400
-                and str(request_payload.get("model") or "").strip().lower() != "auto"
+                and not is_virtual_route_target(str(request_payload.get("model") or ""))
                 and self._is_stale_model_error(response.status_code, response.text)
             ):
                 self.reset_model_catalog_cache()
@@ -715,12 +961,45 @@ class FreeLLMAPIClient:
                     headers=self._headers(include_content_type=True, session_id=effective_session_id),
                     json=request_payload,
                 )
+
+            if (
+                response.status_code >= 400
+                and is_virtual_route_target(str(request_payload.get("model") or original_model))
+                and self._is_upstream_exhaustion_error(response.status_code, response.text)
+            ):
+                dead_models = self._extract_dead_model_slugs(
+                    response.status_code,
+                    response.text,
+                    response.headers.get("x-fallback-trail"),
+                    str(request_payload.get("model") or ""),
+                )
+                if dead_models:
+                    self._schedule_disable_dead_models(dead_models, reason="chat_virtual_exhausted")
+                failover_candidate = await self._pick_healthy_failover_model(
+                    exclude_models={m.lower() for m in dead_models}
+                )
+                if failover_candidate:
+                    failover_model_used = failover_candidate
+                    request_payload = {**request_payload, "model": failover_candidate}
+                    response = await client.post(
+                        url,
+                        headers=self._headers(include_content_type=True, session_id=effective_session_id),
+                        json=request_payload,
+                    )
         except httpx.TimeoutException as exc:
             raise FreeLLMAPITimeout("Model Router request timed out.") from exc
         except httpx.HTTPError as exc:
             raise FreeLLMAPIHTTPError(0, str(exc)) from exc
 
         if response.status_code >= 400:
+            dead_models = self._extract_dead_model_slugs(
+                response.status_code,
+                response.text,
+                response.headers.get("x-fallback-trail"),
+                str(request_payload.get("model") or ""),
+            )
+            if dead_models:
+                self._schedule_disable_dead_models(dead_models, reason="chat_final_error")
             if self._is_rate_limit_or_cooldown_error(response.status_code, response.text):
                 self.mark_rate_pressure()
                 from app.services.llm.router_admin_client import router_admin_client
@@ -731,7 +1010,7 @@ class FreeLLMAPIClient:
                 self._safe_error(response.status_code, response.text),
             )
 
-        routed_via = response.headers.get("x-routed-via") or None
+        routed_via = response.headers.get("x-routed-via") or failover_model_used or None
         return response.json(), routed_via
 
     async def achat_stream_messages(
@@ -763,7 +1042,7 @@ class FreeLLMAPIClient:
             local_routed_via = None
             is_direct_local = False
 
-        # Keep local router read-header timeout >= 60s (> FALLBACK_TIME_BUDGET_MS=30s) so
+        # Keep local router read-header timeout >= 60s (> FALLBACK_TIME_BUDGET_MS=45s) so
         # STREAM_KEEPALIVE_MS=0 preserves X-Routed-Via / X-Fallback-* headers without timing out.
         min_read = 30.0 if is_direct_local else MIN_ROUTER_READ_HEADER_TIMEOUT_SECONDS
         first_byte_timeout = max(min_read, float(self._first_token_timeout_seconds))
@@ -776,7 +1055,9 @@ class FreeLLMAPIClient:
 
         try:
             client = await self._get_client()
-            max_attempts = 1 if is_direct_local else 2
+            max_attempts = 1 if is_direct_local else 3
+            failover_used = False
+            failover_model_used: Optional[str] = None
             for attempt in range(max_attempts):
                 retry_after_sync = False
                 req_headers = (
@@ -793,6 +1074,19 @@ class FreeLLMAPIClient:
                 ) as response:
                     if response.status_code >= 400:
                         err_body = await _stream_error_text_async(response)
+                        dead_models = (
+                            []
+                            if is_direct_local
+                            else self._extract_dead_model_slugs(
+                                response.status_code,
+                                err_body,
+                                response.headers.get("x-fallback-trail"),
+                                str(request_payload.get("model") or ""),
+                            )
+                        )
+                        if dead_models:
+                            self._schedule_disable_dead_models(dead_models, reason="chat_stream_404")
+
                         if not is_direct_local and attempt == 0 and response.status_code == 401 and self._read_local_router_unified_key(force_refresh=True):
                             retry_after_sync = True
                         elif not is_direct_local and attempt == 0 and response.status_code == 503:
@@ -806,12 +1100,27 @@ class FreeLLMAPIClient:
                         elif (
                             not is_direct_local
                             and attempt == 0
-                            and str(request_payload.get("model") or "").strip().lower() != "auto"
+                            and not is_virtual_route_target(str(request_payload.get("model") or ""))
                             and self._is_stale_model_error(response.status_code, err_body)
                         ):
                             self.reset_model_catalog_cache()
                             request_payload = {**request_payload, "model": "auto"}
                             retry_after_sync = True
+                        elif (
+                            not is_direct_local
+                            and not failover_used
+                            and is_virtual_route_target(str(request_payload.get("model") or ""))
+                            and self._is_upstream_exhaustion_error(response.status_code, err_body)
+                        ):
+                            failover_used = True
+                            failover_candidate = await self._pick_healthy_failover_model(
+                                exclude_models={m.lower() for m in dead_models}
+                            )
+                            if failover_candidate:
+                                failover_model_used = failover_candidate
+                                request_payload = {**request_payload, "model": failover_candidate}
+                                retry_after_sync = True
+
                         if not retry_after_sync:
                             if self._is_rate_limit_or_cooldown_error(response.status_code, err_body):
                                 self.mark_rate_pressure()
@@ -823,8 +1132,10 @@ class FreeLLMAPIClient:
                                 self._safe_error(response.status_code, err_body),
                             )
                     else:
-                        routed_via = response.headers.get("x-routed-via") or local_routed_via
+                        routed_via = response.headers.get("x-routed-via") or failover_model_used or local_routed_via
                         fallback_attempts = response.headers.get("x-fallback-attempts")
+                        if not fallback_attempts and failover_model_used:
+                            fallback_attempts = "1"
                         fallback_trail = response.headers.get("x-fallback-trail")
                         if routed_via or fallback_attempts or fallback_trail:
                             prov = parse_routing_provenance(

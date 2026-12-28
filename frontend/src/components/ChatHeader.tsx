@@ -150,9 +150,17 @@ function readStoredBool(key: string, fallback: boolean): boolean {
   return fallback;
 }
 
+const VIRTUAL_SLOT_IDS = new Set(['auto', 'fusion', 'opus', 'sonnet', 'haiku']);
+
 function isVirtualRoutingModel(model: ModelItem): boolean {
   const id = (model.id || '').trim().toLowerCase();
-  return id === 'auto' || id === 'fusion' || id.startsWith('auto:') || id.startsWith('fusion:');
+  if (!id || id.includes('/')) return false;
+  return (
+    VIRTUAL_SLOT_IDS.has(id) ||
+    id.startsWith('auto:') ||
+    id.startsWith('fusion:') ||
+    id.startsWith('claude-')
+  );
 }
 
 function getCanonicalModelSlug(model: ModelItem): string {
@@ -169,6 +177,12 @@ function getCanonicalModelSlug(model: ModelItem): string {
   }
   if (raw.endsWith(':free')) raw = raw.slice(0, -5);
   return raw.trim();
+}
+
+function getLeafModelSlug(model: ModelItem): string {
+  const canonical = getCanonicalModelSlug(model);
+  const idx = canonical.lastIndexOf('/');
+  return idx >= 0 ? canonical.slice(idx + 1).trim() : canonical;
 }
 
 function formatCooldownPill(label?: string | null): string {
@@ -314,14 +328,19 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       const label = formatProviderLabel(m.owned_by, m);
       if (plat && plat !== 'auto' && label !== 'Auto Router' && label !== 'Model Router') {
         ownedSlugs.add(getCanonicalModelSlug(m));
+        ownedSlugs.add(getLeafModelSlug(m));
       }
     }
     return models.filter((m) => {
       if (isVirtualRoutingModel(m)) return true;
       const plat = (m.platform || m.provider || '').trim().toLowerCase();
       const label = formatProviderLabel(m.owned_by, m);
+      // Never display concrete models under AUTO ROUTING or with Provider: Auto Router
       if (plat === 'auto' || label === 'Auto Router' || label === 'Model Router') {
-        return !ownedSlugs.has(getCanonicalModelSlug(m));
+        return false;
+      }
+      if (ownedSlugs.has(getCanonicalModelSlug(m)) || ownedSlugs.has(getLeafModelSlug(m))) {
+        return true;
       }
       return true;
     });
@@ -536,7 +555,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                                         data-testid={`model-origin-badge-${model.id}`}
                                         className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)]"
                                       >
-                                        {providerBadge === 'Model Router' ? 'Auto Router' : providerBadge}
+                                        {isAuto ? 'Auto Router' : providerBadge}
                                       </span>
                                       {model.loaded && (
                                         <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">

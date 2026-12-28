@@ -152,25 +152,40 @@ export const ResearchPlanCard: React.FC<ResearchPlanCardProps> = ({
       </div>
 
       {/* Live Multi-Wave Progress Strip (when running) */}
-      {isRunning && (
-        <div
-          data-testid="research-live-progress"
-          className="px-4 py-2.5 bg-[var(--bg-l1)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-2"
-        >
-          <div className="flex items-center gap-2 min-w-0 text-xs font-medium text-[var(--accent-text)]">
-            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
-            <span className="truncate">
-              {progress?.message || 'Launching multi-wave deep research…'}
-            </span>
+      {isRunning && (() => {
+        const syncedSources = Math.max(
+          progress?.scanned_count ?? 0,
+          progress?.source_count ?? 0,
+          progress?.sources?.length ?? 0
+        );
+        const syncedQueries = progress?.queries?.length ?? 0;
+        return (
+          <div
+            data-testid="research-live-progress"
+            className="px-4 py-2.5 bg-[var(--bg-l1)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-2"
+          >
+            <div className="flex items-center gap-2 min-w-0 text-xs font-medium text-[var(--accent-text)]">
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {progress?.message || 'Launching multi-wave deep research…'}
+              </span>
+            </div>
+            {(syncedSources > 0 || syncedQueries > 0) && (
+              <span
+                data-testid="research-plan-live-count"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] shrink-0"
+              >
+                <Globe className="w-3 h-3 text-[var(--accent-text)]" />
+                <span>
+                  {syncedSources > 0
+                    ? `${syncedSources} scanned`
+                    : `${syncedQueries} ${syncedQueries === 1 ? 'query' : 'queries'}`}
+                </span>
+              </span>
+            )}
           </div>
-          {(progress?.scanned_count ?? progress?.source_count ?? 0) > 0 && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] shrink-0">
-              <Globe className="w-3 h-3 text-[var(--accent-text)]" />
-              <span>{progress?.scanned_count ?? progress?.source_count} scanned</span>
-            </span>
-          )}
-        </div>
-      )}
+        );
+      })()}
 
       {/* Steps List or Inline Editor */}
       <div className="px-4 py-3 space-y-2.5">
@@ -260,7 +275,7 @@ export const ResearchPlanCard: React.FC<ResearchPlanCardProps> = ({
       </div>
 
       {/* Footer: Depth Tier Switcher + Edit / Start Research actions */}
-      {!isRunning && (
+      {!isRunning && plan.status !== 'completed' && (
         <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-l1)] space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
           {/* Compact Tier Switcher */}

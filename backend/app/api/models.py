@@ -154,9 +154,19 @@ def _normalize_execution_status(raw: Any, *, key_status: Optional[str] = None, e
     return base
 
 
+_VIRTUAL_SLOT_IDS: frozenset[str] = frozenset({"auto", "fusion", "opus", "sonnet", "haiku"})
+
+
 def _is_virtual_routing_model(model_id: str) -> bool:
     low = str(model_id or "").strip().lower()
-    return low in ("auto", "fusion") or low.startswith("auto:") or low.startswith("fusion:")
+    if not low or "/" in low:
+        return False
+    return (
+        low in _VIRTUAL_SLOT_IDS
+        or low.startswith("auto:")
+        or low.startswith("fusion:")
+        or low.startswith("claude-")
+    )
 
 
 def _canonical_model_slug(model_id: str, platform: str = "") -> str:
@@ -175,6 +185,11 @@ def _canonical_model_slug(model_id: str, platform: str = "") -> str:
     if raw.endswith(":free"):
         raw = raw[:-5]
     return raw.strip()
+
+
+def _leaf_model_slug(model_id: str, platform: str = "") -> str:
+    canonical = _canonical_model_slug(model_id, platform)
+    return canonical.rsplit("/", 1)[-1].strip()
 
 
 def _resolve_platform_from_item(item: dict[str, Any], model_id: str) -> str:
@@ -260,16 +275,33 @@ async def list_models(
         if c_status == "cooldown" and k.get("cooldown_label") and plat not in platform_cooldown_label:
             platform_cooldown_label[plat] = str(k["cooldown_label"])
 
-    # Index admin models by qualified id and raw model_id so we can attach router_model_id (for Mute)
+    # Index admin models by qualified id, raw id, canonical slug, leaf slug, and display name
+    # so unqualified concrete /v1/models entries resolve to their true owning provider.
     admin_by_qualified: dict[str, dict[str, Any]] = {}
     admin_by_raw: dict[str, dict[str, Any]] = {}
+    admin_by_canonical: dict[str, dict[str, Any]] = {}
+    admin_by_leaf: dict[str, dict[str, Any]] = {}
+    admin_by_name: dict[str, dict[str, Any]] = {}
     for am in admin_models:
         a_plat = str(am.get("platform") or "").strip().lower()
+        if a_plat in ("gemini", "google-ai", "google_ai"):
+            a_plat = "google"
         a_mid = str(am.get("modelId") or am.get("model_id") or am.get("id") or "").strip()
         if a_plat and a_mid:
-            admin_by_qualified[f"{a_plat}/{a_mid}"] = am
-        if a_mid and a_mid not in admin_by_raw:
-            admin_by_raw[a_mid] = am
+            admin_by_qualified[f"{a_plat}/{a_mid}".lower()] = am
+        if a_mid:
+            low_mid = a_mid.lower()
+            if low_mid not in admin_by_raw:
+                admin_by_raw[low_mid] = am
+            c_slug = _canonical_model_slug(a_mid, a_plat)
+            if c_slug and c_slug not in admin_by_canonical:
+                admin_by_canonical[c_slug] = am
+            l_slug = _leaf_model_slug(a_mid, a_plat)
+            if l_slug and l_slug not in admin_by_leaf:
+                admin_by_leaf[l_slug] = am
+        a_name = str(am.get("displayName") or am.get("display_name") or "").strip().lower()
+        if a_name and a_name not in admin_by_name:
+            admin_by_name[a_name] = am
 
     seen = {"auto"}
     ordered: list[dict[str, Any]] = [dict(DEFAULT_AUTO_MODEL)]
@@ -287,14 +319,24 @@ async def list_models(
             continue
         seen.add(model_id)
 
-        plat = _resolve_platform_from_item(model, model_id)
+        is_virtual = _is_virtual_routing_model(model_id)
+        plat = "auto" if is_virtual else _resolve_platform_from_item(model, model_id)
         raw_mid = model_id.split("/", 1)[1] if "/" in model_id and model_id.lower().startswith(f"{plat}/") else model_id
         qualified_id = model_id if "/" in model_id else (f"{plat}/{model_id}" if plat != "auto" else model_id)
-        admin_match = admin_by_qualified.get(qualified_id) or admin_by_raw.get(raw_mid) or {}
-        if plat == "auto" and not _is_virtual_routing_model(model_id):
+        model_name_low = str(model.get("name") or "").strip().lower()
+        admin_match = (
+            admin_by_qualified.get(qualified_id.lower())
+            or admin_by_raw.get(raw_mid.lower())
+            or admin_by_canonical.get(_canonical_model_slug(model_id, plat))
+            or admin_by_leaf.get(_leaf_model_slug(model_id, plat))
+            or (admin_by_name.get(model_name_low) if model_name_low else None)
+            or {}
+        )
+        if plat == "auto" and not is_virtual:
             admin_plat = str(admin_match.get("platform") or "").strip().lower()
             if admin_plat and admin_plat not in ("auto", "freellmapi", "router"):
                 plat = "google" if admin_plat in ("gemini", "google-ai", "google_ai") else admin_plat
+                qualified_id = f"{plat}/{raw_mid}"
 
         router_model_id: Optional[int] = None
         if isinstance(admin_match.get("id"), int):
@@ -328,12 +370,24 @@ async def list_models(
             or raw_mid
         ).strip()
 
+        raw_owned = str(model.get("owned_by") or "").strip()
+        is_generic_raw_owner = (
+            not raw_owned
+            or raw_owned.lower()
+            in ("freellmapi", "model router", "router", "auto", "auto router", "opensolen auto router")
+        )
+        effective_owned = (
+            format_provider_label(plat)
+            if (is_generic_raw_owner and (bool(admin_match) or plat == "auto"))
+            else (raw_owned or format_provider_label(plat))
+        )
+
         source = str(model.get("source") or admin_match.get("source") or "router").strip() or "router"
         ordered.append(
             {
                 "id": model_id,
                 "name": display_name,
-                "owned_by": str(model.get("owned_by") or format_provider_label(plat)),
+                "owned_by": effective_owned,
                 "platform": plat,
                 "provider": plat,
                 "provider_label": format_provider_label(plat),
@@ -399,18 +453,31 @@ async def list_models(
             return True
         return False
 
-    real_provider_slugs: set[str] = {
-        _canonical_model_slug(str(m.get("id") or ""), str(m.get("platform") or ""))
-        for m in ordered
-        if not _is_virtual_routing_model(str(m.get("id") or ""))
-        and not _is_generic_alias(m)
-    }
+    # Restrict AUTO ROUTING strictly to true virtual routing targets: drop any
+    # unresolved concrete model that still has platform='auto' or generic router
+    # ownership (and deduplicate any generic alias already owned by a real provider).
+    real_provider_slugs: set[str] = set()
+    for m in ordered:
+        mid_str = str(m.get("id") or "")
+        if _is_virtual_routing_model(mid_str) or _is_generic_alias(m):
+            continue
+        plat_str = str(m.get("platform") or "")
+        real_provider_slugs.add(_canonical_model_slug(mid_str, plat_str))
+        real_provider_slugs.add(_leaf_model_slug(mid_str, plat_str))
     ordered = [
         m
         for m in ordered
         if _is_virtual_routing_model(str(m.get("id") or ""))
-        or not _is_generic_alias(m)
-        or _canonical_model_slug(str(m.get("id") or ""), "auto") not in real_provider_slugs
+        or (
+            str(m.get("platform") or "").strip().lower() != "auto"
+            and not (
+                _is_generic_alias(m)
+                and (
+                    _canonical_model_slug(str(m.get("id") or ""), "auto") in real_provider_slugs
+                    or _leaf_model_slug(str(m.get("id") or ""), "auto") in real_provider_slugs
+                )
+            )
+        )
     ]
 
     concrete_models = [m for m in ordered if not _is_virtual_routing_model(str(m.get("id") or ""))]

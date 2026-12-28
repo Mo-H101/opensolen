@@ -902,8 +902,8 @@ pub fn build_service_specs_with_tokens(
         ("REQUEST_BODY_LIMIT_MB".to_string(), "25".to_string()),
         ("PROXY_RATE_LIMIT_RPM".to_string(), "0".to_string()),
         ("ADMIN_RATE_LIMIT_RPM".to_string(), "0".to_string()),
-        ("FALLBACK_MAX_ATTEMPTS".to_string(), "12".to_string()),
-        ("FALLBACK_TIME_BUDGET_MS".to_string(), "30000".to_string()),
+        ("FALLBACK_MAX_ATTEMPTS".to_string(), "16".to_string()),
+        ("FALLBACK_TIME_BUDGET_MS".to_string(), "45000".to_string()),
         ("HEALTH_TRANSPORT_PARK_AFTER".to_string(), "6".to_string()),
         ("STREAM_KEEPALIVE_MS".to_string(), "0".to_string()),
     ];
@@ -2864,8 +2864,8 @@ mod tests {
         assert_eq!(env_map.get("REQUEST_BODY_LIMIT_MB"), Some(&"25"));
         assert_eq!(env_map.get("PROXY_RATE_LIMIT_RPM"), Some(&"0"));
         assert_eq!(env_map.get("ADMIN_RATE_LIMIT_RPM"), Some(&"0"));
-        assert_eq!(env_map.get("FALLBACK_MAX_ATTEMPTS"), Some(&"12"));
-        assert_eq!(env_map.get("FALLBACK_TIME_BUDGET_MS"), Some(&"30000"));
+        assert_eq!(env_map.get("FALLBACK_MAX_ATTEMPTS"), Some(&"16"));
+        assert_eq!(env_map.get("FALLBACK_TIME_BUDGET_MS"), Some(&"45000"));
         assert_eq!(env_map.get("HEALTH_TRANSPORT_PARK_AFTER"), Some(&"6"));
         assert_eq!(env_map.get("STREAM_KEEPALIVE_MS"), Some(&"0"));
 

@@ -276,6 +276,60 @@ async def suppress_memory_endpoint(conversation_id: str, body: SuppressMemoryReq
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+class BrowserHistoryEntryRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=4096)
+    title: str = Field(default="", max_length=300)
+    visited_at: str = Field(default="", max_length=64)
+    source: Literal["user", "agent"] = "user"
+
+
+class UpdateBrowserStateRequest(BaseModel):
+    current_url: Optional[str] = Field(default=None, max_length=4096)
+    current_title: Optional[str] = Field(default=None, max_length=300)
+    history: Optional[list[BrowserHistoryEntryRequest]] = None
+    history_index: Optional[int] = None
+    is_open: Optional[bool] = None
+
+
+@router.get("/{conversation_id}/browser-state")
+async def get_conversation_browser_state_endpoint(conversation_id: str):
+    """Return persisted Live Browser URL, title, navigation history, and open state for a conversation."""
+    from app.services.chat.browser_state_store import get_conversation_browser_state
+
+    if get_conversation(conversation_id) is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return await asyncio.to_thread(get_conversation_browser_state, conversation_id)
+
+
+@router.put("/{conversation_id}/browser-state")
+async def put_conversation_browser_state_endpoint(
+    conversation_id: str,
+    body: UpdateBrowserStateRequest,
+):
+    """Persist Live Browser URL, title, navigation history (max 50), and open state for a conversation."""
+    from app.services.chat.browser_state_store import save_conversation_browser_state
+
+    if get_conversation(conversation_id) is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    history_payload = (
+        [entry.model_dump() for entry in body.history]
+        if body.history is not None
+        else None
+    )
+    try:
+        return await asyncio.to_thread(
+            save_conversation_browser_state,
+            conversation_id,
+            current_url=body.current_url,
+            current_title=body.current_title,
+            history=history_payload,
+            history_index=body.history_index,
+            is_open=body.is_open,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.delete("/{conversation_id}")
 async def delete_conversation_endpoint(
     conversation_id: str,

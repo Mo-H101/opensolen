@@ -23,7 +23,7 @@ class BrandConfig:
     default_palette: str
     alternate_palette: str
     license: str
-    version: str = "2.1.0"
+    version: str = "2.1.1"
     executable: str = "OpenSolen.exe"
 
 

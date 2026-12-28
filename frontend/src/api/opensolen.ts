@@ -2827,6 +2827,23 @@ export async function importEnvToVault(envPath?: string): Promise<Record<string,
 
 export type BrowserControlMode = 'agent' | 'user';
 
+export interface BrowserHistoryEntry {
+  url: string;
+  title: string;
+  visited_at: string;
+  source: 'user' | 'agent';
+}
+
+export interface ConversationBrowserState {
+  conversation_id: string;
+  current_url: string;
+  current_title: string;
+  history: BrowserHistoryEntry[];
+  history_index: number;
+  is_open: boolean;
+  updated_at: string;
+}
+
 export interface BrowserLiveState {
   conversation_id: string;
   active: boolean;
@@ -2842,6 +2859,9 @@ export interface BrowserLiveState {
   has_frame?: boolean;
   status_text: string;
   updated_at: string;
+  history?: BrowserHistoryEntry[];
+  history_index?: number;
+  is_open?: boolean;
 }
 
 export interface BrowserInputPayload {
@@ -2856,6 +2876,38 @@ export interface BrowserInputPayload {
   delta_x?: number;
   delta_y?: number;
   standalone?: boolean;
+}
+
+export async function fetchConversationBrowserState(
+  conversationId: string,
+  signal?: AbortSignal
+): Promise<ConversationBrowserState> {
+  const res = await apiFetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/browser-state`,
+    { signal }
+  );
+  return parseJsonResponse<ConversationBrowserState>(res);
+}
+
+export async function saveConversationBrowserState(
+  conversationId: string,
+  payload: {
+    current_url?: string;
+    current_title?: string;
+    history?: BrowserHistoryEntry[];
+    history_index?: number;
+    is_open?: boolean;
+  }
+): Promise<ConversationBrowserState> {
+  const res = await apiFetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/browser-state`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+  return parseJsonResponse<ConversationBrowserState>(res);
 }
 
 export async function fetchBrowserState(

@@ -209,6 +209,15 @@ ALLOWED_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
         "started_at",
         "finished_at",
     ),
+    "conversation_browser_state": (
+        "conversation_id",
+        "current_url",
+        "current_title",
+        "history_json",
+        "history_index",
+        "is_open",
+        "updated_at",
+    ),
 }
 
 ALLOWED_TABLES_ORDER: tuple[str, ...] = tuple(ALLOWED_TABLE_COLUMNS.keys())

@@ -631,6 +631,7 @@ async def chat_stream_endpoint(
 
             applied_memories: list[dict[str, Any]] = []
             personal_memory_context = ""
+            active_browser_context = ""
             if not is_incognito:
                 try:
                     from app.services.personal_intelligence import (
@@ -663,6 +664,34 @@ async def chat_stream_endpoint(
                 except Exception:
                     logger.debug("Personal intelligence retrieval skipped due to error.", exc_info=True)
 
+            if not body.deep_research:
+                try:
+                    from app.services.personal_intelligence import is_trivial_smalltalk
+                    from app.services.chat.browser_state_store import (
+                        get_conversation_browser_state,
+                        is_valid_browser_url,
+                    )
+
+                    if effective_message_text.strip() and not is_trivial_smalltalk(effective_message_text):
+                        saved_browser = await asyncio.to_thread(
+                            get_conversation_browser_state, conv_id
+                        )
+                        active_url = ""
+                        active_title = ""
+                        if body.browser_open and body.browser_url and is_valid_browser_url(body.browser_url):
+                            active_url = str(body.browser_url).strip()
+                            if saved_browser.get("current_url") == active_url:
+                                active_title = str(saved_browser.get("current_title") or "").strip()
+                        elif saved_browser.get("current_url") and is_valid_browser_url(saved_browser["current_url"]):
+                            active_url = str(saved_browser["current_url"]).strip()
+                            active_title = str(saved_browser.get("current_title") or "").strip()
+                        if active_url:
+                            active_browser_context = (
+                                f"{active_title} ({active_url})" if active_title else active_url
+                            )
+                except Exception:
+                    logger.debug("Saved browser state lookup skipped.", exc_info=True)
+
             prompt = build_messages(
                 messages=prior_history,
                 message=current_message_payload,
@@ -675,6 +704,7 @@ async def chat_stream_endpoint(
                 history_multimodal_map=history_multimodal_map,
                 web_search_context=web_search_context,
                 personal_memory_context=personal_memory_context,
+                active_browser_context=active_browser_context,
             )
 
             if body.deep_research and body.deep_research_plan_only:

@@ -154,10 +154,33 @@ def _normalize_execution_status(raw: Any, *, key_status: Optional[str] = None, e
     return base
 
 
+def _is_virtual_routing_model(model_id: str) -> bool:
+    low = str(model_id or "").strip().lower()
+    return low in ("auto", "fusion") or low.startswith("auto:") or low.startswith("fusion:")
+
+
+def _canonical_model_slug(model_id: str, platform: str = "") -> str:
+    raw = str(model_id or "").strip().lower()
+    plat = str(platform or "").strip().lower()
+    if plat and plat != "auto":
+        for sep in (":", "/"):
+            prefix = f"{plat}{sep}"
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):]
+                break
+    elif ":" in raw:
+        head, tail = raw.split(":", 1)
+        if head and "/" not in head and head not in ("http", "https"):
+            raw = tail
+    if raw.endswith(":free"):
+        raw = raw[:-5]
+    return raw.strip()
+
+
 def _resolve_platform_from_item(item: dict[str, Any], model_id: str) -> str:
     for key in ("platform", "provider", "owned_by"):
         val = str(item.get(key) or "").strip().lower()
-        if val and val not in ("freellmapi", "model router", "router"):
+        if val and val not in ("freellmapi", "model router", "router", "auto router", "opensolen auto router"):
             return "google" if val in ("gemini", "google-ai", "google_ai") else val
     extracted = extract_model_platform(model_id)
     if extracted:
@@ -268,6 +291,10 @@ async def list_models(
         raw_mid = model_id.split("/", 1)[1] if "/" in model_id and model_id.lower().startswith(f"{plat}/") else model_id
         qualified_id = model_id if "/" in model_id else (f"{plat}/{model_id}" if plat != "auto" else model_id)
         admin_match = admin_by_qualified.get(qualified_id) or admin_by_raw.get(raw_mid) or {}
+        if plat == "auto" and not _is_virtual_routing_model(model_id):
+            admin_plat = str(admin_match.get("platform") or "").strip().lower()
+            if admin_plat and admin_plat not in ("auto", "freellmapi", "router"):
+                plat = "google" if admin_plat in ("gemini", "google-ai", "google_ai") else admin_plat
 
         router_model_id: Optional[int] = None
         if isinstance(admin_match.get("id"), int):
@@ -355,7 +382,38 @@ async def list_models(
             }
         )
 
-    concrete_models = [m for m in ordered if m.get("id") != "auto"]
+    # Deduplicate generic unqualified catalog aliases (platform='auto' or generic
+    # router-owned unqualified IDs like 'openai/gpt-oss-120b' without a provider prefix)
+    # whenever a real provider-qualified entry already owns that canonical model slug.
+    _GENERIC_OWNERS = {"", "auto", "freellmapi", "model router", "router", "auto router", "opensolen auto router"}
+
+    def _is_generic_alias(entry: dict[str, Any]) -> bool:
+        mid = str(entry.get("id") or "").strip()
+        if _is_virtual_routing_model(mid):
+            return False
+        plat_val = str(entry.get("platform") or "auto").strip().lower()
+        if plat_val == "auto":
+            return True
+        owned_val = str(entry.get("owned_by") or "").strip().lower()
+        if owned_val in _GENERIC_OWNERS and ":" not in mid:
+            return True
+        return False
+
+    real_provider_slugs: set[str] = {
+        _canonical_model_slug(str(m.get("id") or ""), str(m.get("platform") or ""))
+        for m in ordered
+        if not _is_virtual_routing_model(str(m.get("id") or ""))
+        and not _is_generic_alias(m)
+    }
+    ordered = [
+        m
+        for m in ordered
+        if _is_virtual_routing_model(str(m.get("id") or ""))
+        or not _is_generic_alias(m)
+        or _canonical_model_slug(str(m.get("id") or ""), "auto") not in real_provider_slugs
+    ]
+
+    concrete_models = [m for m in ordered if not _is_virtual_routing_model(str(m.get("id") or ""))]
     ready_count = sum(1 for m in concrete_models if m.get("execution_status") == "ready")
     cooling_count = int(keys_health.get("cooldown_count") or 0) or sum(
         1 for m in concrete_models if m.get("execution_status") == "cooldown"

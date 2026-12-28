@@ -193,6 +193,7 @@ def build_messages(
     history_multimodal_map: Optional[dict[int, str | list[dict[str, Any]]]] = None,
     web_search_context: str = "",
     personal_memory_context: str = "",
+    active_browser_context: str = "",
 ) -> list[dict[str, Any]]:
     """
     Build the final OpenAI-compatible message list sent to FreeLLMAPI.
@@ -282,6 +283,18 @@ def build_messages(
             {
                 "role": "system",
                 "content": cleaned_web,
+            }
+        )
+
+    cleaned_browser = (active_browser_context or "").strip()
+    if cleaned_browser:
+        prompt.append(
+            {
+                "role": "system",
+                "content": (
+                    f"<live_browser_context>Active Live Browser tab: {cleaned_browser} "
+                    "(Passive reference context only — do not navigate or interact with the browser unless the user asks.)</live_browser_context>"
+                ),
             }
         )
 

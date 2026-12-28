@@ -263,15 +263,28 @@ def needs_auto_web_search(
     return False
 
 
+_INJECTED_CONTEXT_BLOCK_RE = re.compile(
+    r"<(?:user_memory_context|live_browser_context)[^>]*>[\s\S]*?</(?:user_memory_context|live_browser_context)>",
+    re.IGNORECASE,
+)
+
+
+def _strip_injected_context_blocks(text: str) -> str:
+    if not text:
+        return ""
+    return _INJECTED_CONTEXT_BLOCK_RE.sub("", text).strip()
+
+
 def _extract_text(content: Any) -> str:
     if isinstance(content, str):
-        return content
+        return _strip_injected_context_blocks(content)
     if isinstance(content, list):
-        return " ".join(
+        joined = " ".join(
             str(part.get("text") or "")
             for part in content
             if isinstance(part, dict) and part.get("type") == "text"
         )
+        return _strip_injected_context_blocks(joined)
     return ""
 
 
@@ -374,10 +387,12 @@ def needs_live_browser(message: str, browser_open: bool = False) -> bool:
     "Who won the game?", "Summarize React 19"), local file intents, or explicit
     negative Playwright hints.
     """
-    text = (message or "").strip()
+    from app.services.personal_intelligence import is_trivial_smalltalk
+
+    text = _strip_injected_context_blocks(message or "")
     if not text or len(text) < 3:
         return False
-    if _CASUAL_GREETING_RE.match(text):
+    if _CASUAL_GREETING_RE.match(text) or is_trivial_smalltalk(text):
         return False
     if _NEGATIVE_PLAYWRIGHT_RE.search(text):
         return False
@@ -450,9 +465,18 @@ def detect_smart_tool_groups(
             if txt:
                 recent_user_texts.append(txt)
 
+    from app.services.personal_intelligence import is_trivial_smalltalk
+
     latest_text = recent_user_texts[-1] if recent_user_texts else ""
-    if not latest_text or _CASUAL_GREETING_RE.match(latest_text):
-        return groups
+    if not latest_text or _CASUAL_GREETING_RE.match(latest_text) or is_trivial_smalltalk(latest_text):
+        return {
+            "filesystem": False,
+            "playwright": False,
+            "terminal": False,
+            "memory": False,
+            "web_search": False,
+            "any_mcp": False,
+        }
 
     # Check latest user prompt (and up to 2 recent turns for multi-turn continuity)
     window_text = "\n".join(recent_user_texts[-2:])

@@ -150,8 +150,36 @@ function readStoredBool(key: string, fallback: boolean): boolean {
   return fallback;
 }
 
+function isVirtualRoutingModel(model: ModelItem): boolean {
+  const id = (model.id || '').trim().toLowerCase();
+  return id === 'auto' || id === 'fusion' || id.startsWith('auto:') || id.startsWith('fusion:');
+}
+
+function getCanonicalModelSlug(model: ModelItem): string {
+  let raw = (model.id || '').trim().toLowerCase();
+  const plat = (model.platform || model.provider || '').trim().toLowerCase();
+  if (plat && plat !== 'auto') {
+    if (raw.startsWith(`${plat}:`)) raw = raw.slice(plat.length + 1);
+    else if (raw.startsWith(`${plat}/`)) raw = raw.slice(plat.length + 1);
+  } else if (raw.includes(':')) {
+    const [head, rest] = raw.split(':', 2);
+    if (head && !head.includes('/') && head !== 'http' && head !== 'https') {
+      raw = rest;
+    }
+  }
+  if (raw.endsWith(':free')) raw = raw.slice(0, -5);
+  return raw.trim();
+}
+
+function formatCooldownPill(label?: string | null): string {
+  const raw = (label || '').trim();
+  if (!raw) return 'Cooldown';
+  if (/^cooldown/i.test(raw)) return raw;
+  return `Cooldown · ${raw}`;
+}
+
 function getModelGroupLabel(model: ModelItem): string {
-  if (model.id === 'auto') return 'Auto Routing';
+  if (isVirtualRoutingModel(model)) return 'Auto Routing';
   if (isLmStudioModel(model)) return 'LOCAL — LM STUDIO';
   if (isLocalOllamaModel(model)) return 'LOCAL — OLLAMA';
   return formatProviderLabel(model.owned_by, model);
@@ -278,12 +306,33 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       activeConversation.messages.length > 0
   );
 
+  const deduplicatedModels = useMemo(() => {
+    const ownedSlugs = new Set<string>();
+    for (const m of models) {
+      if (isVirtualRoutingModel(m)) continue;
+      const plat = (m.platform || m.provider || '').trim().toLowerCase();
+      const label = formatProviderLabel(m.owned_by, m);
+      if (plat && plat !== 'auto' && label !== 'Auto Router' && label !== 'Model Router') {
+        ownedSlugs.add(getCanonicalModelSlug(m));
+      }
+    }
+    return models.filter((m) => {
+      if (isVirtualRoutingModel(m)) return true;
+      const plat = (m.platform || m.provider || '').trim().toLowerCase();
+      const label = formatProviderLabel(m.owned_by, m);
+      if (plat === 'auto' || label === 'Auto Router' || label === 'Model Router') {
+        return !ownedSlugs.has(getCanonicalModelSlug(m));
+      }
+      return true;
+    });
+  }, [models]);
+
   const filteredModels = useMemo(() => {
     const q = modelSearchQuery.trim().toLowerCase();
-    return models.filter((m) => {
+    return deduplicatedModels.filter((m) => {
       if (mutedIds.has(m.id)) return false;
       const status = m.execution_status || 'ready';
-      if (m.id !== 'auto') {
+      if (!isVirtualRoutingModel(m)) {
         if (readyOnly && status !== 'ready') return false;
         if (hideInvalid && (status === 'invalid' || status === 'needs_key')) return false;
       }
@@ -301,7 +350,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         (m.id === 'auto' && 'auto model router'.includes(q))
       );
     });
-  }, [models, modelSearchQuery, readyOnly, hideInvalid, mutedIds]);
+  }, [deduplicatedModels, modelSearchQuery, readyOnly, hideInvalid, mutedIds]);
 
   const groupedModels = useMemo<ModelGroup[]>(() => {
     const groups = new Map<string, ModelItem[]>();
@@ -368,8 +417,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           </PopoverTrigger>
 
           <PopoverPortal>
-            <PopoverPositioner align="start" side="bottom">
-              <PopoverPopup className="w-80 sm:w-96 p-0 overflow-hidden">
+            <PopoverPositioner align="start" side="bottom" collisionPadding={16}>
+              <PopoverPopup className="w-[min(24rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] p-0 overflow-hidden">
                 <ComboboxRoot
                   open
                   inline
@@ -461,7 +510,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                         <ComboboxGroup key={group.provider}>
                           <ComboboxGroupLabel>{group.provider}</ComboboxGroupLabel>
                           {group.items.map((model) => {
-                            const isAuto = model.id === 'auto';
+                            const isAuto = isVirtualRoutingModel(model);
                             const status = model.execution_status || 'ready';
                             const providerBadge = formatProviderLabel(model.owned_by, model);
                             const canMuteInvalid =
@@ -490,23 +539,48 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                                         {providerBadge === 'Model Router' ? 'Auto Router' : providerBadge}
                                       </span>
                                       {model.loaded && (
-                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">
                                           Loaded
                                         </span>
                                       )}
-                                      {status === 'cooldown' && (
-                                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--warning)]">
-                                          {model.cooldown_label || 'Cooldown'}
+                                      {!isAuto && status === 'ready' && (
+                                        <span
+                                          data-testid={`model-status-pill-${model.id}`}
+                                          className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30"
+                                        >
+                                          Ready
                                         </span>
                                       )}
-                                      {status === 'paused' && (
-                                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-muted)]">
+                                      {!isAuto && status === 'cooldown' && (
+                                        <span
+                                          data-testid={`model-status-pill-${model.id}`}
+                                          className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--warning)]/30 bg-[var(--warning)]/10 text-[var(--warning)]"
+                                        >
+                                          {formatCooldownPill(model.cooldown_label)}
+                                        </span>
+                                      )}
+                                      {!isAuto && status === 'paused' && (
+                                        <span
+                                          data-testid={`model-status-pill-${model.id}`}
+                                          className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-muted)]"
+                                        >
                                           Paused
                                         </span>
                                       )}
-                                      {status === 'invalid' && (
-                                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--danger)]">
+                                      {!isAuto && status === 'invalid' && (
+                                        <span
+                                          data-testid={`model-status-pill-${model.id}`}
+                                          className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--danger)]/30 bg-[var(--danger)]/10 text-[var(--danger)]"
+                                        >
                                           Invalid
+                                        </span>
+                                      )}
+                                      {!isAuto && status === 'needs_key' && (
+                                        <span
+                                          data-testid={`model-status-pill-${model.id}`}
+                                          className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)]"
+                                        >
+                                          Needs Key
                                         </span>
                                       )}
                                       {canMuteInvalid && (
@@ -528,7 +602,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                                   </div>
                                   <p className="text-xs mt-0.5 leading-snug truncate text-[var(--text-secondary)]">
                                     {isAuto
-                                      ? 'Mode-aware routing across Model Router providers'
+                                      ? 'Mode-aware routing across configured providers'
                                       : `Provider: ${providerBadge}`}
                                   </p>
                                 </div>

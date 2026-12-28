@@ -7,7 +7,7 @@ use serde::Deserialize;
 const RAW_BRAND_JSON: &str = include_str!("../../../brand.json");
 
 fn default_version() -> String {
-    "2.1.0".to_string()
+    "2.1.1".to_string()
 }
 
 fn default_executable() -> String {

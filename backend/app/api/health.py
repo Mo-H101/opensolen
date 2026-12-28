@@ -53,3 +53,13 @@ async def health_check(challenge: str | None = Query(default=None)):
             headers[get_brand().health_proof_header] = proof
 
     return JSONResponse(content=payload, headers=headers)
+
+
+@router.get("/health/loopback-preflight")
+async def loopback_bbr2_preflight_endpoint():
+    """Run a 128 KB loopback POST check to detect Windows 11 BBR2 loopback stalls (#2663)."""
+    from app.services.llm.freellmapi_client import run_loopback_bbr2_preflight
+
+    result = await run_loopback_bbr2_preflight()
+    status_code = 200 if result.get("ok") else 503
+    return JSONResponse(content=result, status_code=status_code)

@@ -52,7 +52,9 @@ def _build_memory_protocol(notebook: Optional[dict[str, Any]] = None) -> str:
 
 
 def _read_image_as_data_url_sync(stored_path: str, mime_type: str) -> Optional[str]:
-    """Read image bytes from disk and encode as a base64 data URL (skips missing/swept blobs)."""
+    """Read image bytes from disk, normalize oversized images via Pillow, and encode as base64 data URL."""
+    from app.services.files.image_normalize import normalize_image_bytes
+
     path = Path(stored_path)
     try:
         if not path.is_file():
@@ -69,8 +71,9 @@ def _read_image_as_data_url_sync(stored_path: str, mime_type: str) -> Optional[s
             exc,
         )
         return None
-    encoded = base64.b64encode(raw).decode("ascii")
-    return f"data:{mime_type};base64,{encoded}"
+    normalized_bytes, effective_mime = normalize_image_bytes(raw, mime_type)
+    encoded = base64.b64encode(normalized_bytes).decode("ascii")
+    return f"data:{effective_mime};base64,{encoded}"
 
 
 def format_multimodal_content_sync(

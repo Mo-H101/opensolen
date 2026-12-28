@@ -27,6 +27,7 @@ dependencies = [
     "numpy>=1.26.0",
     "argon2-cffi>=23.1.0",
     "cryptography>=44.0.0",
+    "Pillow>=10.0.0",
 ]
 
 [project.optional-dependencies]

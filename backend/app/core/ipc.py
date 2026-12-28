@@ -52,6 +52,9 @@ class EphemeralIPCState:
         self._lock = threading.Lock()
         self._ipc_token: str | None = None
         self._router_token: str | None = None
+        self._router_admin_email: str | None = None
+        self._router_admin_password: str | None = None
+        self._router_base_url: str | None = None
         self._bound_port: int | None = None
         self._bound_host: str | None = None
         self._desktop_cookie_key: bytes = secrets.token_bytes(32)
@@ -61,6 +64,9 @@ class EphemeralIPCState:
         *,
         ipc_token: str | None = None,
         router_token: str | None = None,
+        router_admin_email: str | None = None,
+        router_admin_password: str | None = None,
+        router_base_url: str | None = None,
         bound_port: int | None = None,
         bound_host: str | None = None,
     ) -> None:
@@ -70,6 +76,15 @@ class EphemeralIPCState:
             self._ipc_token = ipc_token.strip() if isinstance(ipc_token, str) and ipc_token.strip() else None
             self._router_token = (
                 router_token.strip() if isinstance(router_token, str) and router_token.strip() else None
+            )
+            self._router_admin_email = (
+                router_admin_email.strip() if isinstance(router_admin_email, str) and router_admin_email.strip() else None
+            )
+            self._router_admin_password = (
+                router_admin_password.strip() if isinstance(router_admin_password, str) and router_admin_password.strip() else None
+            )
+            self._router_base_url = (
+                router_base_url.strip() if isinstance(router_base_url, str) and router_base_url.strip() else None
             )
             if bound_port is not None:
                 self._bound_port = int(bound_port)
@@ -81,6 +96,8 @@ class EphemeralIPCState:
                 secret_redactor.register(self._ipc_token)
             if self._router_token:
                 secret_redactor.register(self._router_token)
+            if self._router_admin_password:
+                secret_redactor.register(self._router_admin_password)
 
     def set_bound_port(self, port: int | None) -> None:
         with self._lock:
@@ -107,6 +124,14 @@ class EphemeralIPCState:
     def get_router_token(self) -> str | None:
         with self._lock:
             return self._router_token
+
+    def get_router_admin_credentials(self) -> tuple[str | None, str | None]:
+        with self._lock:
+            return self._router_admin_email, self._router_admin_password
+
+    def get_router_base_url(self) -> str | None:
+        with self._lock:
+            return self._router_base_url
 
     def verify_ipc_token(self, candidate: str | None) -> bool:
         if not candidate:
@@ -200,6 +225,9 @@ class EphemeralIPCState:
         with self._lock:
             self._ipc_token = None
             self._router_token = None
+            self._router_admin_email = None
+            self._router_admin_password = None
+            self._router_base_url = None
             self._bound_port = None
             self._desktop_cookie_key = secrets.token_bytes(32)
 
@@ -227,16 +255,44 @@ def ingest_ipc_from_stdin(stream: TextIO | None = None) -> dict[str, Any]:
 
     ipc_token = data.get("ipc_token")
     router_token = data.get("router_token")
+    router_admin_email = data.get("router_admin_email")
+    router_admin_password = data.get("router_admin_password")
+    router_base_url = data.get("router_base_url")
     if not isinstance(ipc_token, str) or not ipc_token.strip():
         raise ValueError("IPC stdin payload missing non-empty 'ipc_token'.")
     if router_token is not None and not isinstance(router_token, str):
         raise ValueError("IPC stdin payload 'router_token' must be a string when provided.")
+    if router_admin_email is not None and not isinstance(router_admin_email, str):
+        raise ValueError("IPC stdin payload 'router_admin_email' must be a string when provided.")
+    if router_admin_password is not None and not isinstance(router_admin_password, str):
+        raise ValueError("IPC stdin payload 'router_admin_password' must be a string when provided.")
+    if router_base_url is not None and not isinstance(router_base_url, str):
+        raise ValueError("IPC stdin payload 'router_base_url' must be a string when provided.")
 
-    ipc_state.configure(ipc_token=ipc_token, router_token=router_token)
-    return {
+    ipc_state.configure(
+        ipc_token=ipc_token,
+        router_token=router_token,
+        router_admin_email=router_admin_email,
+        router_admin_password=router_admin_password,
+        router_base_url=router_base_url,
+    )
+    if router_base_url and router_base_url.strip() and not os.environ.get("FREELLMAPI_BASE_URL"):
+        os.environ["FREELLMAPI_BASE_URL"] = router_base_url.strip()
+        try:
+            from app.core.config import settings
+
+            settings.freellmapi_base_url = router_base_url.strip()
+        except Exception:
+            pass
+    result: dict[str, bool] = {
         "ipc_active": True,
         "router_token_present": bool(router_token and router_token.strip()),
     }
+    if router_admin_password is not None:
+        result["router_admin_present"] = bool(router_admin_password.strip())
+    if router_base_url is not None:
+        result["router_base_url_present"] = bool(router_base_url.strip())
+    return result
 
 
 def is_loopback_bind_host(host: str) -> bool:

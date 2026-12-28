@@ -81,6 +81,14 @@ _GROQ_PREFERRED_ORDER: tuple[str, ...] = (
 )
 
 MAX_FALLBACK_CANDIDATES = 6
+MIN_ROUTER_READ_HEADER_TIMEOUT_SECONDS = 60.0
+LOOPBACK_BBR2_PREFLIGHT_BYTES = 131_072  # 128 KiB (> 64 KiB Windows 11 BBR2 hang threshold #2663)
+LOOPBACK_BBR2_DIAGNOSTIC_HINT = (
+    "Windows 11 BBR2 loopback hang suspected (#2663): a 128 KB local loopback POST timed out. "
+    "Run `netsh int tcp show supplemental` in an elevated PowerShell; if CongestionProvider is "
+    "`bbr2`, switch back to CUBIC (`netsh int tcp set supplemental template=internet "
+    "congestionprovider=cubic` and `template=datacenter congestionprovider=cubic`)."
+)
 
 
 def extract_model_platform(model_id: str) -> Optional[str]:
@@ -182,7 +190,7 @@ class FreeLLMAPIClient:
         self._catalog_ttl_seconds: float = 300.0
         self._discovered_router_key: str = ""
         self._discovered_router_key_db_path: str = ""
-        self._first_token_timeout_seconds: float = 20.0
+        self._first_token_timeout_seconds: float = MIN_ROUTER_READ_HEADER_TIMEOUT_SECONDS
         self._rate_pressure_until: float = 0.0
 
     def mark_rate_pressure(self, seconds: float = 30.0) -> None:
@@ -242,10 +250,14 @@ class FreeLLMAPIClient:
             and (self._client_loop is not current_loop or self._client_loop.is_closed())
         )
         if self._client is None or self._client.is_closed or loop_changed:
+            effective_read_timeout = max(
+                MIN_ROUTER_READ_HEADER_TIMEOUT_SECONDS,
+                float(settings.request_timeout),
+            )
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(
                     connect=10.0,
-                    read=settings.request_timeout,
+                    read=effective_read_timeout,
                     write=30.0,
                     pool=10.0,
                 ),
@@ -640,11 +652,14 @@ class FreeLLMAPIClient:
             local_routed_via = None
             is_direct_local = False
 
-        first_byte_timeout = max(5.0, float(self._first_token_timeout_seconds))
+        # Keep local router read-header timeout >= 60s (> FALLBACK_TIME_BUDGET_MS=30s) so
+        # STREAM_KEEPALIVE_MS=0 preserves X-Routed-Via / X-Fallback-* headers without timing out.
+        min_read = 30.0 if is_direct_local else MIN_ROUTER_READ_HEADER_TIMEOUT_SECONDS
+        first_byte_timeout = max(min_read, float(self._first_token_timeout_seconds))
         stream_timeout = httpx.Timeout(
             connect=10.0,
-            read=min(float(settings.request_timeout), max(30.0, first_byte_timeout * 2.0)),
-            write=20.0,
+            read=max(min_read, float(settings.request_timeout), first_byte_timeout),
+            write=30.0,
             pool=10.0,
         )
 
@@ -695,8 +710,17 @@ class FreeLLMAPIClient:
                             )
                     else:
                         routed_via = response.headers.get("x-routed-via") or local_routed_via
-                        if routed_via:
-                            yield {"type": "meta", "routed_via": routed_via.strip()}
+                        fallback_attempts = response.headers.get("x-fallback-attempts")
+                        fallback_trail = response.headers.get("x-fallback-trail")
+                        if routed_via or fallback_attempts or fallback_trail:
+                            meta_evt: dict[str, Any] = {"type": "meta"}
+                            if routed_via:
+                                meta_evt["routed_via"] = routed_via.strip()
+                            if fallback_attempts:
+                                meta_evt["fallback_attempts"] = fallback_attempts.strip()
+                            if fallback_trail:
+                                meta_evt["fallback_trail"] = fallback_trail.strip()
+                            yield meta_evt
 
                         lines_iter = response.aiter_lines().__aiter__()
                         received_first_event = False
@@ -754,9 +778,14 @@ class FreeLLMAPIClient:
                             choices = chunk.get("choices")
                             if not choices or not isinstance(choices, list):
                                 continue
+                            first_choice = choices[0]
+                            if not isinstance(first_choice, dict):
+                                continue
 
-                            delta = choices[0].get("delta") or {}
-                            finish_reason = choices[0].get("finish_reason") or None
+                            delta = first_choice.get("delta") or {}
+                            if not isinstance(delta, dict):
+                                delta = {}
+                            finish_reason = first_choice.get("finish_reason") or None
                             content = delta.get("content") or ""
                             reasoning = (
                                 delta.get("reasoning_content")
@@ -785,6 +814,114 @@ class FreeLLMAPIClient:
             raise FreeLLMAPITimeout("Model Router stream timed out.") from exc
         except httpx.HTTPError as exc:
             raise FreeLLMAPIHTTPError(0, str(exc)) from exc
+
+
+async def run_loopback_bbr2_preflight(
+    *,
+    target_url: Optional[str] = None,
+    payload_bytes: int = LOOPBACK_BBR2_PREFLIGHT_BYTES,
+    timeout_seconds: float = 5.0,
+) -> dict[str, Any]:
+    """
+    Execute a lightweight 128 KB loopback POST round-trip to detect Windows 11 BBR2
+    loopback hangs (#2663) where POST bodies > 64 KB stall indefinitely.
+    When `target_url` is omitted, spins up an ephemeral loopback receiver on 127.0.0.1:0
+    so the diagnostic works even before the router is running.
+    """
+    size = max(65_536, int(payload_bytes))
+    body = b"x" * size
+    started = time.monotonic()
+
+    if target_url:
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=2.0, read=timeout_seconds, write=timeout_seconds, pool=2.0)
+            ) as probe_client:
+                resp = await probe_client.post(
+                    target_url,
+                    content=body,
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+            elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+            return {
+                "ok": True,
+                "bbr2_suspected": False,
+                "payload_bytes": size,
+                "elapsed_ms": elapsed_ms,
+                "status_code": resp.status_code,
+                "diagnostic_hint": None,
+            }
+        except (httpx.TimeoutException, asyncio.TimeoutError):
+            elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+            return {
+                "ok": False,
+                "bbr2_suspected": True,
+                "payload_bytes": size,
+                "elapsed_ms": elapsed_ms,
+                "status_code": None,
+                "diagnostic_hint": LOOPBACK_BBR2_DIAGNOSTIC_HINT,
+            }
+        except Exception as exc:
+            elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+            return {
+                "ok": False,
+                "bbr2_suspected": False,
+                "payload_bytes": size,
+                "elapsed_ms": elapsed_ms,
+                "status_code": None,
+                "diagnostic_hint": str(exc),
+            }
+
+    async def _handle_echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            header_blob = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout_seconds)
+            content_len = 0
+            for line in header_blob.decode("latin1", errors="ignore").split("\r\n"):
+                if line.lower().startswith("content-length:"):
+                    try:
+                        content_len = int(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        content_len = 0
+            received = 0
+            while received < content_len:
+                chunk = await asyncio.wait_for(
+                    reader.read(min(65_536, content_len - received)),
+                    timeout=timeout_seconds,
+                )
+                if not chunk:
+                    break
+                received += len(chunk)
+            resp_body = json.dumps({"received": received}).encode("utf-8")
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(resp_body)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + resp_body
+            )
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    server = await asyncio.start_server(_handle_echo, host="127.0.0.1", port=0)
+    try:
+        sock = server.sockets[0]
+        ephemeral_port = int(sock.getsockname()[1])
+        probe_url = f"http://127.0.0.1:{ephemeral_port}/preflight"
+        return await run_loopback_bbr2_preflight(
+            target_url=probe_url,
+            payload_bytes=size,
+            timeout_seconds=timeout_seconds,
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
 
 
 freellmapi_client = FreeLLMAPIClient()

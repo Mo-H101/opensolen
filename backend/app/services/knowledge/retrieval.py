@@ -69,12 +69,37 @@ def retrieve(
                 used_chars += txt_len
             return budgeted
 
+    if not normalized_source_ids:
+        from app.services.personal_intelligence import is_trivial_smalltalk
+
+        if is_trivial_smalltalk(cleaned_query):
+            return []
+
     effective_limit = int(limit if limit is not None else settings.rag_top_k)
     effective_max_dist = float(
         max_distance if max_distance is not None else settings.rag_max_distance
     )
 
     try:
+        from app.services.knowledge import sentence_transformer as _st_mod
+
+        if embed_texts is _st_mod.embed_texts and not _st_mod.is_model_loaded():
+            _st_mod.warm_model_in_background()
+            if normalized_source_ids:
+                from app.services.knowledge.ingestion import get_staged_chunks_for_source
+
+                fallback_chunks: list[dict[str, Any]] = []
+                used_chars = 0
+                for sid in normalized_source_ids:
+                    for c in get_staged_chunks_for_source(sid):
+                        txt_len = len(c.get("text") or "")
+                        if fallback_chunks and used_chars + txt_len > DIRECT_CONTEXT_CHAR_BUDGET:
+                            break
+                        fallback_chunks.append(c)
+                        used_chars += txt_len
+                if fallback_chunks:
+                    return fallback_chunks
+            return []
         embeddings = embed_texts([cleaned_query])
     except Exception:
         if normalized_source_ids:

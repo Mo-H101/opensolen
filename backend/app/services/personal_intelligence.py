@@ -439,10 +439,49 @@ def _normalize_vec(vec: Any) -> Optional[np.ndarray]:
     return (arr / norm).astype(np.float32, copy=False)
 
 
-def try_embed_text(text: str, embed_fn: Optional[EmbedFn] = None) -> Optional[np.ndarray]:
+_TRIVIAL_SMALLTALK_RE = re.compile(
+    r"^(?:"
+    r"hi+|hey+|hello+|yo+|sup|howdy|greetings|gm|gn|"
+    r"good\s+(?:morning|afternoon|evening|night)|"
+    r"thanks?(?:\s+you|\s+a\s+lot|\s+so\s+much)?|thank\s+you(?:\s+so\s+much)?|thx|ty|"
+    r"ok(?:ay)?|k|cool|nice|great|awesome|got\s+it|sounds\s+good|sure|yep|yeah|yes|no|nope|"
+    r"bye+|goodbye|see\s+(?:ya|you)|later|take\s+care|"
+    r"how\s+are\s+you(?:\s+doing)?|what'?s\s+up|whats\s+up|test(?:ing)?|ping|"
+    r"سلام|درود|خوبی|چطوری|ممنون|مرسی|سپاس|باشه|بله|خیر|خداحافظ|"
+    r"مرحبا|أهلا|اهلا|شكرا|شكراً|تمام|حسنا"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_trivial_smalltalk(text: str) -> bool:
+    """
+    Return True for short greetings/acknowledgments/smalltalk that should never
+    trigger RAG or vector embedding loading on the hot chat path.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) > 40:
+        return False
+    # Strip surrounding punctuation/whitespace/common symbols
+    normalized = re.sub(r"^[\s!?.,:;~`'\"()\-_❤️👍👋🙏✨😊🙂]+|[\s!?.,:;~`'\"()\-_❤️👍👋🙏✨😊🙂]+$", "", cleaned)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    if not normalized or len(normalized.split()) > 4:
+        return False
+    return bool(_TRIVIAL_SMALLTALK_RE.match(normalized))
+
+
+def try_embed_text(
+    text: str,
+    embed_fn: Optional[EmbedFn] = None,
+    *,
+    non_blocking: bool = False,
+) -> Optional[np.ndarray]:
     """
     Compute an L2-normalized float32 embedding when either an explicit `embed_fn`
     is supplied or OpenSolen's optional `rag-bge-small` pack is installed.
+    When `non_blocking=True`, never blocks on cold model weight loading — instead
+    returns `None` immediately (falling back to instant SQLite FTS5 BM25) and
+    warms the model asynchronously in a background daemon thread.
     Returns `None` cleanly with zero startup overhead when unavailable.
     """
     cleaned = (text or "").strip()
@@ -459,6 +498,9 @@ def try_embed_text(text: str, embed_fn: Optional[EmbedFn] = None) -> Optional[np
             logger.debug("Custom embed_fn failed; falling back to FTS5: %s", exc)
             return None
 
+    if non_blocking and is_trivial_smalltalk(cleaned):
+        return None
+
     try:
         import os
 
@@ -468,9 +510,16 @@ def try_embed_text(text: str, embed_fn: Optional[EmbedFn] = None) -> Optional[np
 
         if not is_pack_installed("rag-bge-small"):
             return None
-        from app.services.knowledge.sentence_transformer import embed_texts
+        from app.services.knowledge.sentence_transformer import (
+            embed_texts,
+            embed_texts_if_warm,
+        )
 
-        vecs = embed_texts([cleaned])
+        vecs = (
+            embed_texts_if_warm([cleaned], trigger_warmup=True)
+            if non_blocking
+            else embed_texts([cleaned])
+        )
         if vecs is None or len(vecs) == 0:
             return None
         return _normalize_vec(vecs[0])
@@ -2148,11 +2197,19 @@ class PersonalIntelligenceStore:
                             except sqlite3.OperationalError:
                                 pass
 
-                    # 2. NumPy float32 cosine similarity rank
+                    # 2. NumPy float32 cosine similarity rank (skip trivial greetings; never block on cold load)
                     vec_ranks: dict[str, int] = {}
                     rows_with_emb = [r for r in eligible_facts if r["embedding"]]
-                    if rows_with_emb and (query or "").strip():
-                        q_vec = try_embed_text(query, embed_fn=self._embed_fn)
+                    if (
+                        rows_with_emb
+                        and (query or "").strip()
+                        and (self._embed_fn is not None or not is_trivial_smalltalk(query))
+                    ):
+                        q_vec = try_embed_text(
+                            query,
+                            embed_fn=self._embed_fn,
+                            non_blocking=(self._embed_fn is None),
+                        )
                         if q_vec is not None:
                             vec_scored: list[tuple[str, float]] = []
                             for r in rows_with_emb:

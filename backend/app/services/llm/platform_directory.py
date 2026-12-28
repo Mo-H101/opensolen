@@ -213,7 +213,7 @@ EMBEDDING_PLATFORM_IDS: frozenset[str] = frozenset(
     }
 )
 
-LOCAL_PLATFORM_IDS: frozenset[str] = frozenset({"ollama", "custom"})
+LOCAL_PLATFORM_IDS: frozenset[str] = frozenset({"custom"})
 
 POPULAR_PLATFORM_IDS: frozenset[str] = frozenset(
     {
@@ -249,7 +249,8 @@ _DISPLAY_NAMES: dict[str, str] = {
     "huggingface": "Hugging Face",
     "cloudflare": "Cloudflare Workers AI",
     "zhipu": "Zhipu",
-    "ollama": "Ollama",
+    "ollama": "Ollama Cloud",
+    "local_ollama": "Local Ollama",
     "lmstudio": "LM Studio",
     "custom": "Custom Endpoint",
     "openai": "OpenAI",
@@ -396,7 +397,7 @@ _DESCRIPTIONS: dict[str, str] = {
     "huggingface": "Hugging Face Inference Providers meta-router.",
     "cloudflare": "Cloudflare Workers AI serverless inference.",
     "zhipu": "GLM-4 Flash & Vision models from Zhipu AI.",
-    "ollama": "Local private models running via Ollama on your PC.",
+    "ollama": "Ollama Cloud hosted models via API key.",
     "custom": "Any OpenAI-compatible local or private endpoint URL.",
     "tavily": "AI-optimized web search API.",
     "brave": "Independent privacy-focused web search API.",
@@ -465,7 +466,7 @@ def build_static_platform_directory() -> list[dict[str, Any]]:
                 "display_name": format_provider_label(pid),
                 "category": cat,
                 "description": _default_description(pid, cat),
-                "requires_key": pid not in KEYLESS_PLATFORM_IDS and pid != "ollama",
+                "requires_key": pid not in KEYLESS_PLATFORM_IDS,
                 "key_url": _KEY_URLS.get(pid, ""),
                 "popular": pid in POPULAR_PLATFORM_IDS,
                 "model_count": 0,

@@ -324,7 +324,7 @@ describe('Pass 2 — Overhauled Settings, Model Picker & Reply Fallback Trail', 
     expect(screen.queryByTestId('directory-platform-card-sambanova')).not.toBeInTheDocument();
   });
 
-  it('Model Picker shows origin badges, Ready only & Hide invalid filters, Check button, and one-click Mute on invalid models', async () => {
+  it('Model Picker defaults Ready only on, separates Ollama Cloud vs Local Ollama, and supports filters + Mute', async () => {
     const models: ModelItem[] = [
       {
         id: 'auto',
@@ -333,6 +333,26 @@ describe('Pass 2 — Overhauled Settings, Model Picker & Reply Fallback Trail', 
         platform: 'auto',
         provider_label: 'Auto Router',
         execution_status: 'ready',
+      },
+      {
+        id: 'ollama/llama3.2:3b',
+        name: 'llama3.2:3b',
+        owned_by: 'Local Ollama',
+        platform: 'local_ollama',
+        provider: 'local_ollama',
+        provider_label: 'Local Ollama',
+        source: 'local_ollama',
+        execution_status: 'ready',
+      },
+      {
+        id: 'ollama/qwen3-coder:480b',
+        name: 'Qwen3-Coder 480B (Ollama)',
+        owned_by: 'Ollama Cloud',
+        platform: 'ollama',
+        provider: 'ollama',
+        provider_label: 'Ollama Cloud',
+        source: 'router',
+        execution_status: 'needs_key',
       },
       {
         id: 'groq/llama-3.3-70b-versatile',
@@ -387,21 +407,31 @@ describe('Pass 2 — Overhauled Settings, Model Picker & Reply Fallback Trail', 
       />
     );
 
-    // Open model picker popover
+    // Open model picker popover — Ready only defaults to true, hiding needs_key / cooldown / invalid
     fireEvent.click(screen.getByRole('button', { name: /Model selector/i }));
 
     await waitFor(() => {
       expect(screen.getByTestId('model-origin-badge-groq/llama-3.3-70b-versatile')).toHaveTextContent('Groq');
-      expect(screen.getByTestId('model-origin-badge-openrouter/qwen-free')).toHaveTextContent('OpenRouter');
-      expect(screen.getByTestId('model-origin-badge-nvidia/retired-model')).toHaveTextContent('NVIDIA NIM');
+      expect(screen.getByTestId('model-origin-badge-ollama/llama3.2:3b')).toHaveTextContent('Local Ollama');
     });
+    expect(screen.queryByTestId('model-origin-badge-ollama/qwen3-coder:480b')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('model-origin-badge-openrouter/qwen-free')).not.toBeInTheDocument();
 
     // Check Availability button visible because a cooling model exists
     expect(screen.getByTestId('model-picker-check-availability')).toBeInTheDocument();
 
-    // Toggle "Hide invalid" -> hides retired-model while keeping cooling & ready
+    // Turn OFF "Ready only" -> reveals Ollama Cloud (distinct from LOCAL — OLLAMA), cooling, and invalid models
+    fireEvent.click(screen.getByTestId('model-filter-ready-only'));
+    await waitFor(() => {
+      expect(screen.getByTestId('model-origin-badge-ollama/qwen3-coder:480b')).toHaveTextContent('Ollama Cloud');
+      expect(screen.getByTestId('model-origin-badge-openrouter/qwen-free')).toHaveTextContent('OpenRouter');
+      expect(screen.getByTestId('model-origin-badge-nvidia/retired-model')).toHaveTextContent('NVIDIA NIM');
+    });
+
+    // Toggle "Hide invalid" -> hides retired-model & needs_key while keeping cooling & ready
     fireEvent.click(screen.getByTestId('model-filter-hide-invalid'));
     expect(screen.queryByTestId('model-origin-badge-nvidia/retired-model')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('model-origin-badge-ollama/qwen3-coder:480b')).not.toBeInTheDocument();
     expect(screen.getByTestId('model-origin-badge-openrouter/qwen-free')).toBeInTheDocument();
 
     // Un-toggle "Hide invalid" -> retired-model returns with one-click Mute button
@@ -411,11 +441,6 @@ describe('Pass 2 — Overhauled Settings, Model Picker & Reply Fallback Trail', 
     await waitFor(() => {
       expect(mockApi.muteRouterModel).toHaveBeenCalledWith(103, false);
     });
-
-    // Toggle "Ready only" -> hides cooling model, keeps ready model
-    fireEvent.click(screen.getByTestId('model-filter-ready-only'));
-    expect(screen.queryByTestId('model-origin-badge-openrouter/qwen-free')).not.toBeInTheDocument();
-    expect(screen.getByTestId('model-origin-badge-groq/llama-3.3-70b-versatile')).toBeInTheDocument();
   });
 
   it('MessageBubble renders human-readable fallback trail chip + tooltip and inline cooldown recovery actions on rate-limit error', async () => {
@@ -434,20 +459,24 @@ describe('Pass 2 — Overhauled Settings, Model Picker & Reply Fallback Trail', 
     const { rerender } = render(
       <MessageBubble
         msg={fallbackMsg}
+        idx={1}
         isDark={true}
         isLastStreaming={false}
         isGenerating={false}
-        isEditing={false}
-        editingContent=""
+        agentMode={false}
+        deepThink={false}
+        pendingApproval={null}
+        editingMsgId={null}
+        editingMsgDraft=""
         copiedMsgId={null}
         onCopy={vi.fn()}
         onStartEdit={vi.fn()}
-        onEditChange={vi.fn()}
+        onEditingDraftChange={vi.fn()}
         onCancelEdit={vi.fn()}
-        onSaveEdit={vi.fn()}
+        onSubmitEdit={vi.fn()}
         onRegenerate={vi.fn()}
         onFeedback={vi.fn()}
-        onSelectBranch={vi.fn()}
+        onSwitchBranch={vi.fn()}
         onApprovalDecision={vi.fn()}
         onPreviewArtifact={vi.fn()}
       />
@@ -473,20 +502,24 @@ describe('Pass 2 — Overhauled Settings, Model Picker & Reply Fallback Trail', 
     rerender(
       <MessageBubble
         msg={errorMsg}
+        idx={1}
         isDark={true}
         isLastStreaming={false}
         isGenerating={false}
-        isEditing={false}
-        editingContent=""
+        agentMode={false}
+        deepThink={false}
+        pendingApproval={null}
+        editingMsgId={null}
+        editingMsgDraft=""
         copiedMsgId={null}
         onCopy={vi.fn()}
         onStartEdit={vi.fn()}
-        onEditChange={vi.fn()}
+        onEditingDraftChange={vi.fn()}
         onCancelEdit={vi.fn()}
-        onSaveEdit={vi.fn()}
+        onSubmitEdit={vi.fn()}
         onRegenerate={onRegenerate}
         onFeedback={vi.fn()}
-        onSelectBranch={vi.fn()}
+        onSwitchBranch={vi.fn()}
         onApprovalDecision={vi.fn()}
         onPreviewArtifact={vi.fn()}
       />
@@ -496,7 +529,7 @@ describe('Pass 2 — Overhauled Settings, Model Picker & Reply Fallback Trail', 
     fireEvent.click(screen.getByTestId('reset-cooldown-retry-btn'));
     await waitFor(() => {
       expect(mockApi.resetAllProviderCooldowns).toHaveBeenCalledTimes(1);
-      expect(onRegenerate).toHaveBeenCalledWith(errorMsg);
+      expect(onRegenerate).toHaveBeenCalledWith(1);
     });
   });
 });

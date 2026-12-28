@@ -59,6 +59,7 @@ import {
   pausePack,
   reconnectToolServer,
   renameConversation,
+  resolveApiUrl,
   respondToToolApproval,
   resumePack,
   runTaskNow,
@@ -985,7 +986,7 @@ export default function App() {
     if (typeof EventSource === 'undefined') return;
     let es: EventSource | null = null;
     try {
-      es = new EventSource('/api/events');
+      es = new EventSource(resolveApiUrl('/api/events'));
       es.addEventListener('title_updated', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data || '{}');

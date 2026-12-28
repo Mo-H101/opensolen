@@ -748,6 +748,79 @@ pub fn load_or_create_router_admin_password(root: &Path) -> Result<String, Strin
     Ok(hex_pass)
 }
 
+/// One-time safe upgrade migration from v2.1.0 `<data_dir>/freeapi.db` into
+/// `<router_dir>/freeapi.db` (plus `-wal` and `-shm` sidecars if present).
+/// Leaves the legacy copy intact for rollback safety and never overwrites an
+/// existing `<router_dir>/freeapi.db`. Returns `Ok(true)` when a migration ran.
+pub fn migrate_legacy_router_db_if_needed(
+    data_dir: &Path,
+    router_dir: &Path,
+) -> Result<bool, String> {
+    let target_db = router_dir.join("freeapi.db");
+    if target_db.is_file() {
+        return Ok(false);
+    }
+    let legacy_db = data_dir.join("freeapi.db");
+    if !legacy_db.is_file() {
+        return Ok(false);
+    }
+    fs::create_dir_all(router_dir)
+        .map_err(|err| format!("failed to create {}: {err}", router_dir.display()))?;
+    fs::copy(&legacy_db, &target_db).map_err(|err| {
+        format!(
+            "failed to migrate {} -> {}: {err}",
+            legacy_db.display(),
+            target_db.display()
+        )
+    })?;
+    for sidecar in ["freeapi.db-wal", "freeapi.db-shm"] {
+        let src = data_dir.join(sidecar);
+        if src.is_file() {
+            let dst = router_dir.join(sidecar);
+            let _ = fs::copy(&src, &dst);
+        }
+    }
+    Ok(true)
+}
+
+/// Reads `models.auto_check_cooldowns` from `<data_dir>/settings.json` (defaulting to `true`).
+pub fn read_auto_check_cooldowns_from_settings(data_dir: &Path) -> bool {
+    let settings_path = data_dir.join("settings.json");
+    let raw = match fs::read_to_string(&settings_path) {
+        Ok(text) => text,
+        Err(_) => return true,
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return true,
+    };
+    parsed
+        .get("models")
+        .and_then(|m| m.get("auto_check_cooldowns"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// Resolves `COOLDOWN_PROBE_DISABLED` (`"0"` enabled, `"1"` disabled) honoring an
+/// explicit `OPENSOLEN_COOLDOWN_PROBE_DISABLED` env override first, then
+/// `<data_dir>/settings.json` (`models.auto_check_cooldowns`, default `true` -> `"0"`).
+pub fn resolve_cooldown_probe_disabled(data_dir: &Path, env_override: Option<&str>) -> &'static str {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return "1";
+        }
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return "0";
+        }
+    }
+    if read_auto_check_cooldowns_from_settings(data_dir) {
+        "0"
+    } else {
+        "1"
+    }
+}
+
 /// Build the 2 service command specs with scoped lockdown env vars and lean runtime flags.
 pub fn build_service_specs_with_tokens(
     root: &Path,
@@ -758,6 +831,20 @@ pub fn build_service_specs_with_tokens(
     let canonical_data_dir = resolve_app_data_dir_for_root(root);
     let router_state_dir = resolve_router_state_dir(root);
     ensure_router_dir_owner_only_acl(&router_state_dir);
+
+    match migrate_legacy_router_db_if_needed(&canonical_data_dir, &router_state_dir) {
+        Ok(true) => {
+            eprintln!(
+                "[OpenSolen] Migrated legacy router DB {} -> {} (legacy copy preserved)",
+                canonical_data_dir.join("freeapi.db").display(),
+                router_state_dir.join("freeapi.db").display(),
+            );
+        }
+        Ok(false) => {}
+        Err(err) => {
+            eprintln!("[OpenSolen] Warning: legacy router DB migration skipped: {err}");
+        }
+    }
 
     let router_db_path = router_state_dir.join("freeapi.db");
     let router_db_path_str = router_db_path.to_string_lossy().into_owned();
@@ -789,10 +876,9 @@ pub fn build_service_specs_with_tokens(
     let dev_bundle_available = dev_router_mjs.is_file();
     let dev_freellm_available = dev_freellm_dir.is_dir() && dev_freellm_entry.is_file();
 
-    let cooldown_probe_disabled = match std::env::var("OPENSOLEN_COOLDOWN_PROBE_DISABLED") {
-        Ok(v) if v.trim() == "1" || v.trim().eq_ignore_ascii_case("true") => "1",
-        _ => "0",
-    };
+    let env_cooldown_override = std::env::var("OPENSOLEN_COOLDOWN_PROBE_DISABLED").ok();
+    let cooldown_probe_disabled =
+        resolve_cooldown_probe_disabled(&canonical_data_dir, env_cooldown_override.as_deref());
 
     let mut freellm_env = vec![
         ("NODE_ENV".to_string(), "production".to_string()),
@@ -816,7 +902,7 @@ pub fn build_service_specs_with_tokens(
         ("REQUEST_BODY_LIMIT_MB".to_string(), "25".to_string()),
         ("PROXY_RATE_LIMIT_RPM".to_string(), "0".to_string()),
         ("ADMIN_RATE_LIMIT_RPM".to_string(), "0".to_string()),
-        ("FALLBACK_MAX_ATTEMPTS".to_string(), "8".to_string()),
+        ("FALLBACK_MAX_ATTEMPTS".to_string(), "12".to_string()),
         ("FALLBACK_TIME_BUDGET_MS".to_string(), "30000".to_string()),
         ("HEALTH_TRANSPORT_PARK_AFTER".to_string(), "6".to_string()),
         ("STREAM_KEEPALIVE_MS".to_string(), "0".to_string()),
@@ -945,6 +1031,9 @@ pub fn build_service_specs_with_tokens(
         ("OPENSOLEN_BIND_HOST".to_string(), bind_host.to_string()),
         ("OPENSOLEN_HOST".to_string(), bind_host.to_string()),
         ("FREEAPI_DB_PATH".to_string(), router_db_path_str),
+        ("HF_HUB_OFFLINE".to_string(), "1".to_string()),
+        ("TRANSFORMERS_OFFLINE".to_string(), "1".to_string()),
+        ("HF_HUB_DISABLE_TELEMETRY".to_string(), "1".to_string()),
     ];
     if let Ok(enc_key) = enc_key_res {
         backend_env.push(("ENCRYPTION_KEY".to_string(), enc_key));
@@ -2775,7 +2864,7 @@ mod tests {
         assert_eq!(env_map.get("REQUEST_BODY_LIMIT_MB"), Some(&"25"));
         assert_eq!(env_map.get("PROXY_RATE_LIMIT_RPM"), Some(&"0"));
         assert_eq!(env_map.get("ADMIN_RATE_LIMIT_RPM"), Some(&"0"));
-        assert_eq!(env_map.get("FALLBACK_MAX_ATTEMPTS"), Some(&"8"));
+        assert_eq!(env_map.get("FALLBACK_MAX_ATTEMPTS"), Some(&"12"));
         assert_eq!(env_map.get("FALLBACK_TIME_BUDGET_MS"), Some(&"30000"));
         assert_eq!(env_map.get("HEALTH_TRANSPORT_PARK_AFTER"), Some(&"6"));
         assert_eq!(env_map.get("STREAM_KEEPALIVE_MS"), Some(&"0"));
@@ -2795,5 +2884,86 @@ mod tests {
         assert!(!specs_after[0].env.iter().any(|(k, _)| k == "FREEAPI_CONFIG_JSON"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_legacy_freeapi_db_and_sidecars_without_overwriting_existing_router_db() {
+        let data_dir = make_temp_dir("legacy-db-migrate");
+        let router_dir = data_dir.join("router");
+
+        // No legacy DB -> no-op
+        assert_eq!(
+            migrate_legacy_router_db_if_needed(&data_dir, &router_dir).unwrap(),
+            false
+        );
+
+        // Populate legacy v2.1.0 DB + WAL/SHM sidecars
+        fs::write(data_dir.join("freeapi.db"), b"legacy-v210-sqlite-db").unwrap();
+        fs::write(data_dir.join("freeapi.db-wal"), b"legacy-wal").unwrap();
+        fs::write(data_dir.join("freeapi.db-shm"), b"legacy-shm").unwrap();
+
+        assert_eq!(
+            migrate_legacy_router_db_if_needed(&data_dir, &router_dir).unwrap(),
+            true
+        );
+        assert_eq!(
+            fs::read(router_dir.join("freeapi.db")).unwrap(),
+            b"legacy-v210-sqlite-db"
+        );
+        assert_eq!(
+            fs::read(router_dir.join("freeapi.db-wal")).unwrap(),
+            b"legacy-wal"
+        );
+        assert_eq!(
+            fs::read(router_dir.join("freeapi.db-shm")).unwrap(),
+            b"legacy-shm"
+        );
+        // Legacy copy stays intact for rollback safety
+        assert!(data_dir.join("freeapi.db").is_file());
+
+        // Subsequent calls must NOT overwrite router/freeapi.db
+        fs::write(router_dir.join("freeapi.db"), b"updated-v211-db").unwrap();
+        assert_eq!(
+            migrate_legacy_router_db_if_needed(&data_dir, &router_dir).unwrap(),
+            false
+        );
+        assert_eq!(
+            fs::read(router_dir.join("freeapi.db")).unwrap(),
+            b"updated-v211-db"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn reads_auto_check_cooldowns_from_settings_json_for_cooldown_probe_env() {
+        let data_dir = make_temp_dir("settings-cooldowns");
+
+        // Missing settings.json defaults to true -> COOLDOWN_PROBE_DISABLED=0
+        assert!(read_auto_check_cooldowns_from_settings(&data_dir));
+        assert_eq!(resolve_cooldown_probe_disabled(&data_dir, None), "0");
+
+        // Explicit false in settings.json -> COOLDOWN_PROBE_DISABLED=1
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"models": {"auto_check_cooldowns": false}}"#,
+        )
+        .unwrap();
+        assert!(!read_auto_check_cooldowns_from_settings(&data_dir));
+        assert_eq!(resolve_cooldown_probe_disabled(&data_dir, None), "1");
+
+        // Explicit true in settings.json -> COOLDOWN_PROBE_DISABLED=0
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"models": {"auto_check_cooldowns": true}}"#,
+        )
+        .unwrap();
+        assert!(read_auto_check_cooldowns_from_settings(&data_dir));
+        assert_eq!(resolve_cooldown_probe_disabled(&data_dir, None), "0");
+
+        // Env override takes precedence over settings.json
+        assert_eq!(resolve_cooldown_probe_disabled(&data_dir, Some("1")), "1");
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

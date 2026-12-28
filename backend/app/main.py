@@ -1,8 +1,11 @@
 import os
 
-# Disable ONNX Runtime & ChromaDB telemetry before any third-party module imports.
+# Disable ONNX Runtime, ChromaDB & HuggingFace Hub telemetry/network calls before any third-party imports.
 os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 import asyncio
 from contextlib import asynccontextmanager

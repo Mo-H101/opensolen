@@ -45,6 +45,10 @@ class MemoryExtractionJob:
     incognito: bool = False
 
 
+from contextlib import contextmanager
+from typing import Iterator
+
+
 class EventBroadcaster:
     """Lightweight in-process pub/sub fan-out for `/api/events` SSE clients."""
 
@@ -59,15 +63,21 @@ class EventBroadcaster:
             except asyncio.QueueFull:
                 pass
 
-    async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
+    @contextmanager
+    def subscribe_queue(self) -> Iterator[asyncio.Queue[dict[str, Any]]]:
+        """Register an asyncio.Queue safely so wait_for(q.get(), timeout=...) never closes the stream."""
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
         self._subscribers.add(q)
         try:
+            yield q
+        finally:
+            self._subscribers.discard(q)
+
+    async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
+        with self.subscribe_queue() as q:
             while True:
                 item = await q.get()
                 yield item
-        finally:
-            self._subscribers.discard(q)
 
 
 event_broadcaster = EventBroadcaster()

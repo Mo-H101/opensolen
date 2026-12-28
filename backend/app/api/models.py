@@ -112,12 +112,12 @@ async def _discover_local_models(*, refresh: bool = False) -> list[dict[str, Any
                 {
                     "id": f"ollama/{cleaned}",
                     "name": cleaned,
-                    "owned_by": "Ollama (Local)",
-                    "platform": "ollama",
+                    "owned_by": "Local Ollama",
+                    "platform": "local_ollama",
                     "provider": "ollama",
-                    "provider_label": "Ollama (Local)",
+                    "provider_label": "Local Ollama",
                     "qualified_model_id": f"ollama/{cleaned}",
-                    "source": "local",
+                    "source": "local_ollama",
                     "execution_status": "ready",
                 }
             )
@@ -284,7 +284,15 @@ async def list_models(
             or admin_match.get("executionStatus")
         )
         key_status = platform_best_status.get(plat)
-        exec_status = _normalize_execution_status(raw_exec, key_status=key_status, enabled=enabled_flag)
+        if (
+            plat == "ollama"
+            and plat not in platform_best_status
+            and isinstance(keys_res, dict)
+            and "keys" in keys_res
+        ):
+            exec_status = "needs_key"
+        else:
+            exec_status = _normalize_execution_status(raw_exec, key_status=key_status, enabled=enabled_flag)
 
         display_name = str(
             model.get("name")

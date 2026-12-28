@@ -280,6 +280,11 @@ async def _retrieve_rag_if_requested(
     )
     if not source_ids and not search_all_documents:
         return "", []
+    if not source_ids:
+        from app.services.personal_intelligence import is_trivial_smalltalk
+
+        if is_trivial_smalltalk(query):
+            return "", []
     try:
         result = await abuild_rag_context(
             query,

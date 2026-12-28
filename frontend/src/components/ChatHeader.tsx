@@ -103,11 +103,16 @@ function isLmStudioModel(model: ModelItem): boolean {
   );
 }
 
-function isOllamaModel(model: ModelItem): boolean {
-  return (
-    (model.provider || '').toLowerCase() === 'ollama' ||
-    model.id.toLowerCase().startsWith('ollama/')
-  );
+function isLocalOllamaModel(model: ModelItem): boolean {
+  const src = (model.source || '').toLowerCase();
+  const plat = (model.platform || model.provider || '').toLowerCase();
+  const label = (model.provider_label || model.owned_by || '').toLowerCase();
+  if (src === 'local_ollama' || plat === 'local_ollama') return true;
+  if (src === 'local' && (plat === 'ollama' || model.id.toLowerCase().startsWith('ollama/'))) {
+    return true;
+  }
+  if (label.includes('local ollama') || label.includes('ollama (local)')) return true;
+  return false;
 }
 
 function getModelDisplayName(model: ModelItem): string {
@@ -121,7 +126,8 @@ function formatProviderLabel(ownedBy?: string, model?: ModelItem): string {
     if (model.id === 'auto') return 'Auto Router';
     if (model.provider_label && model.provider_label.trim()) return model.provider_label.trim();
     if (isLmStudioModel(model)) return 'LM Studio (Local)';
-    if (isOllamaModel(model)) return 'Ollama (Local)';
+    if (isLocalOllamaModel(model)) return 'Local Ollama';
+    if ((model.platform || model.provider || '').toLowerCase() === 'ollama') return 'Ollama Cloud';
   }
   const raw = (ownedBy || '').trim();
   if (!raw || raw.toLowerCase() === 'freellmapi') {
@@ -147,7 +153,7 @@ function readStoredBool(key: string, fallback: boolean): boolean {
 function getModelGroupLabel(model: ModelItem): string {
   if (model.id === 'auto') return 'Auto Routing';
   if (isLmStudioModel(model)) return 'LOCAL — LM STUDIO';
-  if (isOllamaModel(model)) return 'LOCAL — OLLAMA';
+  if (isLocalOllamaModel(model)) return 'LOCAL — OLLAMA';
   return formatProviderLabel(model.owned_by, model);
 }
 
@@ -187,7 +193,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
 }) => {
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState('');
-  const [readyOnly, setReadyOnly] = useState<boolean>(() => readStoredBool(MODEL_PICKER_READY_KEY, false));
+  const [readyOnly, setReadyOnly] = useState<boolean>(() => readStoredBool(MODEL_PICKER_READY_KEY, true));
   const [hideInvalid, setHideInvalid] = useState<boolean>(() => readStoredBool(MODEL_PICKER_HIDE_INVALID_KEY, false));
   const [mutedIds, setMutedIds] = useState<Set<string>>(() => new Set());
   const [checkingAvailability, setCheckingAvailability] = useState(false);

@@ -196,12 +196,21 @@ class MemoryVectorStore:
             self._collection = None
             return True
 
-    def _compute_embeddings(self, texts: list[str]) -> Optional[list[list[float]]]:
+    def _compute_embeddings(
+        self,
+        texts: list[str],
+        *,
+        non_blocking: bool = False,
+    ) -> Optional[list[list[float]]]:
         if not self._enabled or not texts:
             return None
         try:
             if self._embed_fn is not None:
                 raw = self._embed_fn(texts)
+            elif non_blocking:
+                from app.services.knowledge.sentence_transformer import embed_texts_if_warm
+
+                raw = embed_texts_if_warm(texts, trigger_warmup=True)
             else:
                 from app.services.knowledge.sentence_transformer import embed_texts
 

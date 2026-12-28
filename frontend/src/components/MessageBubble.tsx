@@ -681,16 +681,18 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     ? 'Executing plan…'
                     : agentMode
                     ? 'Planning…'
-                    : deepThink
-                    ? 'Reasoning deeply…'
-                    : 'Thinking…'}
+                    : elapsedSeconds >= 2
+                    ? 'Finding best model…'
+                    : 'Connecting…'}
                 </span>
-                <span
-                  data-testid="turn-elapsed-timer"
-                  className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]"
-                >
-                  {elapsedSeconds}s
-                </span>
+                {(elapsedSeconds > 2 || Boolean(msg.statusLabel)) && (
+                  <span
+                    data-testid="turn-elapsed-timer"
+                    className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]"
+                  >
+                    {elapsedSeconds}s
+                  </span>
+                )}
               </div>
             ) : (
               <div className="text-[var(--text-primary)] text-[var(--prose-font-size,15px)] leading-[1.68]">
@@ -703,7 +705,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     hasAttachedImages={Boolean(msg.images && msg.images.length > 0)}
                   />
                 )}
-                {isLastStreaming && (
+                {isLastStreaming && (Boolean(msg.content) || Boolean(msg.statusLabel) || !msg.reasoning) && (
                   <div
                     data-testid="streaming-activity-indicator"
                     className="mt-2 flex items-center gap-2 text-xs font-medium text-[var(--accent-text)]"
@@ -776,7 +778,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                             setCooldownBusy('check');
                             try {
                               await checkAllProvidersAvailability();
-                              onRegenerate(msg);
+                              onRegenerate(idx);
                             } finally {
                               setCooldownBusy(null);
                             }
@@ -794,7 +796,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                             setCooldownBusy('reset');
                             try {
                               await resetAllProviderCooldowns();
-                              onRegenerate(msg);
+                              onRegenerate(idx);
                             } finally {
                               setCooldownBusy(null);
                             }

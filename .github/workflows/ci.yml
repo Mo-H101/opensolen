@@ -39,18 +39,18 @@ jobs:
         run: pytest -v
 
   router:
-    name: Model Router (Vitest circuit-breaker & routing gates)
+    name: Model Router (esbuild + 8-test OpenSolen Contract Suite)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
-      - name: Fetch pinned FreeLLMAPI router & apply OpenSolen patches
+      - name: Fetch pinned FreeLLMAPI router (v0.16.86)
         run: |
           ROUTER_URL=$(grep -Po 'RouterRepoUrl\s*=\s*"\K[^"]+' scripts/stage-windows-runtimes.ps1)
           ROUTER_SHA=$(grep -Po 'RouterCommitSha\s*=\s*"\K[^"]+' scripts/stage-windows-runtimes.ps1)
@@ -59,16 +59,18 @@ jobs:
           git -C router/freellmapi remote add origin "$ROUTER_URL"
           git -C router/freellmapi fetch --depth 1 origin "$ROUTER_SHA"
           git -C router/freellmapi checkout --detach -q FETCH_HEAD
-          git -C router/freellmapi apply ../../router/patches/task-ah-circuit-breaker.patch
-          cp router/patches/task-ah-circuit-breaker.test.ts router/freellmapi/server/src/__tests__/lib/task-ah-circuit-breaker.test.ts
 
-      - name: Install router workspace dependencies
+      - name: Install router workspace dependencies & strip LGPL sharp
         working-directory: router/freellmapi
-        run: npm ci --workspace=shared --workspace=server --include=optional
+        run: |
+          npm ci --workspace=shared --workspace=server --include=optional
+          rm -rf node_modules/sharp node_modules/@img/sharp* node_modules/@img/*libvips*
 
-      - name: Run router circuit-breaker & fallback Vitest gates (G-09)
-        working-directory: router/freellmapi/server
-        run: npx vitest run src/__tests__/lib/task-ah-circuit-breaker.test.ts
+      - name: Build OpenSolen router bundle (router/dist/router.mjs)
+        run: node scripts/router/build-router.mjs
+
+      - name: Run 8-test OpenSolen Router Contract Suite
+        run: node --test --test-concurrency=1 tests/router_contracts/contract-*.test.mjs
 
   frontend:
     name: Frontend (TypeScript + Vite build)

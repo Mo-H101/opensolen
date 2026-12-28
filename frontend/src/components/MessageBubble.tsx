@@ -12,6 +12,7 @@ import {
   Loader2,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
   Route,
   Sparkles,
@@ -27,6 +28,8 @@ import {
   ResearchPlanStep,
   ResearchReport,
   ToolApprovalRequest,
+  checkAllProvidersAvailability,
+  resetAllProviderCooldowns,
   resolveApiUrl,
 } from '../api/opensolen';
 import { AutoContinueBar } from './AutoContinueBar';
@@ -147,6 +150,8 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   const headingId = useId();
   const [lightboxImage, setLightboxImage] = useState<ImageAttachment | null>(null);
   const [failedImageIds, setFailedImageIds] = useState<Record<string, boolean>>({});
+  const [trailTooltipOpen, setTrailTooltipOpen] = useState(false);
+  const [cooldownBusy, setCooldownBusy] = useState<'check' | 'reset' | null>(null);
 
   const closeLightbox = () => {
     setLightboxImage(null);
@@ -524,6 +529,36 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   <span className="max-w-[240px] truncate">{msg.routedVia}</span>
                 </span>
               )}
+              {(msg.fallbackAttempts ?? 0) > 0 && (
+                <span className="relative inline-flex items-center">
+                  <button
+                    type="button"
+                    data-testid="fallback-trail-badge"
+                    onClick={() => setTrailTooltipOpen((prev) => !prev)}
+                    title={
+                      msg.fallbackTrailSummary ||
+                      `Automatically switched after ${msg.fallbackAttempts} fallback attempt${msg.fallbackAttempts === 1 ? '' : 's'}.`
+                    }
+                    className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-interactive)] transition-colors"
+                  >
+                    <RefreshCw className="w-2.5 h-2.5 text-[var(--accent-text)]" />
+                    <span>
+                      {msg.servedProvider
+                        ? `Auto-switched to ${msg.servedProvider}`
+                        : 'Auto-switched'}
+                    </span>
+                  </button>
+                  {trailTooltipOpen && msg.fallbackTrailSummary && (
+                    <span
+                      role="tooltip"
+                      data-testid="fallback-trail-tooltip"
+                      className="absolute start-0 top-full mt-1.5 z-30 w-max max-w-[300px] px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[11px] text-[var(--text-primary)] shadow-lg"
+                    >
+                      {msg.fallbackTrailSummary}
+                    </span>
+                  )}
+                </span>
+              )}
               <span
                 className={`text-[11px] ${
                   isDark ? 'text-zinc-500' : 'text-slate-400'
@@ -646,16 +681,18 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     ? 'Executing plan…'
                     : agentMode
                     ? 'Planning…'
-                    : deepThink
-                    ? 'Reasoning deeply…'
-                    : 'Thinking…'}
+                    : elapsedSeconds >= 2
+                    ? 'Finding best model…'
+                    : 'Connecting…'}
                 </span>
-                <span
-                  data-testid="turn-elapsed-timer"
-                  className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]"
-                >
-                  {elapsedSeconds}s
-                </span>
+                {(elapsedSeconds > 2 || Boolean(msg.statusLabel)) && (
+                  <span
+                    data-testid="turn-elapsed-timer"
+                    className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]"
+                  >
+                    {elapsedSeconds}s
+                  </span>
+                )}
               </div>
             ) : (
               <div className="text-[var(--text-primary)] text-[var(--prose-font-size,15px)] leading-[1.68]">
@@ -668,7 +705,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     hasAttachedImages={Boolean(msg.images && msg.images.length > 0)}
                   />
                 )}
-                {isLastStreaming && (
+                {isLastStreaming && (Boolean(msg.content) || Boolean(msg.statusLabel) || !msg.reasoning) && (
                   <div
                     data-testid="streaming-activity-indicator"
                     className="mt-2 flex items-center gap-2 text-xs font-medium text-[var(--accent-text)]"
@@ -722,6 +759,60 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     </div>
                   )
                 )}
+                {!isLastStreaming &&
+                  msg.isError &&
+                  /429|rate limit|cooldown|free limit|exhaust|temporary error|timed out|timeout|provider error|unavailable|model_not_found|retry time budget/i.test(
+                    msg.content || ''
+                  ) && (
+                    <div
+                      data-testid="rate-limit-recovery-banner"
+                      className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] px-3.5 py-2.5 text-xs"
+                    >
+                      <span className="text-[var(--text-secondary)]">
+                        {/429|rate limit|cooldown|free limit/i.test(msg.content || '')
+                          ? 'Providers are cooling down. Check live availability or reset cooldowns to retry.'
+                          : 'Upstream providers returned a temporary error or timed out. Check live availability or retry.'}
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          data-testid="check-availability-retry-btn"
+                          disabled={cooldownBusy !== null || isGenerating}
+                          onClick={async () => {
+                            setCooldownBusy('check');
+                            try {
+                              await checkAllProvidersAvailability();
+                              onRegenerate(idx);
+                            } finally {
+                              setCooldownBusy(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium bg-[var(--accent-fill)] text-[var(--accent-fill-text)] hover:brightness-110 transition-all disabled:opacity-60"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${cooldownBusy === 'check' ? 'animate-spin' : ''}`} />
+                          <span>Check Availability &amp; Retry</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="reset-cooldown-retry-btn"
+                          disabled={cooldownBusy !== null || isGenerating}
+                          onClick={async () => {
+                            setCooldownBusy('reset');
+                            try {
+                              await resetAllProviderCooldowns();
+                              onRegenerate(idx);
+                            } finally {
+                              setCooldownBusy(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-primary)] hover:bg-[var(--bg-l3)] transition-colors disabled:opacity-60"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Reset Cooldown</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 {msg.memoryUpdates && msg.memoryUpdates.length > 0 && (
                   <div
                     data-testid="memory-updated-strip"

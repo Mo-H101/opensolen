@@ -1,8 +1,11 @@
 import os
 
-# Disable ONNX Runtime & ChromaDB telemetry before any third-party module imports.
+# Disable ONNX Runtime, ChromaDB & HuggingFace Hub telemetry/network calls before any third-party imports.
 os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -40,6 +43,7 @@ from app.api.notebooks import router as notebooks_router
 from app.api.onboarding import router as onboarding_router
 from app.api.packs import router as packs_router
 from app.api.personas import router as personas_router
+from app.api.providers import router as providers_router
 from app.api.research import router as research_router
 from app.api.search import router as search_router
 from app.api.security import router as security_router
@@ -468,6 +472,7 @@ app.include_router(packs_router)
 app.include_router(network_router)
 app.include_router(settings_router)
 app.include_router(personas_router)
+app.include_router(providers_router)
 
 
 @app.post("/internal/shutdown")

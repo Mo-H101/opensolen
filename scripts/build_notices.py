@@ -329,6 +329,10 @@ def collect_node_entries(repo_root: Path) -> list[LicenseEntry]:
             for dep_name, dep_ver in deps.items():
                 if dep_name.startswith("@freellmapi/"):
                     continue
+                # LGPL-3.0-or-later sharp / libvips are intentionally excluded from staged router
+                # (IMAGE_NORMALIZE=off; OpenSolen normalizes vision images in Python via MIT Pillow).
+                if dep_name == "sharp" or dep_name.startswith("@img/sharp"):
+                    continue
                 clean_ver = str(dep_ver).lstrip("^~>=< ")
                 key = (dep_name, clean_ver)
                 if not any(existing_name == dep_name for existing_name, _ in entries_by_key):

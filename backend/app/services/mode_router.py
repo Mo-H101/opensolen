@@ -326,8 +326,12 @@ def resolve_model_for_mode(
 QUICK_MODEL_PREFERENCES: tuple[str, ...] = (
     "groq/llama-3.1-8b-instant",
     "gemini/gemini-2.0-flash-lite",
+    "google/gemini-2.5-flash-lite",
     "gemini/gemini-2.0-flash",
     "gemini/gemini-2.5-flash",
+    "google/gemini-2.5-flash",
+    "groq/llama-3.3-70b-versatile",
+    "cerebras/llama3.1-8b",
     "openrouter/google/gemini-2.0-flash-exp:free",
     "deepseek/deepseek-chat",
     "gpt-4o-mini",
@@ -349,6 +353,27 @@ _LIGHTWEIGHT_MODEL_MARKERS: tuple[str, ...] = (
     "small",
 )
 
+_REASONING_MODEL_MARKERS: tuple[str, ...] = (
+    "gpt-oss",
+    "deepseek-r1",
+    "/r1",
+    "-r1",
+    "qwq",
+    "/o1",
+    "/o3",
+    "/o4",
+    "thinking",
+    "reasoner",
+)
+
+
+def is_reasoning_model(model_id: str | None) -> bool:
+    """Return True if a model ID looks like a reasoning/CoT-heavy model."""
+    low = (model_id or "").strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _REASONING_MODEL_MARKERS)
+
 
 def resolve_quick_model(
     *,
@@ -361,9 +386,9 @@ def resolve_quick_model(
 
     Precedence:
     1. Explicit override argument or `settings.quick_model` (when non-empty and not "auto").
-    2. Fastest preferred lightweight model present in `available_models` (or live catalog cache).
-    3. Any available model matching lightweight markers (`8b`, `mini`, `flash-lite`, `instant`, etc.).
-    4. Fallback to `settings.default_model` ("auto").
+    2. Fastest preferred non-reasoning lightweight model present in `available_models` (or live catalog cache).
+    3. Any available non-reasoning model matching lightweight markers (`8b`, `mini`, `flash-lite`, `instant`, etc.).
+    4. Any available non-reasoning model before falling back to `settings.default_model` ("auto").
     """
     fallback = (settings.default_model or "auto").strip() or "auto"
 
@@ -397,7 +422,9 @@ def resolve_quick_model(
         ]
         avail_set = set(cleaned)
 
-        preferred_matches = [m for m in QUICK_MODEL_PREFERENCES if m in avail_set]
+        preferred_matches = [
+            m for m in QUICK_MODEL_PREFERENCES if m in avail_set and not is_reasoning_model(m)
+        ]
         if preferred_matches:
             candidates = list(dict.fromkeys([*preferred_matches, fallback]))
             return {
@@ -409,10 +436,20 @@ def resolve_quick_model(
         marker_matches = [
             m
             for m in cleaned
-            if any(marker in m.lower() for marker in _LIGHTWEIGHT_MODEL_MARKERS)
+            if not is_reasoning_model(m)
+            and any(marker in m.lower() for marker in _LIGHTWEIGHT_MODEL_MARKERS)
         ]
         if marker_matches:
             candidates = list(dict.fromkeys([*marker_matches, fallback]))
+            return {
+                "model": candidates[0],
+                "source": "auto_detected",
+                "candidates": candidates,
+            }
+
+        non_reasoning = [m for m in cleaned if not is_reasoning_model(m)]
+        if non_reasoning:
+            candidates = list(dict.fromkeys([*non_reasoning, fallback]))
             return {
                 "model": candidates[0],
                 "source": "auto_detected",

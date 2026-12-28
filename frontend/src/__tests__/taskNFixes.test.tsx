@@ -267,7 +267,7 @@ describe('Task N Fixes: Chat/Task Toggle, Folder Picker, Drag-and-Drop, Clean Co
     expect(onToggleWebSearch).toHaveBeenCalledTimes(1);
   });
 
-  it('4. ChatHeader model selector renders Model Router with zero FREELLMAPI or freellmapi strings', async () => {
+  it('4. ChatHeader model selector renders Auto Routing / Groq with zero FREELLMAPI or freellmapi strings', async () => {
     render(
       <ChatHeader
         isDark
@@ -276,7 +276,7 @@ describe('Task N Fixes: Chat/Task Toggle, Folder Picker, Drag-and-Drop, Clean Co
         onOpenMobileDrawer={vi.fn()}
         models={[
           { id: 'auto', owned_by: 'freellmapi' },
-          { id: 'llama-3.3-70b-versatile', owned_by: 'freellmapi' },
+          { id: 'groq/llama-3.3-70b-versatile', owned_by: 'Groq', platform: 'groq', provider_label: 'Groq' },
         ]}
         selectedModelId="auto"
         onSelectModel={vi.fn()}
@@ -295,9 +295,9 @@ describe('Task N Fixes: Chat/Task Toggle, Folder Picker, Drag-and-Drop, Clean Co
     fireEvent.click(screen.getByLabelText(/Model selector:/i));
 
     await waitFor(() => {
-      expect(screen.getByText('Provider: Model Router')).toBeTruthy();
+      expect(screen.getByText('Auto Routing')).toBeTruthy();
     });
-    expect(screen.getByText('Model Router')).toBeTruthy();
+    expect(screen.getByText('Provider: Groq')).toBeTruthy();
     expect(document.body.textContent || '').not.toMatch(/freellmapi/i);
   });
 });

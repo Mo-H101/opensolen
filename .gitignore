@@ -47,6 +47,7 @@ Thumbs.db
 
 # Cloned upstream router & agent workspace files
 router/freellmapi/
+router/dist/
 workspace/*
 !workspace/.gitkeep
 

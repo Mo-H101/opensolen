@@ -206,6 +206,34 @@ describe('OpenSolen v2.0 Design Tokens — WCAG 2.2 AA Contrast & Opacity Gate',
     });
   }
 
+  it('uses emerald/forest-tinted user bubble tokens on the Green theme (not terracotta/orange)', () => {
+    const parseRgb = (hex: string) => {
+      const clean = hex.slice(1);
+      return {
+        r: parseInt(clean.slice(0, 2), 16),
+        g: parseInt(clean.slice(2, 4), 16),
+        b: parseInt(clean.slice(4, 6), 16),
+      };
+    };
+
+    for (const name of ['doomsday-parchment (dark)', 'doomsday-parchment (light)']) {
+      const combo = parsedCombos.find((c) => c.name === name);
+      expect(combo, `Missing theme combo ${name}`).toBeDefined();
+      const bgRgb = parseRgb(combo!.tokens['--user-bubble-bg']);
+      const borderRgb = parseRgb(combo!.tokens['--user-bubble-border']);
+      expect(bgRgb.g, `${name} --user-bubble-bg must be green-dominant`).toBeGreaterThan(bgRgb.r);
+      expect(borderRgb.g, `${name} --user-bubble-border must be green-dominant`).toBeGreaterThan(borderRgb.r);
+    }
+
+    const messageBubbleSrc = readFileSync(
+      resolve(__dirname, '../../components/MessageBubble.tsx'),
+      'utf8'
+    );
+    expect(messageBubbleSrc).toContain('bg-[var(--user-bubble-bg)]');
+    expect(messageBubbleSrc).toContain('border-[var(--user-bubble-border)]');
+    expect(messageBubbleSrc).not.toMatch(/#1E1512|#1F1512|#3B2821|#F2E3DC/i);
+  });
+
   it('bundles offline fonts with zero external CDN URLs and Arabic-only Vazirmatn unicode-range', () => {
     expect(fontsCss).not.toMatch(/https?:\/\//i);
     expect(fontsCss).toContain('vazirmatn-arabic-wght-normal.woff2');

@@ -55,7 +55,9 @@ export const ReasoningBlock: React.FC<ReasoningBlockProps> = ({
   if (!reasoning) return null;
 
   const label = isActivelyThinking
-    ? 'Thinking...'
+    ? elapsedSeconds > 0
+      ? `Thinking… ${elapsedSeconds}s`
+      : 'Thinking…'
     : elapsedSeconds > 0
     ? `Thought for ${elapsedSeconds}s`
     : 'Reasoning trace';

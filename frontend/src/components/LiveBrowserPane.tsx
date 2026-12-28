@@ -9,17 +9,23 @@ import {
   EyeOff,
   Globe,
   Hand,
+  History,
   Loader2,
   Play,
   RotateCw,
   Send,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
+  BrowserHistoryEntry,
   BrowserLiveState,
+  ConversationBrowserState,
   closeBrowserLive,
   fetchBrowserState,
+  fetchConversationBrowserState,
   registerBrowserCdp,
+  saveConversationBrowserState,
   sendBrowserInput,
   setBrowserControl,
   streamBrowserEvents,
@@ -84,6 +90,31 @@ export interface LiveBrowserPaneProps {
   rightPaneWidthPct?: number;
   isAgentBrowsing?: boolean;
   onUrlChange?: (url: string) => void;
+  onPersistedStateChange?: (state: ConversationBrowserState) => void;
+}
+
+const MAX_HISTORY_ENTRIES = 50;
+
+function isPersistableConvId(id: string): boolean {
+  const trimmed = (id || '').trim();
+  return Boolean(
+    trimmed &&
+      !trimmed.startsWith('temp-') &&
+      trimmed !== 'standalone-browser' &&
+      trimmed !== 'desktop-live'
+  );
+}
+
+function isSafeHttpUrl(url: string): boolean {
+  return /^https?:\/\/[^\s]+/i.test((url || '').trim());
+}
+
+function formatHistoryHost(url: string): string {
+  try {
+    return new URL(url).hostname || url;
+  } catch {
+    return url;
+  }
 }
 
 const FORWARDED_KEYS = new Set([
@@ -115,11 +146,23 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
   rightPaneWidthPct,
   isAgentBrowsing,
   onUrlChange,
+  onPersistedStateChange,
 }) => {
   const isNativeDesktop = isTauriDesktop();
 
   const [state, setState] = useState<BrowserLiveState | null>(initialState);
   const [urlInput, setUrlInput] = useState<string>(initialState?.url || '');
+  const [history, setHistory] = useState<BrowserHistoryEntry[]>(() =>
+    Array.isArray(initialState?.history) ? initialState.history : []
+  );
+  const [historyIndex, setHistoryIndex] = useState<number>(() =>
+    typeof initialState?.history_index === 'number'
+      ? initialState.history_index
+      : Array.isArray(initialState?.history) && initialState.history.length > 0
+      ? initialState.history.length - 1
+      : -1
+  );
+  const [historyMenuOpen, setHistoryMenuOpen] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<boolean>(false);
   const [togglingControl, setTogglingControl] = useState<boolean>(false);
   const [quickText, setQuickText] = useState<string>('');
@@ -132,8 +175,10 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const nativeViewportRef = useRef<HTMLDivElement | null>(null);
+  const historyMenuRef = useRef<HTMLDivElement | null>(null);
   const lastScrollTsRef = useRef<number>(0);
   const rippleTimerRef = useRef<number | null>(null);
+  const persistTimerRef = useRef<number | null>(null);
   const registeredCdpUrlRef = useRef<string | null>(null);
   const overlayObscuredRef = useRef<boolean>(overlayObscured);
   overlayObscuredRef.current = overlayObscured;
@@ -142,6 +187,15 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
   const wasResizingRef = useRef<boolean>(false);
   const onUrlChangeRef = useRef(onUrlChange);
   onUrlChangeRef.current = onUrlChange;
+  const onPersistedStateChangeRef = useRef(onPersistedStateChange);
+  onPersistedStateChangeRef.current = onPersistedStateChange;
+  const historyRef = useRef<BrowserHistoryEntry[]>(history);
+  historyRef.current = history;
+  const historyIndexRef = useRef<number>(historyIndex);
+  historyIndexRef.current = historyIndex;
+  const stateRef = useRef<BrowserLiveState | null>(state);
+  stateRef.current = state;
+  const closingRef = useRef<boolean>(false);
   const [legacyAgentSession, setLegacyAgentSession] = useState<boolean>(() =>
     Boolean(
       isAgentBrowsing === undefined &&
@@ -150,6 +204,106 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
         (initialState?.control_mode === 'agent' ||
           /agent browsing/i.test(initialState?.status_text || ''))
     )
+  );
+
+  const persistBrowserStateNow = useCallback(
+    (payload: {
+      current_url: string;
+      current_title: string;
+      history: BrowserHistoryEntry[];
+      history_index: number;
+      is_open: boolean;
+    }) => {
+      if (!isPersistableConvId(conversationId)) return;
+      if (typeof saveConversationBrowserState !== 'function') return;
+      const safeUrl = isSafeHttpUrl(payload.current_url) ? payload.current_url : '';
+      const safeHist = payload.history.filter((h) => isSafeHttpUrl(h.url)).slice(-MAX_HISTORY_ENTRIES);
+      const safeIdx =
+        safeHist.length === 0 ? -1 : Math.max(0, Math.min(payload.history_index, safeHist.length - 1));
+      void saveConversationBrowserState(conversationId, {
+        current_url: safeUrl,
+        current_title: payload.current_title || '',
+        history: safeHist,
+        history_index: safeIdx,
+        is_open: payload.is_open,
+      })
+        .then((saved) => {
+          if (saved) {
+            onPersistedStateChangeRef.current?.(saved);
+          }
+        })
+        .catch(() => {
+          // Persistence failures are non-fatal
+        });
+    },
+    [conversationId]
+  );
+
+  const schedulePersistBrowserState = useCallback(
+    (payload: {
+      current_url: string;
+      current_title: string;
+      history: BrowserHistoryEntry[];
+      history_index: number;
+      is_open: boolean;
+    }) => {
+      if (!isPersistableConvId(conversationId)) return;
+      if (persistTimerRef.current !== null) {
+        window.clearTimeout(persistTimerRef.current);
+      }
+      persistTimerRef.current = window.setTimeout(() => {
+        persistTimerRef.current = null;
+        persistBrowserStateNow(payload);
+      }, 300);
+    },
+    [conversationId, persistBrowserStateNow]
+  );
+
+  const recordLocalNavigation = useCallback(
+    (url: string, title: string, source: 'user' | 'agent', shouldPersist = true) => {
+      const cleaned = (url || '').trim();
+      if (!isSafeHttpUrl(cleaned)) return;
+      const cleanedTitle = (title || '').trim();
+      const prevHist = historyRef.current;
+      const prevIdx = historyIndexRef.current;
+      const nowIso = new Date().toISOString();
+
+      let nextHist: BrowserHistoryEntry[];
+      let nextIdx: number;
+
+      if (prevIdx >= 0 && prevIdx < prevHist.length && prevHist[prevIdx].url === cleaned) {
+        nextHist = prevHist.map((item, i) =>
+          i === prevIdx
+            ? { ...item, title: cleanedTitle || item.title, visited_at: nowIso }
+            : item
+        );
+        nextIdx = prevIdx;
+      } else {
+        const base =
+          prevIdx >= 0 && prevIdx < prevHist.length - 1 ? prevHist.slice(0, prevIdx + 1) : prevHist;
+        nextHist = [
+          ...base,
+          { url: cleaned, title: cleanedTitle, visited_at: nowIso, source },
+        ].slice(-MAX_HISTORY_ENTRIES);
+        nextIdx = nextHist.length - 1;
+      }
+
+      historyRef.current = nextHist;
+      historyIndexRef.current = nextIdx;
+      setHistory(nextHist);
+      setHistoryIndex(nextIdx);
+
+      if (shouldPersist && !closingRef.current) {
+        schedulePersistBrowserState({
+          current_url: cleaned,
+          current_title: cleanedTitle || nextHist[nextIdx]?.title || '',
+          history: nextHist,
+          history_index: nextIdx,
+          is_open: true,
+        });
+      }
+    },
+    [schedulePersistBrowserState]
   );
 
   // Sync when initialState updates from parent (e.g., new browser_state event or side-browser click)
@@ -169,12 +323,111 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
     if (initialState.url) {
       setUrlInput(initialState.url);
     }
+    if (Array.isArray(initialState.history)) {
+      historyRef.current = initialState.history;
+      setHistory(initialState.history);
+      const nextIdx =
+        typeof initialState.history_index === 'number'
+          ? initialState.history_index
+          : initialState.history.length - 1;
+      historyIndexRef.current = nextIdx;
+      setHistoryIndex(nextIdx);
+    }
     if (initialState.status === 'browsing' || initialState.agent_browsing === true) {
       setLegacyAgentSession(true);
     } else if (initialState.status === 'idle' || initialState.agent_browsing === false) {
       setLegacyAgentSession(false);
     }
   }, [initialState]);
+
+  // Restore persisted per-conversation browser URL & history stack from SQLite on mount/switch
+  useEffect(() => {
+    closingRef.current = false;
+    if (!isPersistableConvId(conversationId)) return;
+    if (typeof fetchConversationBrowserState !== 'function') return;
+    const controller = new AbortController();
+    let cancelled = false;
+
+    void fetchConversationBrowserState(conversationId, controller.signal)
+      .then((saved) => {
+        if (cancelled || !saved) return;
+        if (Array.isArray(saved.history) && saved.history.length > 0) {
+          historyRef.current = saved.history;
+          setHistory(saved.history);
+          const nextIdx =
+            typeof saved.history_index === 'number'
+              ? saved.history_index
+              : saved.history.length - 1;
+          historyIndexRef.current = nextIdx;
+          setHistoryIndex(nextIdx);
+        }
+        const savedUrl = (saved.current_url || '').trim();
+        const currUrl = (stateRef.current?.url || '').trim();
+        if (savedUrl && (!currUrl || currUrl === 'https://duckduckgo.com')) {
+          setUrlInput(savedUrl);
+          onUrlChangeRef.current?.(savedUrl);
+          setState((prev) =>
+            prev
+              ? { ...prev, url: savedUrl, title: saved.current_title || prev.title }
+              : {
+                  conversation_id: conversationId,
+                  active: true,
+                  url: savedUrl,
+                  title: saved.current_title || 'Live Browser',
+                  viewport_width: 1280,
+                  viewport_height: 720,
+                  control_mode: 'user',
+                  status: 'idle',
+                  agent_browsing: false,
+                  status_text: '',
+                  updated_at: saved.updated_at || new Date().toISOString(),
+                  history: saved.history,
+                  history_index: saved.history_index,
+                  is_open: true,
+                }
+          );
+          if (isNativeDesktop && savedUrl !== currUrl) {
+            void embeddedBrowserNavigate(savedUrl).catch(() => {});
+          }
+        }
+        onPersistedStateChangeRef.current?.({ ...saved, is_open: true });
+      })
+      .catch(() => {
+        // Non-fatal if conversation is new or offline
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [conversationId, isNativeDesktop]);
+
+  // Close History dropdown on outside click or Escape, and keep native WebView2 from occluding it
+  useEffect(() => {
+    if (!historyMenuOpen) return;
+    if (isNativeDesktop && !isResizingRef.current) {
+      void setEmbeddedBrowserVisible(false).catch(() => {});
+    }
+    const handlePointerDown = (e: MouseEvent) => {
+      if (historyMenuRef.current && !historyMenuRef.current.contains(e.target as Node)) {
+        setHistoryMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setHistoryMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+      if (isNativeDesktop && !overlayObscuredRef.current && !isResizingRef.current) {
+        void setEmbeddedBrowserVisible(true).catch(() => {});
+      }
+    };
+  }, [historyMenuOpen, isNativeDesktop]);
 
   // Native Desktop Child WebView2 lifecycle: open, register CDP with backend, sync bounds & navigation events
   useEffect(() => {
@@ -254,6 +507,7 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
       if (payload.url) {
         setUrlInput(payload.url);
         onUrlChangeRef.current?.(payload.url);
+        recordLocalNavigation(payload.url, payload.title || '', 'user', true);
       }
       setState((prev) => ({
         conversation_id: prev?.conversation_id || conversationId,
@@ -384,8 +638,26 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
             ? incoming.last_frame_b64
             : prev?.last_frame_b64 ?? null,
       }));
+      if (Array.isArray(incoming.history)) {
+        historyRef.current = incoming.history;
+        setHistory(incoming.history);
+        const nextIdx =
+          typeof incoming.history_index === 'number'
+            ? incoming.history_index
+            : incoming.history.length - 1;
+        historyIndexRef.current = nextIdx;
+        setHistoryIndex(nextIdx);
+      }
       if (incoming.url) {
         setUrlInput(incoming.url);
+        if (!Array.isArray(incoming.history)) {
+          recordLocalNavigation(
+            incoming.url,
+            incoming.title || '',
+            incoming.agent_browsing ? 'agent' : 'user',
+            false
+          );
+        }
       }
     };
 
@@ -424,6 +696,9 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
       if (rippleTimerRef.current) {
         window.clearTimeout(rippleTimerRef.current);
       }
+      if (persistTimerRef.current !== null) {
+        window.clearTimeout(persistTimerRef.current);
+      }
     };
   }, []);
 
@@ -454,6 +729,7 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
           if (payload.action === 'navigate' && payload.url) {
             await embeddedBrowserNavigate(payload.url);
             onUrlChangeRef.current?.(payload.url);
+            recordLocalNavigation(payload.url, '', 'user', true);
             setState((prev) =>
               prev ? { ...prev, url: payload.url || prev.url } : prev
             );
@@ -472,7 +748,13 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
         });
         if (res.state) {
           setState(res.state);
-          if (res.state.url) setUrlInput(res.state.url);
+          if (res.state.url) {
+            setUrlInput(res.state.url);
+            onUrlChangeRef.current?.(res.state.url);
+            if (payload.action === 'navigate') {
+              recordLocalNavigation(res.state.url, res.state.title || '', 'user', true);
+            }
+          }
         }
         if (res.ok === false && res.message) {
           setErrorBanner(res.message);
@@ -510,6 +792,18 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
   };
 
   const handleClosePane = () => {
+    closingRef.current = true;
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    persistBrowserStateNow({
+      current_url: stateRef.current?.url || urlInput || '',
+      current_title: stateRef.current?.title || '',
+      history: historyRef.current,
+      history_index: historyIndexRef.current,
+      is_open: false,
+    });
     if (isNativeDesktop) {
       void closeEmbeddedBrowser().catch(() => {});
     }
@@ -517,6 +811,75 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
       void closeBrowserLive(conversationId).catch(() => {});
     }
     onClose();
+  };
+
+  const handleStepHistory = (direction: 'back' | 'forward') => {
+    const delta = direction === 'back' ? -1 : 1;
+    const targetIdx = historyIndexRef.current + delta;
+    if (targetIdx >= 0 && targetIdx < historyRef.current.length) {
+      const target = historyRef.current[targetIdx];
+      historyIndexRef.current = targetIdx;
+      setHistoryIndex(targetIdx);
+      setUrlInput(target.url);
+      onUrlChangeRef.current?.(target.url);
+      setState((prev) =>
+        prev ? { ...prev, url: target.url, title: target.title || prev.title } : prev
+      );
+      schedulePersistBrowserState({
+        current_url: target.url,
+        current_title: target.title || '',
+        history: historyRef.current,
+        history_index: targetIdx,
+        is_open: true,
+      });
+      if (isNativeDesktop) {
+        void embeddedBrowserNavigate(target.url).catch(() => {});
+        return;
+      }
+      void runInput({ action: 'navigate', url: target.url });
+      return;
+    }
+    void runInput({ action: direction });
+  };
+
+  const handleJumpToHistoryEntry = (idx: number) => {
+    const entry = historyRef.current[idx];
+    if (!entry) return;
+    setHistoryMenuOpen(false);
+    historyIndexRef.current = idx;
+    setHistoryIndex(idx);
+    setUrlInput(entry.url);
+    onUrlChangeRef.current?.(entry.url);
+    setState((prev) =>
+      prev ? { ...prev, url: entry.url, title: entry.title || prev.title } : prev
+    );
+    schedulePersistBrowserState({
+      current_url: entry.url,
+      current_title: entry.title || '',
+      history: historyRef.current,
+      history_index: idx,
+      is_open: true,
+    });
+    if (isNativeDesktop) {
+      void embeddedBrowserNavigate(entry.url).catch(() => {});
+      return;
+    }
+    void runInput({ action: 'navigate', url: entry.url });
+  };
+
+  const handleClearHistory = () => {
+    historyRef.current = [];
+    historyIndexRef.current = -1;
+    setHistory([]);
+    setHistoryIndex(-1);
+    setHistoryMenuOpen(false);
+    persistBrowserStateNow({
+      current_url: stateRef.current?.url || urlInput || '',
+      current_title: stateRef.current?.title || '',
+      history: [],
+      history_index: -1,
+      is_open: true,
+    });
   };
 
   const handleUrlSubmit = (e: React.FormEvent) => {
@@ -662,14 +1025,14 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
           </div>
         </div>
 
-        {/* Navigation + Editable URL Bar */}
+        {/* Navigation + History + Editable URL Bar */}
         <div className="flex items-center gap-1.5">
           <button
             type="button"
             aria-label="Back"
             title="Back"
             disabled={!navButtonsEnabled}
-            onClick={() => void runInput({ action: 'back' })}
+            onClick={() => handleStepHistory('back')}
             className="p-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
           >
             <ArrowLeft className="w-3.5 h-3.5 rtl:-scale-x-100" aria-hidden="true" />
@@ -679,7 +1042,7 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
             aria-label="Forward"
             title="Forward"
             disabled={!navButtonsEnabled}
-            onClick={() => void runInput({ action: 'forward' })}
+            onClick={() => handleStepHistory('forward')}
             className="p-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
           >
             <ArrowRight className="w-3.5 h-3.5 rtl:-scale-x-100" aria-hidden="true" />
@@ -697,6 +1060,90 @@ export const LiveBrowserPane: React.FC<LiveBrowserPaneProps> = ({
               aria-hidden="true"
             />
           </button>
+
+          <div ref={historyMenuRef} className="relative">
+            <button
+              type="button"
+              data-testid="browser-history-btn"
+              aria-label="Browser history"
+              aria-expanded={historyMenuOpen}
+              aria-haspopup="menu"
+              title="Chat browser history"
+              onClick={() => setHistoryMenuOpen((prev) => !prev)}
+              className={`p-1.5 rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] ${
+                historyMenuOpen
+                  ? 'border-[var(--accent-fill)] bg-[var(--accent-tint)] text-[var(--accent-text)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-l3)]'
+              }`}
+            >
+              <History className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+            {historyMenuOpen && (
+              <div
+                role="menu"
+                data-testid="browser-history-menu"
+                aria-label="Visited pages in this chat"
+                className="absolute start-0 top-full mt-1.5 z-40 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l1)] shadow-xl overflow-hidden"
+              >
+                <div className="flex items-center justify-between px-3 py-2 border-b border-[var(--border-subtle)]">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    History ({history.length})
+                  </span>
+                  {history.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="browser-history-clear-btn"
+                      onClick={handleClearHistory}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--danger)] hover:bg-[var(--bg-l2)] transition-colors"
+                    >
+                      <Trash2 className="w-3 h-3" aria-hidden="true" />
+                      <span>Clear</span>
+                    </button>
+                  )}
+                </div>
+                <div className="max-h-64 overflow-y-auto py-1">
+                  {history.length === 0 ? (
+                    <p className="px-3 py-4 text-xs text-center text-[var(--text-muted)]">
+                      No visited pages in this chat yet.
+                    </p>
+                  ) : (
+                    [...history]
+                      .map((entry, originalIdx) => ({ entry, originalIdx }))
+                      .reverse()
+                      .map(({ entry, originalIdx }) => {
+                        const isCurrent = originalIdx === historyIndex;
+                        return (
+                          <button
+                            key={`${entry.url}-${originalIdx}`}
+                            type="button"
+                            role="menuitem"
+                            data-testid={`browser-history-item-${originalIdx}`}
+                            onClick={() => handleJumpToHistoryEntry(originalIdx)}
+                            className={`w-full px-3 py-2 text-start flex flex-col gap-0.5 transition-colors ${
+                              isCurrent
+                                ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                                : 'hover:bg-[var(--bg-l2)] text-[var(--text-primary)]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-medium truncate">
+                                {entry.title || formatHistoryHost(entry.url)}
+                              </span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-l2)] text-[var(--text-muted)] shrink-0">
+                                {entry.source === 'agent' ? 'Agent' : 'You'}
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-[var(--text-muted)] truncate">
+                              {entry.url}
+                            </span>
+                          </button>
+                        );
+                      })
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
 
           <form onSubmit={handleUrlSubmit} className="flex-1 min-w-0">
             <input

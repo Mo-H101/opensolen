@@ -199,7 +199,7 @@ async def test_list_models_merges_lmstudio_and_ollama_and_supports_refresh(monke
     ol_entry = next(m for m in resp["models"] if m["id"] == "ollama/llama3.2:latest")
     assert ol_entry["name"] == "llama3.2:latest"
     assert ol_entry["provider"] == "ollama"
-    assert ol_entry["provider_label"] == "Ollama (Local)"
+    assert ol_entry["provider_label"] == "Local Ollama"
 
 
 @pytest.mark.asyncio

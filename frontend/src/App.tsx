@@ -4,6 +4,7 @@ import {
   AssistantProfile,
   AuthStatus,
   BrowserLiveState,
+  ConversationBrowserState,
   ImageAttachment,
   KnowledgeSource,
   MemoryStatus,
@@ -32,6 +33,7 @@ import {
   fetchAssistants,
   fetchAuthStatus,
   fetchConversation,
+  fetchConversationBrowserState,
   fetchConversationExportHtml,
   fetchConversationMessagesPage,
   fetchConversations,
@@ -59,9 +61,11 @@ import {
   pausePack,
   reconnectToolServer,
   renameConversation,
+  resolveApiUrl,
   respondToToolApproval,
   resumePack,
   runTaskNow,
+  saveConversationBrowserState,
   saveResearchToNotebook,
   selectConversationBranch,
   sendBrowserInput,
@@ -548,16 +552,17 @@ export default function App() {
   const [activeLiveBrowser, setActiveLiveBrowser] = useState<BrowserLiveState | null>(null);
   const [isAgentBrowsing, setIsAgentBrowsing] = useState<boolean>(false);
   const prevConvIdRef = useRef<string | null>(activeConvId);
+  const savedBrowserStatesRef = useRef<Map<string, ConversationBrowserState>>(new Map());
 
-  // Scope right-side panes strictly to the active conversation so switching chats
-  // or starting a New Chat never leaves a prior chat's report, artifact, or browser open.
+  // Scope right-side panes strictly to the active conversation and restore any persisted
+  // Live Browser state (active URL, history stack, and open/closed state) when switching
+  // chats or restarting OpenSolen.
   useEffect(() => {
     const prevId = prevConvIdRef.current;
     prevConvIdRef.current = activeConvId;
-    if (prevId === activeConvId) return;
     const isTempPromotion =
       (prevId === null || prevId.startsWith('temp-')) && Boolean(activeConvId);
-    if (!isTempPromotion) {
+    if (prevId !== activeConvId && !isTempPromotion) {
       setActiveResearchReport(null);
       setActiveArtifact(null);
       setActiveLiveBrowser(null);
@@ -567,6 +572,54 @@ export default function App() {
         void closeEmbeddedBrowser().catch(() => {});
       }
     }
+    if (!activeConvId || activeConvId.startsWith('temp-')) return;
+    if (typeof fetchConversationBrowserState !== 'function') return;
+    const controller = new AbortController();
+    let cancelled = false;
+    void fetchConversationBrowserState(activeConvId, controller.signal)
+      .then((saved) => {
+        if (cancelled || !saved) return;
+        savedBrowserStatesRef.current.set(activeConvId, saved);
+        if (saved.is_open && saved.current_url) {
+          setActiveArtifact(null);
+          setActiveResearchReport(null);
+          setIsAgentBrowsing(false);
+          setActiveLiveBrowser((prev) =>
+            prev && prev.conversation_id === activeConvId
+              ? {
+                  ...prev,
+                  url: prev.url || saved.current_url,
+                  title: prev.title || saved.current_title || 'Live Browser',
+                  history: saved.history,
+                  history_index: saved.history_index,
+                  is_open: true,
+                }
+              : {
+                  conversation_id: activeConvId,
+                  active: true,
+                  url: saved.current_url,
+                  title: saved.current_title || 'Live Browser',
+                  viewport_width: 1280,
+                  viewport_height: 720,
+                  control_mode: 'user',
+                  status: 'idle',
+                  agent_browsing: false,
+                  status_text: '',
+                  updated_at: saved.updated_at || new Date().toISOString(),
+                  history: saved.history,
+                  history_index: saved.history_index,
+                  is_open: true,
+                }
+          );
+        }
+      })
+      .catch(() => {
+        // Ignore if backend is offline or conversation has no saved browser state
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [activeConvId]);
 
   const handleOpenResearchReport = useCallback((report: ResearchReport) => {
@@ -985,7 +1038,7 @@ export default function App() {
     if (typeof EventSource === 'undefined') return;
     let es: EventSource | null = null;
     try {
-      es = new EventSource('/api/events');
+      es = new EventSource(resolveApiUrl('/api/events'));
       es.addEventListener('title_updated', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data || '{}');
@@ -2794,6 +2847,7 @@ export default function App() {
           models={models}
           selectedModelId={selectedModelId}
           onSelectModel={handleSelectModel}
+          onRefreshModels={handleModelsRefresh}
           escalate={escalate}
           onToggleEscalate={() => setEscalate((prev) => !prev)}
           incognito={Boolean(activeConversation ? activeConversation.incognito : incognitoMode)}
@@ -2809,24 +2863,47 @@ export default function App() {
           onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           onNewChat={handleNewChat}
           onOpenBrowser={() => {
+            const targetConvId = activeConversation?.id || 'desktop-live';
+            const cached = savedBrowserStatesRef.current.get(targetConvId);
+            const resumeUrl = (cached?.current_url || '').trim() || 'https://duckduckgo.com';
+            const resumeTitle = (cached?.current_title || '').trim() || 'Live Browser';
             setActiveArtifact(null);
             setActiveResearchReport(null);
             setIsAgentBrowsing(false);
             setActiveLiveBrowser((prev) =>
               prev || {
-                conversation_id: activeConversation?.id || 'desktop-live',
+                conversation_id: targetConvId,
                 active: true,
-                url: 'https://duckduckgo.com',
-                title: 'Live Browser',
+                url: resumeUrl,
+                title: resumeTitle,
                 viewport_width: 1280,
                 viewport_height: 720,
                 control_mode: 'user',
                 status: 'idle',
                 agent_browsing: false,
                 status_text: '',
-                updated_at: new Date().toISOString(),
+                updated_at: cached?.updated_at || new Date().toISOString(),
+                history: cached?.history || [],
+                history_index: cached?.history_index ?? -1,
+                is_open: true,
               }
             );
+            if (
+              targetConvId &&
+              !targetConvId.startsWith('temp-') &&
+              targetConvId !== 'desktop-live' &&
+              typeof saveConversationBrowserState === 'function'
+            ) {
+              void saveConversationBrowserState(targetConvId, {
+                is_open: true,
+              })
+                .then((saved) => {
+                  if (saved) {
+                    savedBrowserStatesRef.current.set(targetConvId, saved);
+                  }
+                })
+                .catch(() => {});
+            }
           }}
           ttsVoice={ttsVoice}
           ttsRate={ttsRate}
@@ -3259,6 +3336,9 @@ export default function App() {
                   onUrlChange={(nextUrl) =>
                     setActiveLiveBrowser((prev) => (prev ? { ...prev, url: nextUrl } : prev))
                   }
+                  onPersistedStateChange={(saved) => {
+                    savedBrowserStatesRef.current.set(saved.conversation_id, saved);
+                  }}
                 />
               </Suspense>
             ) : null}

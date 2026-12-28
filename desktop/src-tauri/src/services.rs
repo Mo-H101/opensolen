@@ -138,6 +138,25 @@ pub fn parse_ready_port(line: &str) -> Option<u16> {
     Some(msg.port)
 }
 
+#[derive(Debug, Deserialize)]
+struct RouterReadyMessage {
+    host: String,
+    port: u16,
+}
+
+/// Parses an `OPENSOLEN_ROUTER_READY {"host":"127.0.0.1","port":<actual_port>}` stdout line.
+/// Only accepts loopback `127.0.0.1` and non-zero ports.
+pub fn parse_router_ready_port(line: &str) -> Option<(String, u16)> {
+    let trimmed = line.trim();
+    let json_part = trimmed.strip_prefix("OPENSOLEN_ROUTER_READY ")?.trim();
+    let msg: RouterReadyMessage = serde_json::from_str(json_part).ok()?;
+    let host = msg.host.trim();
+    if host != "127.0.0.1" || msg.port == 0 {
+        return None;
+    }
+    Some((host.to_string(), msg.port))
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopBootstrap {
@@ -183,6 +202,7 @@ pub struct ServiceSpec {
     pub args: Vec<String>,
     pub working_dir: PathBuf,
     pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
     pub log_path: PathBuf,
     pub available: bool,
     pub unavailable_reason: Option<String>,
@@ -223,10 +243,13 @@ struct SupervisorInner {
     last_error: Option<String>,
     ipc_token: String,
     router_token: String,
+    router_admin_password: String,
 }
 
 pub struct ServiceSupervisor {
     inner: Mutex<SupervisorInner>,
+    router_port: Arc<AtomicU16>,
+    router_ready_emitted: Arc<AtomicBool>,
     backend_port: Arc<AtomicU16>,
     backend_ready_emitted: Arc<AtomicBool>,
     shutdown_requested: AtomicBool,
@@ -490,39 +513,312 @@ pub fn build_python_launch_args(is_embedded_runtime: bool, port: u16) -> Vec<Str
     build_python_launch_args_for_host(is_embedded_runtime, "127.0.0.1", port)
 }
 
-/// Loads or creates a persistent 32-byte (64 lowercase hex chars) AES-256-GCM
-/// encryption key for the local Model Router at `<root>/data/.router-encryption-key`.
-/// Never logs the key value.
-pub fn load_or_create_router_encryption_key(root: &Path) -> Result<String, String> {
-    let data_dir = root.join("data");
-    let key_path = data_dir.join(".router-encryption-key");
+pub const ROUTER_ADMIN_EMAIL: &str = "opensolen@local.invalid";
+const ROUTER_ENCRYPTION_KEY_DPAPI_FILE: &str = ".router-encryption-key.dpapi";
+const ROUTER_ADMIN_PASSWORD_DPAPI_FILE: &str = ".router-admin-password.dpapi";
+const ROUTER_ADMIN_PROVISIONED_MARKER: &str = ".router-admin-provisioned";
 
-    if let Ok(existing) = fs::read_to_string(&key_path) {
-        let trimmed = existing.trim();
-        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(trimmed.to_ascii_lowercase());
+#[cfg(windows)]
+#[repr(C)]
+struct CryptIntegerBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+}
+
+#[cfg(windows)]
+#[link(name = "crypt32")]
+extern "system" {
+    fn CryptProtectData(
+        p_data_in: *const CryptIntegerBlob,
+        sz_data_descr: *const u16,
+        p_optional_entropy: *const CryptIntegerBlob,
+        pv_reserved: *mut core::ffi::c_void,
+        p_prompt_struct: *const core::ffi::c_void,
+        dw_flags: u32,
+        p_data_out: *mut CryptIntegerBlob,
+    ) -> i32;
+
+    fn CryptUnprotectData(
+        p_data_in: *const CryptIntegerBlob,
+        ppsz_data_descr: *mut *mut u16,
+        p_optional_entropy: *const CryptIntegerBlob,
+        pv_reserved: *mut core::ffi::c_void,
+        p_prompt_struct: *const core::ffi::c_void,
+        dw_flags: u32,
+        p_data_out: *mut CryptIntegerBlob,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
+    let mut in_buf = plaintext.to_vec();
+    let in_blob = CryptIntegerBlob {
+        cb_data: in_buf.len() as u32,
+        pb_data: in_buf.as_mut_ptr(),
+    };
+    let mut out_blob = CryptIntegerBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pb_data.is_null() {
+        return Err("Win32 CryptProtectData failed".to_string());
+    }
+    let protected = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+        let vec = slice.to_vec();
+        LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+        vec
+    };
+    Ok(protected)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
+    let mut in_buf = ciphertext.to_vec();
+    let in_blob = CryptIntegerBlob {
+        cb_data: in_buf.len() as u32,
+        pb_data: in_buf.as_mut_ptr(),
+    };
+    let mut out_blob = CryptIntegerBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pb_data.is_null() {
+        return Err("Win32 CryptUnprotectData failed".to_string());
+    }
+    let plain = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+        let vec = slice.to_vec();
+        LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+        vec
+    };
+    Ok(plain)
+}
+
+#[cfg(not(windows))]
+fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(plaintext.to_vec())
+}
+
+#[cfg(not(windows))]
+fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(ciphertext.to_vec())
+}
+
+fn write_dpapi_secret(path: &Path, secret: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    let sealed = dpapi_protect(secret.as_bytes())?;
+    let tmp_path = path.with_extension(format!("dpapi.tmp-{}", std::process::id()));
+    if fs::write(&tmp_path, &sealed).is_ok() {
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            fs::write(path, &sealed)
+                .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+        }
+    } else {
+        fs::write(path, &sealed)
+            .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn read_dpapi_hex64(path: &Path) -> Option<String> {
+    let raw = fs::read(path).ok()?;
+    let plain = dpapi_unprotect(&raw).ok()?;
+    let text = String::from_utf8(plain).ok()?;
+    let trimmed = text.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    None
+}
+
+/// Returns the canonical router state directory (`<app_data_dir>/router`).
+pub fn resolve_router_state_dir(root: &Path) -> PathBuf {
+    resolve_app_data_dir_for_root(root).join("router")
+}
+
+/// Best-effort owner-only Windows NTFS ACL hardening on `<app_data_dir>/router`.
+pub fn ensure_router_dir_owner_only_acl(dir: &Path) {
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        if user.trim().is_empty() {
+            return;
+        }
+        let grant_user = format!("{}:(OI)(CI)F", user.trim());
+        let _ = Command::new("icacls")
+            .arg(dir)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                &grant_user,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Loads or creates a persistent 32-byte (64 lowercase hex chars) AES-256-GCM
+/// encryption key for the local Model Router sealed with Windows DPAPI.
+/// Preserves any existing legacy `.router-encryption-key` so existing user
+/// databases remain 100% decryptable. Never logs the key value or writes
+/// plaintext `.encryption-key` to disk.
+pub fn load_or_create_router_encryption_key(root: &Path) -> Result<String, String> {
+    let router_dir = resolve_router_state_dir(root);
+    ensure_router_dir_owner_only_acl(&router_dir);
+    let dpapi_path = router_dir.join(ROUTER_ENCRYPTION_KEY_DPAPI_FILE);
+
+    if let Some(existing) = read_dpapi_hex64(&dpapi_path) {
+        return Ok(existing);
+    }
+
+    // Migrate any existing plaintext router encryption key into DPAPI so existing DBs stay decryptable.
+    let legacy_candidates = [
+        router_dir.join(".router-encryption-key"),
+        resolve_app_data_dir_for_root(root).join(".router-encryption-key"),
+        root.join("data").join(".router-encryption-key"),
+    ];
+    for candidate in &legacy_candidates {
+        if let Ok(existing) = fs::read_to_string(candidate) {
+            let trimmed = existing.trim();
+            if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let normalized = trimmed.to_ascii_lowercase();
+                let _ = write_dpapi_secret(&dpapi_path, &normalized);
+                return Ok(normalized);
+            }
         }
     }
 
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|err| format!("CSPRNG failed: {err}"))?;
     let hex_key = bytes_to_lower_hex(&bytes);
-
-    fs::create_dir_all(&data_dir)
-        .map_err(|err| format!("failed to create {}: {err}", data_dir.display()))?;
-    let tmp_path = data_dir.join(format!(".router-encryption-key.tmp-{}", std::process::id()));
-    if fs::write(&tmp_path, &hex_key).is_ok() {
-        if fs::rename(&tmp_path, &key_path).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-            fs::write(&key_path, &hex_key)
-                .map_err(|err| format!("failed to write {}: {err}", key_path.display()))?;
-        }
-    } else {
-        fs::write(&key_path, &hex_key)
-            .map_err(|err| format!("failed to write {}: {err}", key_path.display()))?;
-    }
-
+    write_dpapi_secret(&dpapi_path, &hex_key)?;
     Ok(hex_key)
+}
+
+/// Loads or creates a DPAPI-sealed 32-byte random hex admin password for the local Model Router.
+pub fn load_or_create_router_admin_password(root: &Path) -> Result<String, String> {
+    let router_dir = resolve_router_state_dir(root);
+    ensure_router_dir_owner_only_acl(&router_dir);
+    let dpapi_path = router_dir.join(ROUTER_ADMIN_PASSWORD_DPAPI_FILE);
+    if let Some(existing) = read_dpapi_hex64(&dpapi_path) {
+        return Ok(existing);
+    }
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| format!("CSPRNG failed: {err}"))?;
+    let hex_pass = bytes_to_lower_hex(&bytes);
+    write_dpapi_secret(&dpapi_path, &hex_pass)?;
+    Ok(hex_pass)
+}
+
+/// One-time safe upgrade migration from v2.1.0 `<data_dir>/freeapi.db` into
+/// `<router_dir>/freeapi.db` (plus `-wal` and `-shm` sidecars if present).
+/// Leaves the legacy copy intact for rollback safety and never overwrites an
+/// existing `<router_dir>/freeapi.db`. Returns `Ok(true)` when a migration ran.
+pub fn migrate_legacy_router_db_if_needed(
+    data_dir: &Path,
+    router_dir: &Path,
+) -> Result<bool, String> {
+    let target_db = router_dir.join("freeapi.db");
+    if target_db.is_file() {
+        return Ok(false);
+    }
+    let legacy_db = data_dir.join("freeapi.db");
+    if !legacy_db.is_file() {
+        return Ok(false);
+    }
+    fs::create_dir_all(router_dir)
+        .map_err(|err| format!("failed to create {}: {err}", router_dir.display()))?;
+    fs::copy(&legacy_db, &target_db).map_err(|err| {
+        format!(
+            "failed to migrate {} -> {}: {err}",
+            legacy_db.display(),
+            target_db.display()
+        )
+    })?;
+    for sidecar in ["freeapi.db-wal", "freeapi.db-shm"] {
+        let src = data_dir.join(sidecar);
+        if src.is_file() {
+            let dst = router_dir.join(sidecar);
+            let _ = fs::copy(&src, &dst);
+        }
+    }
+    Ok(true)
+}
+
+/// Reads `models.auto_check_cooldowns` from `<data_dir>/settings.json` (defaulting to `true`).
+pub fn read_auto_check_cooldowns_from_settings(data_dir: &Path) -> bool {
+    let settings_path = data_dir.join("settings.json");
+    let raw = match fs::read_to_string(&settings_path) {
+        Ok(text) => text,
+        Err(_) => return true,
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return true,
+    };
+    parsed
+        .get("models")
+        .and_then(|m| m.get("auto_check_cooldowns"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// Resolves `COOLDOWN_PROBE_DISABLED` (`"0"` enabled, `"1"` disabled) honoring an
+/// explicit `OPENSOLEN_COOLDOWN_PROBE_DISABLED` env override first, then
+/// `<data_dir>/settings.json` (`models.auto_check_cooldowns`, default `true` -> `"0"`).
+pub fn resolve_cooldown_probe_disabled(data_dir: &Path, env_override: Option<&str>) -> &'static str {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return "1";
+        }
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return "0";
+        }
+    }
+    if read_auto_check_cooldowns_from_settings(data_dir) {
+        "0"
+    } else {
+        "1"
+    }
 }
 
 /// Build the 2 service command specs with scoped lockdown env vars and lean runtime flags.
@@ -532,31 +828,99 @@ pub fn build_service_specs_with_tokens(
     ipc_token: Option<&str>,
 ) -> Vec<ServiceSpec> {
     let logs_dir = logs_dir_for(root);
-    let router_db_path = root.join("data").join("freeapi.db");
-    let router_db_path_str = router_db_path.to_string_lossy().into_owned();
+    let canonical_data_dir = resolve_app_data_dir_for_root(root);
+    let router_state_dir = resolve_router_state_dir(root);
+    ensure_router_dir_owner_only_acl(&router_state_dir);
 
-    // 1. FreeLLMAPI Router (:3001) — locked strictly to 127.0.0.1 with persistent ENCRYPTION_KEY.
-    // Prefer staged embedded runtime (runtime/node/node.exe + runtime/router/router.cjs)
-    // in installed and portable layouts; fall back to dev checkout (router/freellmapi).
+    match migrate_legacy_router_db_if_needed(&canonical_data_dir, &router_state_dir) {
+        Ok(true) => {
+            eprintln!(
+                "[OpenSolen] Migrated legacy router DB {} -> {} (legacy copy preserved)",
+                canonical_data_dir.join("freeapi.db").display(),
+                router_state_dir.join("freeapi.db").display(),
+            );
+        }
+        Ok(false) => {}
+        Err(err) => {
+            eprintln!("[OpenSolen] Warning: legacy router DB migration skipped: {err}");
+        }
+    }
+
+    let router_db_path = router_state_dir.join("freeapi.db");
+    let router_db_path_str = router_db_path.to_string_lossy().into_owned();
+    let admin_provisioned_marker = router_state_dir.join(ROUTER_ADMIN_PROVISIONED_MARKER);
+    let needs_first_boot_admin = !router_db_path.is_file() || !admin_provisioned_marker.is_file();
+
+    // 1. FreeLLMAPI Router (ephemeral 127.0.0.1:0) — full lockdown env contract.
+    // Prefer staged embedded runtime (runtime/node/node.exe + runtime/router/router.mjs or router.cjs),
+    // then dev bundle (router/dist/router.mjs), then legacy dev checkout (router/freellmapi/server/dist/index.js).
     let staged_node_exe = root.join("runtime").join("node").join("node.exe");
     let staged_router_dir = root.join("runtime").join("router");
+    let staged_router_mjs = staged_router_dir.join("router.mjs");
     let staged_router_cjs = staged_router_dir.join("router.cjs");
     let staged_router_modules = staged_router_dir.join("node_modules");
-    let staged_freellm_available = staged_node_exe.is_file() && staged_router_cjs.is_file();
+    let staged_entry_name = if staged_router_mjs.is_file() {
+        Some("router.mjs")
+    } else if staged_router_cjs.is_file() {
+        Some("router.cjs")
+    } else {
+        None
+    };
+    let staged_freellm_available = staged_node_exe.is_file() && staged_entry_name.is_some();
 
+    let dev_router_dist_dir = root.join("router").join("dist");
+    let dev_router_mjs = dev_router_dist_dir.join("router.mjs");
     let dev_freellm_dir = root.join("router").join("freellmapi");
+    let dev_freellm_modules = dev_freellm_dir.join("node_modules");
     let dev_freellm_entry = dev_freellm_dir.join("server").join("dist").join("index.js");
+    let dev_bundle_available = dev_router_mjs.is_file();
     let dev_freellm_available = dev_freellm_dir.is_dir() && dev_freellm_entry.is_file();
 
+    let env_cooldown_override = std::env::var("OPENSOLEN_COOLDOWN_PROBE_DISABLED").ok();
+    let cooldown_probe_disabled =
+        resolve_cooldown_probe_disabled(&canonical_data_dir, env_cooldown_override.as_deref());
+
     let mut freellm_env = vec![
+        ("NODE_ENV".to_string(), "production".to_string()),
         ("HOST".to_string(), "127.0.0.1".to_string()),
         ("HOST_BIND".to_string(), "127.0.0.1".to_string()),
-        ("ALLOWED_HOSTS".to_string(), "127.0.0.1,localhost".to_string()),
-        ("CATALOG_SYNC_DISABLED".to_string(), "1".to_string()),
+        ("PORT".to_string(), "0".to_string()),
+        ("ALLOWED_HOSTS".to_string(), "localhost,127.0.0.1".to_string()),
+        ("TRUST_PROXY".to_string(), "false".to_string()),
         ("FREEAPI_DB_PATH".to_string(), router_db_path_str.clone()),
+        ("FREEAPI_DB_DIR_HARDENING".to_string(), "0".to_string()),
+        ("CATALOG_SYNC_DISABLED".to_string(), "1".to_string()),
+        ("FREELLMAPI_UPDATE_CHECK".to_string(), "off".to_string()),
+        ("COOLDOWN_PROBE_DISABLED".to_string(), cooldown_probe_disabled.to_string()),
+        ("CLOUDFLARE_NEURON_ANALYTICS".to_string(), "0".to_string()),
+        ("MODEL_PROBE_ENABLED".to_string(), "0".to_string()),
+        ("WRAPPED_ENABLED".to_string(), "false".to_string()),
+        ("FREEAPI_DB_BACKUP_TARGET".to_string(), "".to_string()),
+        ("FALLBACK_DETAIL_HEADER".to_string(), "0".to_string()),
+        ("IMAGE_NORMALIZE".to_string(), "off".to_string()),
+        ("IMAGE_NORMALIZE_MAX_PIXELS".to_string(), "67108864".to_string()),
+        ("REQUEST_BODY_LIMIT_MB".to_string(), "25".to_string()),
+        ("PROXY_RATE_LIMIT_RPM".to_string(), "0".to_string()),
+        ("ADMIN_RATE_LIMIT_RPM".to_string(), "0".to_string()),
+        ("FALLBACK_MAX_ATTEMPTS".to_string(), "16".to_string()),
+        ("FALLBACK_TIME_BUDGET_MS".to_string(), "45000".to_string()),
+        ("HEALTH_TRANSPORT_PARK_AFTER".to_string(), "6".to_string()),
+        ("STREAM_KEEPALIVE_MS".to_string(), "0".to_string()),
     ];
-    if let Ok(enc_key) = load_or_create_router_encryption_key(root) {
-        freellm_env.push(("ENCRYPTION_KEY".to_string(), enc_key));
+    let enc_key_res = load_or_create_router_encryption_key(root);
+    if let Ok(ref enc_key) = enc_key_res {
+        freellm_env.push(("ENCRYPTION_KEY".to_string(), enc_key.clone()));
+    }
+    if needs_first_boot_admin {
+        if let Ok(admin_pw) = load_or_create_router_admin_password(root) {
+            let cfg_json = serde_json::json!({
+                "admin": {
+                    "email": ROUTER_ADMIN_EMAIL,
+                    "password": admin_pw,
+                }
+            });
+            freellm_env.push(("FREEAPI_CONFIG_JSON".to_string(), cfg_json.to_string()));
+        }
     }
     if let Some(tok) = router_token {
         if !tok.is_empty() {
@@ -565,7 +929,7 @@ pub fn build_service_specs_with_tokens(
         }
     }
     let (freellm_program, freellm_args, freellm_cwd, freellm_available, freellm_reason) =
-        if staged_freellm_available {
+        if let Some(entry_name) = staged_entry_name.filter(|_| staged_freellm_available) {
             if staged_router_modules.is_dir() {
                 freellm_env.push((
                     "NODE_PATH".to_string(),
@@ -574,8 +938,22 @@ pub fn build_service_specs_with_tokens(
             }
             (
                 staged_node_exe.clone(),
-                build_node_router_args_for("router.cjs"),
+                build_node_router_args_for(entry_name),
                 staged_router_dir,
+                true,
+                None,
+            )
+        } else if dev_bundle_available {
+            if dev_freellm_modules.is_dir() {
+                freellm_env.push((
+                    "NODE_PATH".to_string(),
+                    dev_freellm_modules.to_string_lossy().into_owned(),
+                ));
+            }
+            (
+                PathBuf::from("node"),
+                build_node_router_args_for("router.mjs"),
+                dev_router_dist_dir,
                 true,
                 None,
             )
@@ -594,7 +972,7 @@ pub fn build_service_specs_with_tokens(
                 dev_freellm_dir,
                 false,
                 Some(
-                    "runtime/node/node.exe + runtime/router/router.cjs or router/freellmapi not installed"
+                    "runtime/node/node.exe + runtime/router/router.mjs or router/dist/router.mjs not installed"
                         .to_string(),
                 ),
             )
@@ -605,6 +983,7 @@ pub fn build_service_specs_with_tokens(
         args: freellm_args,
         working_dir: freellm_cwd,
         env: freellm_env,
+        env_remove: vec!["FREEAPI_DESKTOP".to_string()],
         log_path: logs_dir.join(ServiceKind::FreeLlmApi.log_filename()),
         available: freellm_available,
         unavailable_reason: freellm_reason,
@@ -644,7 +1023,6 @@ pub fn build_service_specs_with_tokens(
                 ),
             )
         };
-    let canonical_data_dir = resolve_app_data_dir_for_root(root);
     let (bind_host, _bind_host_path) = resolve_saved_bind_host(root);
     let mut backend_env = vec![
         ("OPENSOLEN_SERVE_FRONTEND".to_string(), "true".to_string()),
@@ -653,7 +1031,13 @@ pub fn build_service_specs_with_tokens(
         ("OPENSOLEN_BIND_HOST".to_string(), bind_host.to_string()),
         ("OPENSOLEN_HOST".to_string(), bind_host.to_string()),
         ("FREEAPI_DB_PATH".to_string(), router_db_path_str),
+        ("HF_HUB_OFFLINE".to_string(), "1".to_string()),
+        ("TRANSFORMERS_OFFLINE".to_string(), "1".to_string()),
+        ("HF_HUB_DISABLE_TELEMETRY".to_string(), "1".to_string()),
     ];
+    if let Ok(enc_key) = enc_key_res {
+        backend_env.push(("ENCRYPTION_KEY".to_string(), enc_key));
+    }
     if staged_node_exe.is_file() {
         backend_env.push((
             "OPENSOLEN_NODE_BIN".to_string(),
@@ -678,6 +1062,7 @@ pub fn build_service_specs_with_tokens(
         args: build_python_launch_args_for_host(is_embedded_runtime, bind_host, BACKEND_PORT),
         working_dir: backend_dir,
         env: backend_env,
+        env_remove: Vec::new(),
         log_path: logs_dir.join(ServiceKind::Backend.log_filename()),
         available: backend_available,
         unavailable_reason: backend_reason,
@@ -1038,6 +1423,7 @@ impl ServiceSupervisor {
 
         let ipc_token = generate_ephemeral_token().unwrap_or_default();
         let router_token = generate_ephemeral_token().unwrap_or_default();
+        let router_admin_password = load_or_create_router_admin_password(&opensolen_root).unwrap_or_default();
 
         Self {
             inner: Mutex::new(SupervisorInner {
@@ -1047,7 +1433,10 @@ impl ServiceSupervisor {
                 last_error: None,
                 ipc_token,
                 router_token,
+                router_admin_password,
             }),
+            router_port: Arc::new(AtomicU16::new(0)),
+            router_ready_emitted: Arc::new(AtomicBool::new(false)),
             backend_port: Arc::new(AtomicU16::new(BACKEND_PORT)),
             backend_ready_emitted: Arc::new(AtomicBool::new(false)),
             shutdown_requested: AtomicBool::new(false),
@@ -1072,6 +1461,19 @@ impl ServiceSupervisor {
 
     pub fn logs_dir(&self) -> PathBuf {
         logs_dir_for(&self.opensolen_root())
+    }
+
+    pub fn router_port(&self) -> u16 {
+        self.router_port.load(Ordering::SeqCst)
+    }
+
+    pub fn router_base_url(&self) -> Option<String> {
+        let port = self.router_port();
+        if port > 0 {
+            Some(format!("http://127.0.0.1:{port}/v1"))
+        } else {
+            None
+        }
     }
 
     pub fn backend_port(&self) -> u16 {
@@ -1115,7 +1517,7 @@ impl ServiceSupervisor {
     /// Spawns a single service with tiny mutex lock scopes (never holds locks across
     /// port probes, filesystem log prep, or `Command::spawn`).
     fn spawn_single_service(&self, spec: ServiceSpec) {
-        let (opensolen_root, ipc_token, router_token) = {
+        let (opensolen_root, ipc_token, router_token, router_admin_password) = {
             let mut guard = self.inner.lock().unwrap();
             if let Some(ManagedSlot::Managed(child)) = guard.slots.get_mut(&spec.kind) {
                 if matches!(child.try_wait(), Ok(None)) {
@@ -1126,6 +1528,7 @@ impl ServiceSupervisor {
                 guard.opensolen_root.clone(),
                 guard.ipc_token.clone(),
                 guard.router_token.clone(),
+                guard.router_admin_password.clone(),
             )
         };
 
@@ -1133,21 +1536,24 @@ impl ServiceSupervisor {
             return;
         }
 
-        // For FreeLLMAPI only, avoid spawning duplicates if port is already listening.
-        // For Backend, SO_EXCLUSIVEADDRUSE + dynamic fallback ports (8080/18080/28080/0)
-        // eliminate TOCTOU and ensure our managed instance owns its ephemeral IPC token.
-        if spec.kind == ServiceKind::FreeLlmApi && is_port_listening(spec.kind.port()) {
-            append_desktop_log(
-                &opensolen_root,
-                &format!(
-                    "{} (:{}): already listening — marking externally managed.",
-                    spec.kind.display_name(),
-                    spec.kind.port()
-                ),
-            );
-            let mut guard = self.inner.lock().unwrap();
-            guard.slots.insert(spec.kind, ManagedSlot::External);
-            return;
+        // Only skip spawning the Model Router when the developer explicitly configured
+        // an external router URL in the parent environment. Otherwise always spawn our
+        // locked-down sidecar on an OS-assigned ephemeral 127.0.0.1:0 port.
+        if spec.kind == ServiceKind::FreeLlmApi {
+            if let Ok(ext_url) = std::env::var("FREELLMAPI_BASE_URL") {
+                if !ext_url.trim().is_empty() {
+                    append_desktop_log(
+                        &opensolen_root,
+                        &format!(
+                            "Model Router: using explicitly configured external FREELLMAPI_BASE_URL={}",
+                            ext_url.trim()
+                        ),
+                    );
+                    let mut guard = self.inner.lock().unwrap();
+                    guard.slots.insert(spec.kind, ManagedSlot::External);
+                    return;
+                }
+            }
         }
 
         if !spec.available {
@@ -1191,16 +1597,32 @@ impl ServiceSupervisor {
             .current_dir(&spec.working_dir)
             .stderr(Stdio::from(stderr_file));
 
-        let mut backend_stdout_log: Option<File> = None;
+        let mut piped_stdout_log: Option<File> = None;
         if spec.kind == ServiceKind::Backend {
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-            backend_stdout_log = Some(stdout_file);
+            piped_stdout_log = Some(stdout_file);
+        } else if spec.kind == ServiceKind::FreeLlmApi {
+            cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+            piped_stdout_log = Some(stdout_file);
         } else {
             cmd.stdin(Stdio::null()).stdout(Stdio::from(stdout_file));
         }
 
+        for removed in &spec.env_remove {
+            cmd.env_remove(removed);
+        }
         for (k, v) in &spec.env {
             cmd.env(k, v);
+        }
+        if spec.kind == ServiceKind::Backend {
+            let has_explicit_router_url = std::env::var("FREELLMAPI_BASE_URL")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+            if !has_explicit_router_url {
+                if let Some(dynamic_url) = self.router_base_url() {
+                    cmd.env("FREELLMAPI_BASE_URL", dynamic_url);
+                }
+            }
         }
 
         #[cfg(windows)]
@@ -1219,13 +1641,51 @@ impl ServiceSupervisor {
                     return;
                 }
 
-                if spec.kind == ServiceKind::Backend {
-                    // Pass ephemeral tokens strictly via stdin pipe and close write end immediately.
+                if spec.kind == ServiceKind::FreeLlmApi {
+                    // Stream stdout to desktop-router.log while capturing OPENSOLEN_ROUTER_READY
+                    if let (Some(child_stdout), Some(mut log_file)) =
+                        (child.stdout.take(), piped_stdout_log.take())
+                    {
+                        let port_slot = Arc::clone(&self.router_port);
+                        let ready_slot = Arc::clone(&self.router_ready_emitted);
+                        let root_for_log = opensolen_root.clone();
+                        let marker_path = resolve_router_state_dir(&opensolen_root)
+                            .join(ROUTER_ADMIN_PROVISIONED_MARKER);
+                        std::thread::spawn(move || {
+                            let reader = BufReader::new(child_stdout);
+                            for line_res in reader.lines() {
+                                match line_res {
+                                    Ok(line) => {
+                                        if let Some((host, port)) = parse_router_ready_port(&line) {
+                                            port_slot.store(port, Ordering::SeqCst);
+                                            ready_slot.store(true, Ordering::SeqCst);
+                                            let _ = fs::write(&marker_path, b"1\n");
+                                            append_desktop_log(
+                                                &root_for_log,
+                                                &format!("Model Router READY on {host}:{port}"),
+                                            );
+                                        }
+                                        let _ = writeln!(log_file, "{line}");
+                                        let _ = log_file.flush();
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        });
+                    }
+                } else if spec.kind == ServiceKind::Backend {
+                    // Pass ephemeral tokens + DPAPI router admin credentials strictly via stdin pipe
+                    // and close write end immediately.
                     if let Some(mut child_stdin) = child.stdin.take() {
-                        let payload = serde_json::json!({
+                        let mut payload = serde_json::json!({
                             "ipc_token": ipc_token,
                             "router_token": router_token,
+                            "router_admin_email": ROUTER_ADMIN_EMAIL,
+                            "router_admin_password": router_admin_password,
                         });
+                        if let Some(dynamic_url) = self.router_base_url() {
+                            payload["router_base_url"] = serde_json::Value::String(dynamic_url);
+                        }
                         let line = format!("{payload}\n");
                         let _ = child_stdin.write_all(line.as_bytes());
                         let _ = child_stdin.flush();
@@ -1234,7 +1694,7 @@ impl ServiceSupervisor {
 
                     // Stream stdout to desktop-backend.log while capturing READY {"port": ...}
                     if let (Some(child_stdout), Some(mut log_file)) =
-                        (child.stdout.take(), backend_stdout_log.take())
+                        (child.stdout.take(), piped_stdout_log.take())
                     {
                         let port_slot = Arc::clone(&self.backend_port);
                         let ready_slot = Arc::clone(&self.backend_ready_emitted);
@@ -1282,9 +1742,8 @@ impl ServiceSupervisor {
                 append_desktop_log(
                     &opensolen_root,
                     &format!(
-                        "Spawned {} (:{}), PID={pid}, log={}",
+                        "Spawned {}, PID={pid}, log={}",
                         spec.kind.display_name(),
-                        spec.kind.port(),
                         spec.log_path.display()
                     ),
                 );
@@ -1330,6 +1789,8 @@ impl ServiceSupervisor {
     pub fn prepare_startup_specs(&self) -> Vec<ServiceSpec> {
         self.shutdown_requested.store(false, Ordering::SeqCst);
         self.shutdown_completed.store(false, Ordering::SeqCst);
+        self.router_port.store(0, Ordering::SeqCst);
+        self.router_ready_emitted.store(false, Ordering::SeqCst);
         self.backend_port.store(BACKEND_PORT, Ordering::SeqCst);
         self.backend_ready_emitted.store(false, Ordering::SeqCst);
         let root = self.opensolen_root();
@@ -1338,7 +1799,7 @@ impl ServiceSupervisor {
         append_desktop_log(
             &root,
             &format!(
-                "Starting OpenSolen services in parallel from root: {}",
+                "Starting OpenSolen services from root: {}",
                 root.display()
             ),
         );
@@ -1346,6 +1807,9 @@ impl ServiceSupervisor {
         {
             let mut guard = self.inner.lock().unwrap();
             guard.last_error = None;
+            if let Ok(pw) = load_or_create_router_admin_password(&root) {
+                guard.router_admin_password = pw;
+            }
             if guard.job.is_none() {
                 guard.job = JobObject::new().ok();
             }
@@ -1371,39 +1835,84 @@ impl ServiceSupervisor {
         build_service_specs_with_tokens(&root, Some(&router_token), Some(&ipc_token))
     }
 
-    /// Spawns FreeLLMAPI Router (:3001) and OpenSolen Backend concurrently on Tokio blocking tasks
-    /// so neither blocks the other or the UI thread during cold start (M5.2 / SPEC_06 §4).
-    pub async fn start_all_parallel(self: Arc<Self>) {
-        let specs = self.prepare_startup_specs();
-        let mut handles = Vec::with_capacity(specs.len());
-        for spec in specs {
-            if self.shutdown_requested.load(Ordering::SeqCst) {
-                break;
+    fn wait_for_router_ready(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.shutdown_requested.load(Ordering::SeqCst)
+                || self.router_ready_emitted.load(Ordering::SeqCst)
+            {
+                return;
             }
-            let sup = Arc::clone(&self);
-            handles.push(tokio::task::spawn_blocking(move || {
-                sup.spawn_single_service(spec);
-            }));
-        }
-        for handle in handles {
-            let _ = handle.await;
+            let still_starting = {
+                let mut guard = self.inner.lock().unwrap();
+                match guard.slots.get_mut(&ServiceKind::FreeLlmApi) {
+                    Some(ManagedSlot::Managed(child)) => matches!(child.try_wait(), Ok(None)),
+                    _ => false,
+                }
+            };
+            if !still_starting {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
-    /// Synchronous parallel launcher (spawns FreeLLMAPI Router and OpenSolen Backend concurrently
-    /// via scoped OS threads for restarts and synchronous callers).
+    /// Spawns Model Router first so its ephemeral loopback port (`OPENSOLEN_ROUTER_READY`) is
+    /// passed dynamically to FastAPI via `FREELLMAPI_BASE_URL` (no hardcoded `:3001` conflicts).
+    pub async fn start_all_parallel(self: Arc<Self>) {
+        let specs = self.prepare_startup_specs();
+        let mut router_spec = None;
+        let mut backend_spec = None;
+        for spec in specs {
+            match spec.kind {
+                ServiceKind::FreeLlmApi => router_spec = Some(spec),
+                ServiceKind::Backend => backend_spec = Some(spec),
+            }
+        }
+        if let Some(spec) = router_spec {
+            if !self.shutdown_requested.load(Ordering::SeqCst) {
+                let sup = Arc::clone(&self);
+                let _ = tokio::task::spawn_blocking(move || {
+                    sup.spawn_single_service(spec);
+                    sup.wait_for_router_ready(Duration::from_secs(5));
+                })
+                .await;
+            }
+        }
+        if let Some(spec) = backend_spec {
+            if !self.shutdown_requested.load(Ordering::SeqCst) {
+                let sup = Arc::clone(&self);
+                let _ = tokio::task::spawn_blocking(move || {
+                    sup.spawn_single_service(spec);
+                })
+                .await;
+            }
+        }
+    }
+
+    /// Synchronous launcher (starts Model Router, waits briefly for `OPENSOLEN_ROUTER_READY`,
+    /// then starts OpenSolen Backend with the exact ephemeral router URL).
     pub fn start_all(&self) {
         let specs = self.prepare_startup_specs();
-        std::thread::scope(|scope| {
-            for spec in specs {
-                if self.shutdown_requested.load(Ordering::SeqCst) {
-                    break;
-                }
-                scope.spawn(move || {
-                    self.spawn_single_service(spec);
-                });
+        let mut router_spec = None;
+        let mut backend_spec = None;
+        for spec in specs {
+            match spec.kind {
+                ServiceKind::FreeLlmApi => router_spec = Some(spec),
+                ServiceKind::Backend => backend_spec = Some(spec),
             }
-        });
+        }
+        if let Some(spec) = router_spec {
+            if !self.shutdown_requested.load(Ordering::SeqCst) {
+                self.spawn_single_service(spec);
+                self.wait_for_router_ready(Duration::from_secs(5));
+            }
+        }
+        if let Some(spec) = backend_spec {
+            if !self.shutdown_requested.load(Ordering::SeqCst) {
+                self.spawn_single_service(spec);
+            }
+        }
     }
 
     /// Internal WAL-safe shutdown that stops managed children and returns the TCP ports
@@ -1485,7 +1994,10 @@ impl ServiceSupervisor {
         }
 
         if let Some(mut child) = freellm_child.take() {
-            stopped_ports.push(FREELLMAPI_PORT);
+            let rport = self.router_port();
+            if rport > 0 {
+                stopped_ports.push(rport);
+            }
             append_desktop_log(
                 &root,
                 &format!("Stopping managed Model Router (PID {})", child.id()),
@@ -1555,9 +2067,10 @@ impl ServiceSupervisor {
 
     /// Captures live health and process status for the splash UI and diagnostics.
     pub fn snapshot(&self) -> StartupSnapshot {
+        let router_port = self.router_port();
         let backend_port = self.backend_port();
         let backend_ready = self.is_backend_ready_now();
-        let freellm_up = is_port_listening(FREELLMAPI_PORT);
+        let freellm_up = router_port > 0 && is_port_listening(router_port);
         let backend_port_up = backend_ready || is_port_listening(backend_port);
 
         let mut guard = self.inner.lock().unwrap();
@@ -1634,7 +2147,7 @@ impl ServiceSupervisor {
         };
 
         let freellmapi = make_state(
-            FREELLMAPI_PORT,
+            router_port,
             freellm_up,
             guard.slots.get_mut(&ServiceKind::FreeLlmApi),
         );
@@ -1919,7 +2432,7 @@ mod tests {
         assert!(freellm
             .env
             .iter()
-            .any(|(k, v)| k == "ALLOWED_HOSTS" && v == "127.0.0.1,localhost"));
+            .any(|(k, v)| k == "ALLOWED_HOSTS" && v == "localhost,127.0.0.1"));
         assert!(freellm
             .env
             .iter()
@@ -1927,7 +2440,7 @@ mod tests {
         assert!(freellm
             .env
             .iter()
-            .any(|(k, v)| k == "FREEAPI_DB_PATH" && Path::new(v) == root.join("data").join("freeapi.db").as_path()));
+            .any(|(k, v)| k == "FREEAPI_DB_PATH" && Path::new(v) == root.join("data").join("router").join("freeapi.db").as_path()));
         let enc_key = freellm
             .env
             .iter()
@@ -2080,6 +2593,10 @@ mod tests {
             Path::new("Z:\\nonexistent-opensolen-fallback"),
         );
         assert_eq!(resolved, root);
+
+        // Isolate test data dir from the host machine's real %LOCALAPPDATA%\OpenSolen
+        // (e.g. a saved LAN runtime-bind.json with 0.0.0.0) without mutating process env.
+        fs::write(root.join(".portable"), b"").unwrap();
 
         let specs = build_service_specs_with_router_token(&root, Some("tok-pkg"));
         let backend = &specs[1];
@@ -2287,5 +2804,166 @@ mod tests {
             Duration::from_secs(2),
         ));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn parses_opensolen_router_ready_line_strictly() {
+        assert_eq!(
+            parse_router_ready_port(r#"OPENSOLEN_ROUTER_READY {"host":"127.0.0.1","port":54321}"#),
+            Some(("127.0.0.1".to_string(), 54321))
+        );
+        assert_eq!(
+            parse_router_ready_port(r#"OPENSOLEN_ROUTER_READY {"host":"0.0.0.0","port":54321}"#),
+            None
+        );
+        assert_eq!(
+            parse_router_ready_port(r#"OPENSOLEN_ROUTER_READY {"host":"127.0.0.1","port":0}"#),
+            None
+        );
+        assert_eq!(parse_router_ready_port("INFO: router listening on 127.0.0.1:3001"), None);
+    }
+
+    #[test]
+    fn enforces_full_router_lockdown_env_contract_and_first_boot_admin() {
+        let root = make_temp_dir("lockdown-env");
+        let staged_node = root.join("runtime").join("node").join("node.exe");
+        let staged_router_mjs = root.join("runtime").join("router").join("router.mjs");
+        fs::create_dir_all(staged_node.parent().unwrap()).unwrap();
+        fs::create_dir_all(staged_router_mjs.parent().unwrap()).unwrap();
+        fs::write(&staged_node, b"").unwrap();
+        fs::write(&staged_router_mjs, b"// mjs").unwrap();
+
+        let specs = build_service_specs_with_tokens(&root, Some("rtok"), Some("itok"));
+        let router = &specs[0];
+        assert_eq!(router.kind, ServiceKind::FreeLlmApi);
+        assert!(router.available);
+        assert_eq!(router.args.last().map(String::as_str), Some("router.mjs"));
+        assert!(router.env_remove.contains(&"FREEAPI_DESKTOP".to_string()));
+
+        let env_map: HashMap<&str, &str> = router
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(env_map.get("NODE_ENV"), Some(&"production"));
+        assert_eq!(env_map.get("HOST"), Some(&"127.0.0.1"));
+        assert_eq!(env_map.get("PORT"), Some(&"0"));
+        assert_eq!(env_map.get("ALLOWED_HOSTS"), Some(&"localhost,127.0.0.1"));
+        assert_eq!(env_map.get("TRUST_PROXY"), Some(&"false"));
+        assert_eq!(env_map.get("FREEAPI_DB_DIR_HARDENING"), Some(&"0"));
+        assert_eq!(env_map.get("CATALOG_SYNC_DISABLED"), Some(&"1"));
+        assert_eq!(env_map.get("FREELLMAPI_UPDATE_CHECK"), Some(&"off"));
+        assert_eq!(env_map.get("COOLDOWN_PROBE_DISABLED"), Some(&"0"));
+        assert_eq!(env_map.get("CLOUDFLARE_NEURON_ANALYTICS"), Some(&"0"));
+        assert_eq!(env_map.get("MODEL_PROBE_ENABLED"), Some(&"0"));
+        assert_eq!(env_map.get("WRAPPED_ENABLED"), Some(&"false"));
+        assert_eq!(env_map.get("FREEAPI_DB_BACKUP_TARGET"), Some(&""));
+        assert_eq!(env_map.get("FALLBACK_DETAIL_HEADER"), Some(&"0"));
+        assert_eq!(env_map.get("IMAGE_NORMALIZE"), Some(&"off"));
+        assert_eq!(env_map.get("IMAGE_NORMALIZE_MAX_PIXELS"), Some(&"67108864"));
+        assert_eq!(env_map.get("REQUEST_BODY_LIMIT_MB"), Some(&"25"));
+        assert_eq!(env_map.get("PROXY_RATE_LIMIT_RPM"), Some(&"0"));
+        assert_eq!(env_map.get("ADMIN_RATE_LIMIT_RPM"), Some(&"0"));
+        assert_eq!(env_map.get("FALLBACK_MAX_ATTEMPTS"), Some(&"16"));
+        assert_eq!(env_map.get("FALLBACK_TIME_BUDGET_MS"), Some(&"45000"));
+        assert_eq!(env_map.get("HEALTH_TRANSPORT_PARK_AFTER"), Some(&"6"));
+        assert_eq!(env_map.get("STREAM_KEEPALIVE_MS"), Some(&"0"));
+
+        // First boot must include FREEAPI_CONFIG_JSON with admin email & 64-hex password
+        let cfg_raw = env_map.get("FREEAPI_CONFIG_JSON").expect("first-boot FREEAPI_CONFIG_JSON missing");
+        let cfg_val: serde_json::Value = serde_json::from_str(cfg_raw).unwrap();
+        assert_eq!(cfg_val["admin"]["email"].as_str(), Some(ROUTER_ADMIN_EMAIL));
+        let admin_pw = cfg_val["admin"]["password"].as_str().unwrap();
+        assert_eq!(admin_pw.len(), 64);
+
+        // Once DB + provisioned marker exist, subsequent launches omit FREEAPI_CONFIG_JSON
+        let router_dir = resolve_router_state_dir(&root);
+        fs::write(router_dir.join("freeapi.db"), b"sqlite").unwrap();
+        fs::write(router_dir.join(ROUTER_ADMIN_PROVISIONED_MARKER), b"1\n").unwrap();
+        let specs_after = build_service_specs_with_tokens(&root, Some("rtok"), Some("itok"));
+        assert!(!specs_after[0].env.iter().any(|(k, _)| k == "FREEAPI_CONFIG_JSON"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_legacy_freeapi_db_and_sidecars_without_overwriting_existing_router_db() {
+        let data_dir = make_temp_dir("legacy-db-migrate");
+        let router_dir = data_dir.join("router");
+
+        // No legacy DB -> no-op
+        assert_eq!(
+            migrate_legacy_router_db_if_needed(&data_dir, &router_dir).unwrap(),
+            false
+        );
+
+        // Populate legacy v2.1.0 DB + WAL/SHM sidecars
+        fs::write(data_dir.join("freeapi.db"), b"legacy-v210-sqlite-db").unwrap();
+        fs::write(data_dir.join("freeapi.db-wal"), b"legacy-wal").unwrap();
+        fs::write(data_dir.join("freeapi.db-shm"), b"legacy-shm").unwrap();
+
+        assert_eq!(
+            migrate_legacy_router_db_if_needed(&data_dir, &router_dir).unwrap(),
+            true
+        );
+        assert_eq!(
+            fs::read(router_dir.join("freeapi.db")).unwrap(),
+            b"legacy-v210-sqlite-db"
+        );
+        assert_eq!(
+            fs::read(router_dir.join("freeapi.db-wal")).unwrap(),
+            b"legacy-wal"
+        );
+        assert_eq!(
+            fs::read(router_dir.join("freeapi.db-shm")).unwrap(),
+            b"legacy-shm"
+        );
+        // Legacy copy stays intact for rollback safety
+        assert!(data_dir.join("freeapi.db").is_file());
+
+        // Subsequent calls must NOT overwrite router/freeapi.db
+        fs::write(router_dir.join("freeapi.db"), b"updated-v211-db").unwrap();
+        assert_eq!(
+            migrate_legacy_router_db_if_needed(&data_dir, &router_dir).unwrap(),
+            false
+        );
+        assert_eq!(
+            fs::read(router_dir.join("freeapi.db")).unwrap(),
+            b"updated-v211-db"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn reads_auto_check_cooldowns_from_settings_json_for_cooldown_probe_env() {
+        let data_dir = make_temp_dir("settings-cooldowns");
+
+        // Missing settings.json defaults to true -> COOLDOWN_PROBE_DISABLED=0
+        assert!(read_auto_check_cooldowns_from_settings(&data_dir));
+        assert_eq!(resolve_cooldown_probe_disabled(&data_dir, None), "0");
+
+        // Explicit false in settings.json -> COOLDOWN_PROBE_DISABLED=1
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"models": {"auto_check_cooldowns": false}}"#,
+        )
+        .unwrap();
+        assert!(!read_auto_check_cooldowns_from_settings(&data_dir));
+        assert_eq!(resolve_cooldown_probe_disabled(&data_dir, None), "1");
+
+        // Explicit true in settings.json -> COOLDOWN_PROBE_DISABLED=0
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"models": {"auto_check_cooldowns": true}}"#,
+        )
+        .unwrap();
+        assert!(read_auto_check_cooldowns_from_settings(&data_dir));
+        assert_eq!(resolve_cooldown_probe_disabled(&data_dir, None), "0");
+
+        // Env override takes precedence over settings.json
+        assert_eq!(resolve_cooldown_probe_disabled(&data_dir, Some("1")), "1");
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

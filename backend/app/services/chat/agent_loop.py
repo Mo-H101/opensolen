@@ -200,6 +200,11 @@ def _persist_tool_images(
 class AgentLoopOutcome:
     final_text: str = ""
     routed_via: Optional[str] = None
+    served_provider: Optional[str] = None
+    served_model: Optional[str] = None
+    fallback_attempts: int = 0
+    fallback_trail: Optional[str] = None
+    fallback_trail_summary: Optional[str] = None
     stopped: bool = False
     error: Optional[str] = None
     rounds: int = 0
@@ -734,12 +739,24 @@ async def run_agentic_stream(
         model=active_model,
         max_tokens=history_budget,
     )
+    from app.services.personal_intelligence import is_trivial_smalltalk
+    from app.services.chat.smart_intent import _extract_text as _extract_clean_user_text
+
+    latest_user_text = ""
+    for _msg in reversed(working_messages):
+        if str(_msg.get("role") or "").lower() == "user":
+            latest_user_text = _extract_clean_user_text(_msg.get("content")).strip()
+            break
+    is_bare_greeting = bool(not agent_mode and latest_user_text and is_trivial_smalltalk(latest_user_text))
+
     smart_groups = detect_smart_tool_groups(
         working_messages,
         agent_mode=agent_mode,
         browser_open=browser_open,
     )
-    if "get_openai_tools" in mcp_manager.__dict__:
+    if is_bare_greeting:
+        active_tools = []
+    elif "get_openai_tools" in mcp_manager.__dict__:
         active_tools = list(mcp_manager.get_openai_tools())
     elif agent_mode:
         active_tools = list(mcp_manager.get_openai_tools(server_ids=None))
@@ -753,7 +770,13 @@ async def run_agentic_stream(
     else:
         active_tools = []
 
-    if browser_open and browser_url and str(browser_url).strip() and (agent_mode or smart_groups["playwright"]):
+    if (
+        not is_bare_greeting
+        and browser_open
+        and browser_url
+        and str(browser_url).strip()
+        and (agent_mode or smart_groups["playwright"])
+    ):
         safe_browser_url = str(browser_url).strip()[:500]
         working_messages = list(working_messages) + [
             {
@@ -768,7 +791,7 @@ async def run_agentic_stream(
     existing_tool_names = {
         str((t.get("function") or {}).get("name") or "") for t in active_tools if isinstance(t, dict)
     }
-    if agent_mode or smart_groups["memory"]:
+    if not is_bare_greeting and (agent_mode or smart_groups["memory"]):
         for mem_schema in NATIVE_MEMORY_TOOL_SCHEMAS:
             mname = str((mem_schema.get("function") or {}).get("name") or "")
             if mname and mname not in existing_tool_names:
@@ -776,7 +799,7 @@ async def run_agentic_stream(
                 existing_tool_names.add(mname)
     if agent_mode:
         active_tools.append(OPENSOLEN_UPDATE_PLAN_TOOL_SCHEMA)
-    if settings.terminal_tool_enabled and (agent_mode or smart_groups["terminal"]):
+    if not is_bare_greeting and settings.terminal_tool_enabled and (agent_mode or smart_groups["terminal"]):
         active_tools.append(OPENSOLEN_RUN_COMMAND_TOOL_SCHEMA)
     if active_tools:
         active_tools = _compact_tool_schemas(active_tools)
@@ -843,6 +866,8 @@ async def run_agentic_stream(
                 c for c in candidates if c != active_model and c not in attempted_models
             ]
 
+            if conversation_id:
+                payload["_session_id"] = conversation_id
             try:
                 async for used_model, chunk in _stream_with_fallback(payload, remaining_candidates):
                     if used_model != active_model:
@@ -856,7 +881,21 @@ async def run_agentic_stream(
                     chunk_type = chunk.get("type")
                     if chunk_type == "meta":
                         outcome.routed_via = chunk.get("routed_via")
-                        yield ("meta", {"routed_via": outcome.routed_via})
+                        outcome.served_provider = chunk.get("served_provider")
+                        outcome.served_model = chunk.get("served_model")
+                        outcome.fallback_attempts = int(chunk.get("fallback_attempts") or 0)
+                        outcome.fallback_trail = chunk.get("fallback_trail")
+                        outcome.fallback_trail_summary = chunk.get("fallback_trail_summary")
+                        yield (
+                            "meta",
+                            {
+                                "routed_via": outcome.routed_via,
+                                "served_provider": outcome.served_provider,
+                                "served_model": outcome.served_model,
+                                "fallback_attempts": outcome.fallback_attempts,
+                                "fallback_trail_summary": outcome.fallback_trail_summary,
+                            },
+                        )
                     elif chunk_type == "delta":
                         emitted_any_in_attempt = True
                         content = _INTERNAL_XML_TAG_RE.sub("", chunk.get("content") or "")
@@ -1899,9 +1938,32 @@ async def run_agentic_stream(
                         status="browsing",
                         agent_browsing=True,
                     )
+                persisted_browser: Optional[dict[str, Any]] = None
+                if ok and page_url:
+                    try:
+                        from app.services.chat.browser_state_store import record_navigation
+
+                        persisted_browser = await asyncio.to_thread(
+                            record_navigation,
+                            conversation_id,
+                            url=page_url,
+                            title=page_title or "",
+                            source="agent",
+                            is_open=True,
+                        )
+                    except Exception:
+                        logger.debug("Failed to persist agent browser navigation.", exc_info=True)
+                emitted_browser_state = browser_live_broker.get_state(conversation_id, include_frame=False)
+                if persisted_browser:
+                    emitted_browser_state = {
+                        **emitted_browser_state,
+                        "history": persisted_browser.get("history", []),
+                        "history_index": persisted_browser.get("history_index", -1),
+                        "is_open": persisted_browser.get("is_open", True),
+                    }
                 yield (
                     "browser_state",
-                    browser_live_broker.get_state(conversation_id, include_frame=False),
+                    emitted_browser_state,
                 )
 
             taint_store.record_tool_result(conversation_id, server_id, raw_tool_name)
@@ -1956,13 +2018,16 @@ async def run_agentic_stream(
     # If max rounds reached without a final text response, do one final answer pass without tools
     if not cancel_event.is_set() and not await _is_disconnected(request):
         final_parts: list[str] = []
+        final_payload: dict[str, Any] = {
+            "model": active_model,
+            "messages": prune_rolling_tool_history(working_messages),
+            "temperature": temperature,
+            "stream": True,
+        }
+        if conversation_id:
+            final_payload["_session_id"] = conversation_id
         async for _used_model, chunk in _stream_with_fallback(
-            {
-                "model": active_model,
-                "messages": prune_rolling_tool_history(working_messages),
-                "temperature": temperature,
-                "stream": True,
-            },
+            final_payload,
             candidates,
         ):
             if cancel_event.is_set() or await _is_disconnected(request):
@@ -1971,7 +2036,21 @@ async def run_agentic_stream(
             chunk_type = chunk.get("type")
             if chunk_type == "meta":
                 outcome.routed_via = chunk.get("routed_via")
-                yield ("meta", {"routed_via": outcome.routed_via})
+                outcome.served_provider = chunk.get("served_provider")
+                outcome.served_model = chunk.get("served_model")
+                outcome.fallback_attempts = int(chunk.get("fallback_attempts") or 0)
+                outcome.fallback_trail = chunk.get("fallback_trail")
+                outcome.fallback_trail_summary = chunk.get("fallback_trail_summary")
+                yield (
+                    "meta",
+                    {
+                        "routed_via": outcome.routed_via,
+                        "served_provider": outcome.served_provider,
+                        "served_model": outcome.served_model,
+                        "fallback_attempts": outcome.fallback_attempts,
+                        "fallback_trail_summary": outcome.fallback_trail_summary,
+                    },
+                )
             elif chunk_type == "delta":
                 content = chunk.get("content") or ""
                 reasoning = chunk.get("reasoning")

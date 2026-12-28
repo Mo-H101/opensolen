@@ -280,7 +280,9 @@ async def generate_title(
             },
         ],
         "temperature": 0.2,
-        "max_tokens": 64,
+        # Safe floor (>= 256) so even if routed via "auto" to a reasoning model
+        # (e.g. gpt-oss-120b), it never exhausts tokens on CoT before emitting content.
+        "max_tokens": 256,
     }
 
     if freellmapi_client.is_under_rate_pressure():

@@ -25,6 +25,9 @@ from app.database.migrations.v016_message_metadata import migrate as migrate_v01
 from app.database.migrations.v017_incognito_and_memory_suppression import (
     migrate as migrate_v017,
 )
+from app.database.migrations.v018_conversation_browser_state import (
+    migrate as migrate_v018,
+)
 
 logger = logging.getLogger("opensolen.migrations")
 
@@ -45,6 +48,7 @@ MIGRATIONS = [
     (15, migrate_v015),
     (16, migrate_v016),
     (17, migrate_v017),
+    (18, migrate_v018),
 ]
 
 LATEST_DATABASE_VERSION = MIGRATIONS[-1][0]

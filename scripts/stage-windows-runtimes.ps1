@@ -8,9 +8,9 @@
        every LICENSE*, LICENCE*, COPYING*, NOTICE*, AUTHORS*, and METADATA file.
     2. Locates Visual Studio VC\Redist\MSVC x64 CRT DLLs, verifies `msvcp140.dll` FileVersion >= 14.42,
        and copies unmodified CRT DLLs beside `python.exe`.
-    3. Stages Node.js v24 LTS runtime (`node.exe`, `npm.cmd`, `npx.cmd`, `node_modules/npm/`, `LICENSE`) and builds esbuild CJS bundles:
-       - `staged/runtime/router/router.cjs` (marking native addons `better-sqlite3` and `sharp` --external
-         and copying their prebuilt `.node` binaries + LICENSE files cleanly beside `router.cjs`)
+    3. Stages Node.js v24 LTS runtime (`node.exe`, `npm.cmd`, `npx.cmd`, `node_modules/npm/`, `LICENSE`) and builds esbuild bundles:
+       - `staged/runtime/router/router.mjs` (OpenSolen `scripts/router/opensolen-host.ts`, marking `better-sqlite3`
+         and `sharp` --external, copying ONLY permissive `better-sqlite3` + transitive deps, stripping LGPL `sharp`)
        - `staged/runtime/mcp/server-filesystem.cjs`
     4. Runs the hard release-blocking smoke gate `scripts/verify-staged-runtime.py` via `python.exe -I -s -E`.
     5. Emits `staged/runtime/runtime-manifest.json` and packs `staged/runtime/` into uncompressed POSIX pax
@@ -36,7 +36,8 @@ param(
     [string]$NodeDownloadHost = "nodejs.org",
     [string]$RequirementsLock = "",
     [string]$RouterRepoUrl = "https://github.com/tashfeenahmed/freellmapi.git",
-    [string]$RouterCommitSha = "d480802af27cebfd7cbeb28f7800422f1b38d7ad"
+    [string]$RouterReleaseTag = "v0.16.86",
+    [string]$RouterCommitSha = "e7950f788f49bc773ca04916ca0ade78517db491"
 )
 
 Set-StrictMode -Version Latest
@@ -283,73 +284,47 @@ function Copy-NativeAddonPackage {
         }
     }
 
-    if ($PackageName -eq "sharp") {
-        $imgScope = Join-Path $SourceNodeModules "@img"
-        if (Test-Path -LiteralPath $imgScope) {
-            $winImgPkgs = Get-ChildItem -LiteralPath $imgScope -Directory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -like "sharp-win32-x64*" -or $_.Name -like "sharp-libvips-win32-x64*" }
-            foreach ($pkg in $winImgPkgs) {
-                Copy-NativeAddonPackage -SourceNodeModules $SourceNodeModules -PackageName "@img/$($pkg.Name)" -DestRouterDir $DestRouterDir -Visited $Visited
+}
+
+function Test-StagedRouterLicenseGate {
+    param(
+        [string]$RouterDir
+    )
+    $stagedNodeModules = Join-Path $RouterDir "node_modules"
+    if (-not (Test-Path -LiteralPath $stagedNodeModules)) {
+        throw "Staged router node_modules missing at $stagedNodeModules"
+    }
+    $bannedNamePattern = '(?i)(^|[\\/])(sharp|@img[\\/]sharp|.*libvips)'
+    $bannedLicensePattern = '(?i)\b(A?GPL|LGPL|SSPL|BSL)\b'
+    $violations = New-Object System.Collections.Generic.List[string]
+
+    Get-ChildItem -LiteralPath $stagedNodeModules -Directory -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+        $rel = $_.FullName.Substring($stagedNodeModules.Length).TrimStart('\', '/')
+        if ($rel -match $bannedNamePattern) {
+            [void]$violations.Add("Banned package directory present in staged router: $rel")
+        }
+        $pkgJsonPath = Join-Path $_.FullName "package.json"
+        if (Test-Path -LiteralPath $pkgJsonPath) {
+            try {
+                $pkg = Get-Content -LiteralPath $pkgJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                $lic = ""
+                if ($pkg.PSObject.Properties['license'] -and $null -ne $pkg.license) {
+                    $lic = if ($pkg.license -is [string]) { $pkg.license } else { ($pkg.license | ConvertTo-Json -Compress) }
+                }
+                if ($lic -match $bannedLicensePattern) {
+                    [void]$violations.Add("Disallowed license '$lic' on staged router dependency '$($pkg.name)' ($rel)")
+                }
+            }
+            catch {
+                # Ignore unreadable package.json
             }
         }
     }
-}
 
-function Apply-RouterSseFlushPatch {
-    param(
-        [string]$RouterServerRoot
-    )
-    $proxyTsPath = Join-Path $RouterServerRoot "src\routes\proxy.ts"
-    if (-not (Test-Path -LiteralPath $proxyTsPath)) {
-        Write-StageLog "WARN: Router proxy.ts not found at $proxyTsPath; skipping SSE flush patch." "Yellow"
-        return $false
+    if ($violations.Count -gt 0) {
+        throw ("Staged router license/dependency gate FAILED:`n - " + ($violations -join "`n - "))
     }
-
-    $original = [System.IO.File]::ReadAllText($proxyTsPath, [System.Text.UTF8Encoding]::new($false))
-    $pattern = '(?s)(const sendSseHeaders = \(\) => \{)(.*?)(\r?\n\s*\};)'
-    $regex = [System.Text.RegularExpressions.Regex]::new($pattern)
-
-    $patched = $regex.Replace($original, {
-        param($m)
-        $head = $m.Groups[1].Value
-        $body = $m.Groups[2].Value
-        $tail = $m.Groups[3].Value
-
-        # 1. Ensure Cache-Control includes no-transform
-        $body = [System.Text.RegularExpressions.Regex]::Replace(
-            $body,
-            "res\.setHeader\('Cache-Control',\s*'no-cache'\);",
-            "res.setHeader('Cache-Control', 'no-cache, no-transform');"
-        )
-
-        # 2. Ensure X-Accel-Buffering: no is set
-        if ($body -notmatch "X-Accel-Buffering") {
-            $body = [System.Text.RegularExpressions.Regex]::Replace(
-                $body,
-                "(res\.setHeader\('Connection',\s*'keep-alive'\);)",
-                "`$1`n          res.setHeader('X-Accel-Buffering', 'no');"
-            )
-        }
-
-        # 3. Ensure res.flushHeaders?.() is invoked before marking sseHeadersFlushed = true
-        if ($body -notmatch "flushHeaders") {
-            $body = [System.Text.RegularExpressions.Regex]::Replace(
-                $body,
-                "([ \t]*sseHeadersFlushed = true;)",
-                "          res.flushHeaders?.();`n`$1"
-            )
-        }
-
-        return $head + $body + $tail
-    })
-
-    if ($patched -ne $original) {
-        [System.IO.File]::WriteAllText($proxyTsPath, $patched, [System.Text.UTF8Encoding]::new($false))
-        Write-StageLog "Applied idempotent SSE flushHeaders() patch to $proxyTsPath." "Green"
-        return $true
-    }
-    Write-StageLog "Verified SSE flushHeaders() patch already present in $proxyTsPath." "Green"
-    return $false
+    Write-StageLog "Staged router license gate PASSED: 0 sharp/libvips or GPL/AGPL/LGPL/SSPL/BSL dependencies." "Green"
 }
 
 function Test-StagedRouterSmoke {
@@ -391,14 +366,9 @@ function Test-StagedRouterSmoke {
         }
         Write-StageLog "Router smoke gate (1/2) PASSED: better-sqlite3 opened :memory: DB cleanly." "Green"
 
-        # 2. Verify router.cjs boots from an isolated temp CWD on a random port without crashing
-        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-        $listener.Start()
-        $smokePort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
-        $listener.Stop()
-
+        # 2. Verify router.mjs boots from an isolated temp CWD on ephemeral 127.0.0.1:0 and emits OPENSOLEN_ROUTER_READY
         $smokeDbPath = Join-Path $smokeTempDir "router-smoke.db"
-        Write-StageLog "Router smoke gate (2/2): spawning staged router.cjs on 127.0.0.1:$smokePort..."
+        Write-StageLog "Router smoke gate (2/2): spawning staged router.mjs on ephemeral 127.0.0.1:0..."
 
         $psiRouter = New-Object System.Diagnostics.ProcessStartInfo
         $psiRouter.FileName = $NodeExePath
@@ -409,46 +379,54 @@ function Test-StagedRouterSmoke {
         $psiRouter.RedirectStandardError = $true
         $psiRouter.CreateNoWindow = $true
         $psiRouter.EnvironmentVariables["NODE_PATH"] = $stagedNodeModules
-        $psiRouter.EnvironmentVariables["PORT"] = [string]$smokePort
+        $psiRouter.EnvironmentVariables["NODE_ENV"] = "production"
+        $psiRouter.EnvironmentVariables["PORT"] = "0"
         $psiRouter.EnvironmentVariables["HOST"] = "127.0.0.1"
-        $psiRouter.EnvironmentVariables["HOST_BIND"] = "127.0.0.1"
-        $psiRouter.EnvironmentVariables["ALLOWED_HOSTS"] = "127.0.0.1,localhost"
+        $psiRouter.EnvironmentVariables["ALLOWED_HOSTS"] = "localhost,127.0.0.1"
+        $psiRouter.EnvironmentVariables["TRUST_PROXY"] = "false"
         $psiRouter.EnvironmentVariables["FREEAPI_DB_PATH"] = $smokeDbPath
+        $psiRouter.EnvironmentVariables["FREEAPI_DB_DIR_HARDENING"] = "0"
         $psiRouter.EnvironmentVariables["ENCRYPTION_KEY"] = ("a1b2c3d4e5f60718" * 4)
         $psiRouter.EnvironmentVariables["CATALOG_SYNC_DISABLED"] = "1"
+        $psiRouter.EnvironmentVariables["IMAGE_NORMALIZE"] = "off"
+        $psiRouter.EnvironmentVariables["FREELLMAPI_UPDATE_CHECK"] = "off"
+        $psiRouter.EnvironmentVariables["COOLDOWN_PROBE_DISABLED"] = "0"
         $psiRouter.EnvironmentVariables["FREELLMAPI_API_KEY"] = "opensolen-smoke-token"
         $psiRouter.EnvironmentVariables["ROUTER_TOKEN"] = "opensolen-smoke-token"
 
         $routerProc = [System.Diagnostics.Process]::Start($psiRouter)
-        $routerOutTask = $routerProc.StandardOutput.ReadToEndAsync()
         $routerErrTask = $routerProc.StandardError.ReadToEndAsync()
 
-        $ready = $false
+        $readyPort = 0
+        $stdoutLines = New-Object System.Collections.Generic.List[string]
         $deadline = (Get-Date).AddSeconds(10)
         try {
             while ((Get-Date) -lt $deadline) {
                 if ($routerProc.HasExited) {
-                    $rOut = $routerOutTask.GetAwaiter().GetResult()
                     $rErr = $routerErrTask.GetAwaiter().GetResult()
-                    throw "Staged router.cjs crashed on startup (exit code $($routerProc.ExitCode)).`nSTDOUT: $rOut`nSTDERR: $rErr"
+                    throw "Staged router.mjs crashed on startup (exit code $($routerProc.ExitCode)).`nSTDOUT: $($stdoutLines -join "`n")`nSTDERR: $rErr"
                 }
-                $tcp = $null
-                try {
-                    $tcp = New-Object System.Net.Sockets.TcpClient
-                    $ar = $tcp.BeginConnect("127.0.0.1", $smokePort, $null, $null)
-                    if ($ar.AsyncWaitHandle.WaitOne(200, $false) -and $tcp.Connected) {
-                        $tcp.EndConnect($ar)
-                        $ready = $true
-                        break
+                $lineTask = $routerProc.StandardOutput.ReadLineAsync()
+                if ($lineTask.Wait(250)) {
+                    $line = $lineTask.Result
+                    if ($null -ne $line) {
+                        [void]$stdoutLines.Add($line)
+                        if ($line -match 'OPENSOLEN_ROUTER_READY\s+(\{.*\})') {
+                            $readyObj = $Matches[1] | ConvertFrom-Json
+                            if ($readyObj.host -eq '127.0.0.1' -and [int]$readyObj.port -gt 0) {
+                                $readyPort = [int]$readyObj.port
+                                break
+                            }
+                        }
                     }
                 }
-                catch {
-                    # Port not listening yet
-                }
-                finally {
-                    if ($null -ne $tcp) { $tcp.Dispose() }
-                }
-                Start-Sleep -Milliseconds 250
+            }
+            if ($readyPort -le 0) {
+                throw "Staged router.mjs did not emit OPENSOLEN_ROUTER_READY within 10s.`nSTDOUT: $($stdoutLines -join "`n")"
+            }
+            $pingResp = Invoke-WebRequest -Uri ("http" + "://127.0.0.1:$readyPort/api/ping") -UseBasicParsing -TimeoutSec 5
+            if ($pingResp.StatusCode -ne 200) {
+                throw "Staged router.mjs /api/ping returned HTTP $($pingResp.StatusCode)"
             }
         }
         finally {
@@ -461,25 +439,11 @@ function Test-StagedRouterSmoke {
             }
         }
 
-        $finalOut = $routerOutTask.GetAwaiter().GetResult()
         $finalErr = $routerErrTask.GetAwaiter().GetResult()
-        $combinedOut = "$finalOut`n$finalErr"
         if ($finalErr -match "MODULE_NOT_FOUND|ERR_INVALID_ARG_TYPE") {
-            throw "Staged router.cjs emitted fatal module/argument error.`nSTDOUT: $finalOut`nSTDERR: $finalErr"
+            throw "Staged router.mjs emitted fatal module/argument error.`nSTDERR: $finalErr"
         }
-        $wildcardBindPattern = ('http' + '://\[::\]:|' + 'http' + '://0\.0\.0\.0:')
-        if ($combinedOut -match $wildcardBindPattern) {
-            throw "Staged router.cjs bound to wildcard interface instead of loopback 127.0.0.1.`nSTDOUT: $finalOut`nSTDERR: $finalErr"
-        }
-        if ($ready -and ($combinedOut -notmatch "127\.0\.0\.1")) {
-            throw "Staged router.cjs did not log loopback 127.0.0.1 binding.`nSTDOUT: $finalOut`nSTDERR: $finalErr"
-        }
-        if ($ready) {
-            Write-StageLog "Router smoke gate (2/2) PASSED: staged router.cjs listened strictly on 127.0.0.1:$smokePort." "Green"
-        }
-        else {
-            Write-StageLog "Router smoke gate (2/2) PASSED: staged router.cjs stayed alive 10s without crashing or module errors." "Green"
-        }
+        Write-StageLog "Router smoke gate (2/2) PASSED: staged router.mjs emitted OPENSOLEN_ROUTER_READY on 127.0.0.1:$readyPort and /api/ping returned 200." "Green"
     }
     finally {
         if (Test-Path -LiteralPath $smokeTempDir) {
@@ -537,10 +501,10 @@ if ($DryRun) {
     Write-StageLog "     - Trim bloat while preserving LICENSE*/COPYING*/NOTICE*/AUTHORS*/METADATA" "Gray"
     Write-StageLog "  2. Copy unmodified MSVC CRT DLLs ($($RequiredCrtDlls -join ', ')) beside python.exe (msvcp140.dll >= 14.42)" "Gray"
     Write-StageLog "  3. Stage Node.js v$NodeVersion win-x64 (node.exe, npm.cmd, npx.cmd, node_modules/npm, LICENSE) -> $NodeStageDir" "Gray"
-    Write-StageLog "     - Ensure FreeLLMAPI router (pinned commit $RouterCommitSha) is fetched & built" "Gray"
-    Write-StageLog "     - Apply idempotent SSE flush patch (Cache-Control: no-cache, no-transform; X-Accel-Buffering: no; res.flushHeaders?.()) to server/src/routes/proxy.ts" "Gray"
-    Write-StageLog "     - esbuild router.cjs (--external:better-sqlite3 --external:sharp) + recursively copy native addons & transitive deps + LICENSE" "Gray"
-    Write-StageLog "     - Smoke gate: staged node.exe from isolated temp dir (better-sqlite3 :memory: + router.cjs startup on random port)" "Gray"
+    Write-StageLog "     - Ensure FreeLLMAPI router ($RouterReleaseTag @ $RouterCommitSha) is fetched" "Gray"
+    Write-StageLog "     - esbuild scripts/router/opensolen-host.ts -> router.mjs (ESM, --external:better-sqlite3 --external:sharp; NO legacy proxy.ts patch)" "Gray"
+    Write-StageLog "     - Copy ONLY permissive better-sqlite3 + transitive deps (strip LGPL sharp/@img/libvips) + enforce license gate" "Gray"
+    Write-StageLog "     - Smoke gate: staged node.exe from isolated temp dir (better-sqlite3 :memory: + router.mjs OPENSOLEN_ROUTER_READY + /api/ping)" "Gray"
     Write-StageLog "     - esbuild mcp/server-filesystem.cjs (@modelcontextprotocol/server-filesystem)" "Gray"
     Write-StageLog "  4. Smoke gate: python.exe -I -s -E scripts/verify-staged-runtime.py (strict SQLite >= 3.53.2 + FTS5 + DEFENSIVE + native imports + 0 wheel violations)" "Gray"
     Write-StageLog "  5. Emit $ManifestPath and pack uncompressed POSIX pax archive via $SystemTarExe --format=pax -cf $TarOutputPath" "Gray"
@@ -772,72 +736,16 @@ if (-not (Test-Path -LiteralPath $RouterNodeModules) -and -not (Test-Path -Liter
     }
 }
 
-# Apply idempotent SSE flushHeaders() patch to router/freellmapi/server/src/routes/proxy.ts before building/bundling
-$RouterSsePatched = Apply-RouterSseFlushPatch -RouterServerRoot $RouterServerDir
-
-# Apply idempotent Task AH 404/410/402 circuit-breaker patch to router/freellmapi/server/src/lib/fallback-loop.ts
-$RouterCircuitBreakerPatched = $false
-$RouterCbPatchFile = Join-Path $RepoRoot "router\patches\task-ah-circuit-breaker.patch"
-$RouterFallbackTs = Join-Path $RouterServerDir "src\lib\fallback-loop.ts"
-if ((Test-Path -LiteralPath $RouterCbPatchFile) -and (Test-Path -LiteralPath $RouterFallbackTs)) {
-    $fallbackContent = Get-Content -LiteralPath $RouterFallbackTs -Raw -Encoding UTF8
-    if ($fallbackContent -notmatch 'MODEL_NOT_FOUND_COOLDOWN_MS') {
-        Write-StageLog "Applying Task AH circuit-breaker patch to FreeLLMAPI router..."
-        & git -C $RouterRootDir apply $RouterCbPatchFile
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to apply $RouterCbPatchFile to FreeLLMAPI router (exit code $LASTEXITCODE)."
-        }
-        $RouterCircuitBreakerPatched = $true
-    }
+# Bundle OpenSolen's custom FreeLLMAPI router host (`scripts/router/opensolen-host.ts`) into ESM `router.mjs`
+# (upstream v0.16.86 natively flushes SSE on first usable/reasoning token; legacy proxy.ts patch retired)
+$RouterBuildScript = Join-Path $ScriptDir "router\build-router.mjs"
+if (-not (Test-Path -LiteralPath $RouterBuildScript)) {
+    throw "Required router build script missing: $RouterBuildScript"
 }
-
-# Bundle FreeLLMAPI Model Router via esbuild (--external native addons better-sqlite3 & sharp)
-$RouterEntry = Join-Path $RouterServerDir "dist\index.js"
-$RouterProxyTs = Join-Path $RouterServerDir "src\routes\proxy.ts"
-$RouterProxyJs = Join-Path $RouterServerDir "dist\routes\proxy.js"
-$NeedsRouterBuild = (-not (Test-Path -LiteralPath $RouterEntry)) -or $RouterSsePatched -or $RouterCircuitBreakerPatched -or (
-    (Test-Path -LiteralPath $RouterProxyTs) -and (Test-Path -LiteralPath $RouterProxyJs) -and
-    ((Get-Item -LiteralPath $RouterProxyTs).LastWriteTimeUtc -gt (Get-Item -LiteralPath $RouterProxyJs).LastWriteTimeUtc)
-)
-if ($NeedsRouterBuild) {
-    Write-StageLog "Building FreeLLMAPI router server TypeScript (npm run build -w server)..."
-    Push-Location $RouterRootDir
-    try {
-        & npm run build -w server
-        if ($LASTEXITCODE -ne 0) {
-            Write-StageLog "WARN: npm run build -w server exited with $LASTEXITCODE; falling back to src\index.ts." "Yellow"
-        }
-    }
-    finally {
-        Pop-Location
-    }
-}
-if (-not (Test-Path -LiteralPath $RouterEntry)) {
-    $RouterEntry = Join-Path $RouterServerDir "src\index.ts"
-}
-$StagedRouterCjs = Join-Path $RouterStageDir "router.cjs"
-$RouterImportMetaShim = Join-Path $OutputDir "opensolen-import-meta-url-shim.js"
-$ShimContent = "const __opensolen_url = require('url');`nexport const __opensolen_import_meta_url = __opensolen_url.pathToFileURL(__filename).href;`n"
-[System.IO.File]::WriteAllText($RouterImportMetaShim, $ShimContent, [System.Text.UTF8Encoding]::new($false))
-Write-StageLog "Bundling FreeLLMAPI router -> $StagedRouterCjs (externalizing better-sqlite3, sharp; shimming import.meta.url)..."
-try {
-    & npx --yes esbuild $RouterEntry `
-        --bundle `
-        --platform=node `
-        --target=node24 `
-        --format=cjs `
-        --external:better-sqlite3 `
-        --external:sharp `
-        "--inject:$RouterImportMetaShim" `
-        "--define:import.meta.url=__opensolen_import_meta_url" `
-        "--outfile=$StagedRouterCjs"
-    if ($LASTEXITCODE -ne 0) { throw "esbuild failed for FreeLLMAPI router." }
-}
-finally {
-    if (Test-Path -LiteralPath $RouterImportMetaShim) {
-        Remove-Item -LiteralPath $RouterImportMetaShim -Force -ErrorAction SilentlyContinue
-    }
-}
+$StagedRouterMjs = Join-Path $RouterStageDir "router.mjs"
+Write-StageLog "Bundling OpenSolen router host -> $StagedRouterMjs (ESM, externalizing better-sqlite3 & sharp)..."
+& $StagedNodeExe $RouterBuildScript --outfile $StagedRouterMjs
+if ($LASTEXITCODE -ne 0) { throw "esbuild router bundle failed (exit code $LASTEXITCODE)." }
 
 $RouterLicenseSrc = Join-Path $RouterRootDir "LICENSE"
 if (Test-Path -LiteralPath $RouterLicenseSrc) {
@@ -847,13 +755,16 @@ if (Test-Path -LiteralPath $RouterLicenseSrc) {
 if (-not (Test-Path -LiteralPath $RouterNodeModules)) {
     $RouterNodeModules = Join-Path $RouterServerDir "node_modules"
 }
+# Copy ONLY better-sqlite3 and its permissive runtime deps; intentionally strip LGPL sharp/@img/libvips
 $visitedAddons = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 Copy-NativeAddonPackage -SourceNodeModules $RouterNodeModules -PackageName "better-sqlite3" -DestRouterDir $RouterStageDir -Visited $visitedAddons
-Copy-NativeAddonPackage -SourceNodeModules $RouterNodeModules -PackageName "sharp" -DestRouterDir $RouterStageDir -Visited $visitedAddons
-Write-StageLog "Staged $($visitedAddons.Count) native addon & transitive dependency package(s) into $RouterStageDir\node_modules." "Green"
+Write-StageLog "Staged $($visitedAddons.Count) permissive native addon & transitive dependency package(s) into $RouterStageDir\node_modules." "Green"
+
+# Hard Staging/CI License & Dependency Gate (must fail if sharp or any GPL/AGPL/LGPL/SSPL/BSL pkg is present)
+Test-StagedRouterLicenseGate -RouterDir $RouterStageDir
 
 # Hard CI Smoke Gate for staged Model Router (must pass before packing runtime.tar)
-Test-StagedRouterSmoke -NodeExePath $StagedNodeExe -RouterDir $RouterStageDir -RouterEntryPath $StagedRouterCjs
+Test-StagedRouterSmoke -NodeExePath $StagedNodeExe -RouterDir $RouterStageDir -RouterEntryPath $StagedRouterMjs
 
 # Bundle @modelcontextprotocol/server-filesystem via esbuild
 $StagedMcpFsCjs = Join-Path $McpStageDir "server-filesystem.cjs"
@@ -885,12 +796,14 @@ $ManifestObj = [ordered]@{
     staged_at_utc     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     python_version    = $SmokeReport.python_version
     node_version      = $NodeVersion
+    router_release    = $RouterReleaseTag
+    router_commit_sha = $RouterCommitSha
     sqlite_version    = $SmokeReport.sqlite.sqlite_version
     msvc_crt_version  = $crtInfo.MsvcpVersion
     sha256            = [ordered]@{
         python_exe = (Get-FileHash -LiteralPath $StagedPythonExe -Algorithm SHA256).Hash.ToLowerInvariant()
         node_exe   = (Get-FileHash -LiteralPath $StagedNodeExe -Algorithm SHA256).Hash.ToLowerInvariant()
-        router_cjs = (Get-FileHash -LiteralPath $StagedRouterCjs -Algorithm SHA256).Hash.ToLowerInvariant()
+        router_mjs = (Get-FileHash -LiteralPath $StagedRouterMjs -Algorithm SHA256).Hash.ToLowerInvariant()
     }
 }
 $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 5

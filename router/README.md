@@ -1,58 +1,33 @@
 # OpenSolen Router Sidecar (FreeLLMAPI)
 
-OpenSolen delegates LLM routing, provider failover, and free-tier model catalogs to a local **FreeLLMAPI** sidecar running on `http://localhost:3001/v1`.
+OpenSolen delegates LLM routing, provider failover, and free-tier model catalogs to a locked-down local **FreeLLMAPI** sidecar pinned to release **`v0.16.86`** (`e7950f788f49bc773ca04916ca0ade78517db491`).
 
-## 1. Clone FreeLLMAPI (Windows PowerShell)
+In desktop and staged builds, OpenSolen compiles `scripts/router/opensolen-host.ts` via `esbuild` into an ESM bundle (`router.mjs`) that:
+- Binds strictly to an OS-assigned ephemeral loopback port (`127.0.0.1:0`) and emits `OPENSOLEN_ROUTER_READY {"host":"127.0.0.1","port":<actual_port>}` — eliminating `:3001` port conflicts.
+- Disables upstream's React dashboard and Premium UI (`serveStaticAssets: false`).
+- Runs with zero idle outbound traffic (only local retention sweep + smart `startCooldownProbe` when keys are actively cooling).
+- Strips LGPL-3.0-or-later `sharp` / `libvips` (`IMAGE_NORMALIZE=off`); OpenSolen normalizes vision images natively in Python via MIT-CMU Pillow.
+
+See `docs/UPSTREAM_SYNC.md` for the full upgrade and verification playbook.
+
+## Local Development Checkout
 
 ```powershell
 cd router
 git clone https://github.com/tashfeenahmed/freellmapi.git
 cd freellmapi
+git fetch --depth 1 origin tag v0.16.86
+git checkout --detach e7950f788f49bc773ca04916ca0ade78517db491
 ```
 
-## 2. Generate `ENCRYPTION_KEY` & Create `.env`
-
-Copy `router/env.example` into `router/freellmapi/.env` and populate a 64-character hex `ENCRYPTION_KEY`:
+Build OpenSolen's custom router bundle:
 
 ```powershell
-Copy-Item ..\env.example .env
-
-# Generate a cryptographically random 64-hex-char key with Node 20+
-$key = node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-
-(Get-Content .env) -replace 'replace-with-64-hex-chars', $key | Set-Content .env
+node scripts/router/build-router.mjs
 ```
 
-Verify `.env` contains:
-
-```env
-PORT=3001
-HOST_BIND=127.0.0.1
-ENCRYPTION_KEY=<your-64-hex-char-key>
-FREELLMAPI_CONTEXT_HANDOFF=on_model_switch
-```
-
-## 3. Run FreeLLMAPI
-
-### Option A: Node 20+
+Run the 8-test router contract suite:
 
 ```powershell
-cd router\freellmapi
-npm install
-npm run build
-npm start
+node --test tests/router_contracts/contract-*.test.mjs
 ```
-
-### Option B: Docker Compose
-
-```powershell
-cd router\freellmapi
-docker compose up -d --build
-```
-
-## 4. Connect to OpenSolen Backend
-
-Once FreeLLMAPI is running on port `3001`:
-1. Add your provider API keys and create a client API key in FreeLLMAPI.
-2. Copy `backend/env.example` to `backend/.env` and set `FREELLMAPI_API_KEY` to your generated key.
-3. Verify health by calling `GET /api/health` on the OpenSolen backend (`http://127.0.0.1:8080`).

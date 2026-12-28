@@ -227,6 +227,7 @@ def default_settings_payload() -> dict[str, Any]:
             "default_model": settings.default_model or "auto",
             "quick_model": getattr(settings, "quick_model", "auto") or "auto",
             "model_routing_enabled": bool(settings.model_routing_enabled),
+            "auto_check_cooldowns": True,
             "active_provider": "free_router",
             "ollama_base_url": "http://127.0.0.1:11434",
             "lmstudio_base_url": "http://127.0.0.1:1234/v1",
@@ -594,10 +595,15 @@ class SettingsStore:
                     combined_recent,
                     new_workspace_dir or old_workspace_dir or str(settings.workspace_path),
                 )
-            if isinstance(updated.get("models"), dict) and "custom_base_url" in updated["models"]:
-                updated["models"]["custom_base_url"] = validate_custom_base_url(
-                    updated["models"].get("custom_base_url")
-                )
+            if isinstance(updated.get("models"), dict):
+                if "custom_base_url" in updated["models"]:
+                    updated["models"]["custom_base_url"] = validate_custom_base_url(
+                        updated["models"].get("custom_base_url")
+                    )
+                auto_check = bool(updated["models"].get("auto_check_cooldowns", True))
+                updated["models"]["auto_check_cooldowns"] = auto_check
+                os.environ["COOLDOWN_PROBE_DISABLED"] = "0" if auto_check else "1"
+                os.environ["OPENSOLEN_COOLDOWN_PROBE_DISABLED"] = "0" if auto_check else "1"
 
             # Sync catalog_sync_disabled across privacy & about tabs
             if "about" in non_secret_patch and isinstance(non_secret_patch["about"], dict):

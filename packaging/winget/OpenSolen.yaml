@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.12.0.schema.json
 PackageIdentifier: OpenSolen.OpenSolen
-PackageVersion: 2.1.0
+PackageVersion: 2.1.1
 PackageLocale: en-US
 Publisher: OpenSolen
 PublisherUrl: https://github.com/Mo-H101/opensolen
@@ -30,7 +30,7 @@ Tags:
   - ollama
   - privacy
   - rag
-ReleaseNotesUrl: https://github.com/Mo-H101/opensolen/releases/tag/v2.1.0
+ReleaseNotesUrl: https://github.com/Mo-H101/opensolen/releases/tag/v2.1.1
 InstallerType: nullsoft
 Scope: user
 InstallModes:
@@ -42,7 +42,7 @@ InstallerSwitches:
 UpgradeBehavior: install
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/Mo-H101/opensolen/releases/download/v2.1.0/OpenSolen-Setup.exe
+    InstallerUrl: https://github.com/Mo-H101/opensolen/releases/download/v2.1.1/OpenSolen-Setup.exe
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
 ManifestType: singleton
 ManifestVersion: 1.12.0

@@ -7,12 +7,21 @@ import {
 
 export { initDesktopBootstrap } from './desktopIpc';
 
+export type ModelExecutionStatus = 'ready' | 'cooldown' | 'paused' | 'invalid' | 'needs_key';
+
 export interface ModelItem {
   id: string;
   owned_by: string;
   name?: string;
+  platform?: string;
   provider?: string;
   provider_label?: string;
+  qualified_model_id?: string;
+  source?: string;
+  execution_status?: ModelExecutionStatus;
+  router_model_id?: number | null;
+  key_id?: number | null;
+  cooldown_label?: string | null;
   loaded?: boolean;
 }
 
@@ -20,7 +29,62 @@ export interface ModelsResponse {
   default: string;
   online: boolean;
   error: string | null;
+  ready_count?: number;
+  cooling_count?: number;
+  invalid_count?: number;
   models: ModelItem[];
+}
+
+export type KeyCapacityStatus = 'ready' | 'paused' | 'cooldown' | 'invalid';
+
+export interface ProviderKeyItem {
+  id: number;
+  platform: string;
+  provider_label: string;
+  label: string;
+  masked_key: string;
+  enabled: boolean;
+  raw_status: string;
+  capacity_status: KeyCapacityStatus;
+  unroutable: boolean;
+  resume_at: string | null;
+  cooldown_label: string | null;
+  last_checked_at: string | null;
+  last_healthy_at: string | null;
+  last_health_error: string | null;
+  model_count: number | null;
+  base_url?: string | null;
+}
+
+export interface ProviderKeysResponse {
+  keys: ProviderKeyItem[];
+  total_keys: number;
+  ready_count: number;
+  paused_count: number;
+  cooldown_count: number;
+  invalid_count: number;
+  any_cooling: boolean;
+  auto_check_cooldowns: boolean;
+}
+
+export interface PlatformDirectoryEntry {
+  id: string;
+  display_name: string;
+  category: 'chat' | 'keyless' | 'search' | 'media' | 'embeddings' | 'local' | string;
+  description: string;
+  requires_key: boolean;
+  key_url: string;
+  popular: boolean;
+  model_count: number;
+  configured_key_count: number;
+  keyless_available: boolean;
+  search_engines_count: number;
+  decision_models_count: number;
+}
+
+export interface PlatformDirectoryResponse {
+  total: number;
+  platforms: PlatformDirectoryEntry[];
 }
 
 export interface AssistantProfile {
@@ -523,6 +587,10 @@ export interface StreamCallbacks {
   onSources?: (data: { sources: RagSourceCitation[]; web_sources?: WebSourceCitation[] }) => void;
   onMeta?: (data: {
     routed_via?: string | null;
+    served_provider?: string | null;
+    served_model?: string | null;
+    fallback_attempts?: number;
+    fallback_trail_summary?: string | null;
     mode?: string;
     auto_mode?: boolean;
     mode_reason?: string;
@@ -752,9 +820,88 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function fetchModels(refresh = false): Promise<ModelsResponse> {
-  const res = await apiFetch(refresh ? '/api/models?refresh=true' : '/api/models');
+export async function fetchModels(
+  refresh = false,
+  options?: { readyOnly?: boolean; hideInvalid?: boolean }
+): Promise<ModelsResponse> {
+  const params = new URLSearchParams();
+  if (refresh) params.set('refresh', 'true');
+  if (options?.readyOnly) params.set('ready_only', 'true');
+  if (options?.hideInvalid) params.set('hide_invalid', 'true');
+  const qs = params.toString();
+  const res = await apiFetch(qs ? `/api/models?${qs}` : '/api/models');
   return parseJsonResponse<ModelsResponse>(res);
+}
+
+export async function muteRouterModel(modelDbId: number, enabled = false): Promise<{ id: number; enabled: boolean }> {
+  const res = await apiFetch(`/api/models/${modelDbId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  return parseJsonResponse<{ id: number; enabled: boolean }>(res);
+}
+
+export async function fetchProviderKeys(): Promise<ProviderKeysResponse> {
+  const res = await apiFetch('/api/providers/keys');
+  return parseJsonResponse<ProviderKeysResponse>(res);
+}
+
+export async function fetchProviderDirectory(): Promise<PlatformDirectoryResponse> {
+  const res = await apiFetch('/api/providers/directory');
+  return parseJsonResponse<PlatformDirectoryResponse>(res);
+}
+
+export async function addProviderKey(payload: {
+  platform: string;
+  key?: string;
+  label?: string;
+  base_url?: string;
+}): Promise<Record<string, unknown>> {
+  const res = await apiFetch('/api/providers/keys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<Record<string, unknown>>(res);
+}
+
+export async function toggleProviderKey(keyId: number, enabled: boolean): Promise<Record<string, unknown>> {
+  const res = await apiFetch(`/api/providers/keys/${keyId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  return parseJsonResponse<Record<string, unknown>>(res);
+}
+
+export async function togglePlatformKeys(platform: string, enabled: boolean): Promise<Record<string, unknown>> {
+  const res = await apiFetch(`/api/providers/platform/${encodeURIComponent(platform)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  return parseJsonResponse<Record<string, unknown>>(res);
+}
+
+export async function deleteProviderKey(keyId: number): Promise<Record<string, unknown>> {
+  const res = await apiFetch(`/api/providers/keys/${keyId}`, { method: 'DELETE' });
+  return parseJsonResponse<Record<string, unknown>>(res);
+}
+
+export async function checkSingleProviderKey(keyId: number): Promise<{ keyId: number; status: string }> {
+  const res = await apiFetch(`/api/providers/keys/${keyId}/check`, { method: 'POST' });
+  return parseJsonResponse<{ keyId: number; status: string }>(res);
+}
+
+export async function checkAllProvidersAvailability(): Promise<ProviderKeysResponse & { ok: boolean }> {
+  const res = await apiFetch('/api/providers/check-availability', { method: 'POST' });
+  return parseJsonResponse<ProviderKeysResponse & { ok: boolean }>(res);
+}
+
+export async function resetAllProviderCooldowns(): Promise<{ ok: boolean }> {
+  const res = await apiFetch('/api/providers/reset-cooldown', { method: 'POST' });
+  return parseJsonResponse<{ ok: boolean }>(res);
 }
 
 export async function fetchAssistants(): Promise<AssistantProfile[]> {
@@ -2272,6 +2419,7 @@ export interface SettingsPayload {
     default_model: string;
     quick_model: string;
     model_routing_enabled: boolean;
+    auto_check_cooldowns?: boolean;
     active_provider: string;
     ollama_base_url: string;
     lmstudio_base_url: string;

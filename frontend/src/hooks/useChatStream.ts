@@ -475,7 +475,17 @@ export function useChatStream({
                 )
               );
             },
-            onMeta: ({ routed_via, mode, auto_mode, routing_tier, escalated }) => {
+            onMeta: ({
+              routed_via,
+              served_provider,
+              served_model,
+              fallback_attempts,
+              fallback_trail_summary,
+              mode,
+              auto_mode,
+              routing_tier,
+              escalated,
+            }) => {
               setConversations((prev) =>
                 prev.map((c) =>
                   c.id === resolvedConvId
@@ -486,6 +496,14 @@ export function useChatStream({
                             ? {
                                 ...m,
                                 routedVia: routed_via ?? m.routedVia,
+                                servedProvider: served_provider ?? m.servedProvider,
+                                servedModel: served_model ?? m.servedModel,
+                                fallbackAttempts:
+                                  typeof fallback_attempts === 'number'
+                                    ? fallback_attempts
+                                    : m.fallbackAttempts,
+                                fallbackTrailSummary:
+                                  fallback_trail_summary ?? m.fallbackTrailSummary,
                                 mode: mode ?? m.mode,
                                 autoMode: auto_mode !== undefined ? auto_mode : m.autoMode,
                                 routingTier: routing_tier ?? m.routingTier,

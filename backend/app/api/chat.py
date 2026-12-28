@@ -802,6 +802,10 @@ async def chat_stream_endpoint(
                     "meta",
                     {
                         "routed_via": outcome.routed_via,
+                        "served_provider": outcome.served_provider,
+                        "served_model": outcome.served_model,
+                        "fallback_attempts": outcome.fallback_attempts,
+                        "fallback_trail_summary": outcome.fallback_trail_summary,
                         "mode": "research" if body.deep_research else resolved_mode,
                         "auto_mode": False if body.deep_research else is_auto_mode,
                         "mode_reason": "Deep Research Mode" if body.deep_research else mode_reason,
@@ -814,12 +818,14 @@ async def chat_stream_endpoint(
         except asyncio.CancelledError:
             outcome.stopped = True
         except FreeLLMAPIError as exc:
+            err_lower = str(exc).lower()
+            is_rate_limit = any(tok in err_lower for tok in ("429", "rate limit", "cooldown", "free limit", "exhaust"))
             if outcome.final_text.strip():
                 outcome.incomplete = True
-                outcome.incomplete_reason = "rate_limit" if "429" in str(exc).lower() or "rate" in str(exc).lower() else "provider_error"
+                outcome.incomplete_reason = "rate_limit" if is_rate_limit else "provider_error"
                 outcome.resume_available = True
             else:
-                _publish("error", {"error": redact_text(str(exc))})
+                _publish("error", {"error": redact_text(str(exc)), "rate_limited": is_rate_limit})
         except Exception as exc:
             logger.exception("Unexpected error in chat stream for %s: %s", conv_id, redact_text(str(exc)))
             if outcome.final_text.strip():
@@ -854,6 +860,14 @@ async def chat_stream_endpoint(
             if generated_research_plan is not None:
                 msg_metadata["research_plan"] = generated_research_plan
                 msg_metadata["status"] = "awaiting_approval"
+            if outcome.served_provider:
+                msg_metadata["served_provider"] = outcome.served_provider
+            if outcome.served_model:
+                msg_metadata["served_model"] = outcome.served_model
+            if outcome.fallback_attempts > 0:
+                msg_metadata["fallback_attempts"] = outcome.fallback_attempts
+            if outcome.fallback_trail_summary:
+                msg_metadata["fallback_trail_summary"] = outcome.fallback_trail_summary
 
             should_save_assistant = bool(
                 outcome.final_text
@@ -939,6 +953,10 @@ async def chat_stream_endpoint(
             "conversation_id": conv_id,
             "message_id": assistant_msg_id,
             "routed_via": outcome.routed_via,
+            "served_provider": outcome.served_provider,
+            "served_model": outcome.served_model,
+            "fallback_attempts": outcome.fallback_attempts,
+            "fallback_trail_summary": outcome.fallback_trail_summary,
             "mode": "research" if body.deep_research else resolved_mode,
             "auto_mode": False if body.deep_research else is_auto_mode,
             "stopped": outcome.stopped,

@@ -40,6 +40,7 @@ from app.api.notebooks import router as notebooks_router
 from app.api.onboarding import router as onboarding_router
 from app.api.packs import router as packs_router
 from app.api.personas import router as personas_router
+from app.api.providers import router as providers_router
 from app.api.research import router as research_router
 from app.api.search import router as search_router
 from app.api.security import router as security_router
@@ -468,6 +469,7 @@ app.include_router(packs_router)
 app.include_router(network_router)
 app.include_router(settings_router)
 app.include_router(personas_router)
+app.include_router(providers_router)
 
 
 @app.post("/internal/shutdown")

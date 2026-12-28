@@ -29,6 +29,10 @@ export interface UIMessage {
   attachedFiles?: AttachedFileMeta[];
   reasoning?: string | null;
   routedVia?: string | null;
+  servedProvider?: string | null;
+  servedModel?: string | null;
+  fallbackAttempts?: number;
+  fallbackTrailSummary?: string | null;
   mode?: string | null;
   autoMode?: boolean;
   escalated?: boolean;
@@ -325,6 +329,10 @@ export function mapBackendMessages(raw: BackendMessage[]): UIMessage[] {
         images: m.images && m.images.length > 0 ? m.images : undefined,
         reasoning: parsed.reasoning,
         routedVia: m.routed_via || null,
+        servedProvider: typeof meta.served_provider === 'string' ? meta.served_provider : null,
+        servedModel: typeof meta.served_model === 'string' ? meta.served_model : null,
+        fallbackAttempts: typeof meta.fallback_attempts === 'number' ? meta.fallback_attempts : 0,
+        fallbackTrailSummary: typeof meta.fallback_trail_summary === 'string' ? meta.fallback_trail_summary : null,
         planSteps: pendingPlanSteps.length > 0 ? pendingPlanSteps : undefined,
         toolActivities: hydratedTools.length > 0 ? hydratedTools : undefined,
         webSources: webSources && webSources.length > 0 ? webSources : undefined,

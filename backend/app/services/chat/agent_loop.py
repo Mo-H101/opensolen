@@ -200,6 +200,11 @@ def _persist_tool_images(
 class AgentLoopOutcome:
     final_text: str = ""
     routed_via: Optional[str] = None
+    served_provider: Optional[str] = None
+    served_model: Optional[str] = None
+    fallback_attempts: int = 0
+    fallback_trail: Optional[str] = None
+    fallback_trail_summary: Optional[str] = None
     stopped: bool = False
     error: Optional[str] = None
     rounds: int = 0
@@ -843,6 +848,8 @@ async def run_agentic_stream(
                 c for c in candidates if c != active_model and c not in attempted_models
             ]
 
+            if conversation_id:
+                payload["_session_id"] = conversation_id
             try:
                 async for used_model, chunk in _stream_with_fallback(payload, remaining_candidates):
                     if used_model != active_model:
@@ -856,7 +863,21 @@ async def run_agentic_stream(
                     chunk_type = chunk.get("type")
                     if chunk_type == "meta":
                         outcome.routed_via = chunk.get("routed_via")
-                        yield ("meta", {"routed_via": outcome.routed_via})
+                        outcome.served_provider = chunk.get("served_provider")
+                        outcome.served_model = chunk.get("served_model")
+                        outcome.fallback_attempts = int(chunk.get("fallback_attempts") or 0)
+                        outcome.fallback_trail = chunk.get("fallback_trail")
+                        outcome.fallback_trail_summary = chunk.get("fallback_trail_summary")
+                        yield (
+                            "meta",
+                            {
+                                "routed_via": outcome.routed_via,
+                                "served_provider": outcome.served_provider,
+                                "served_model": outcome.served_model,
+                                "fallback_attempts": outcome.fallback_attempts,
+                                "fallback_trail_summary": outcome.fallback_trail_summary,
+                            },
+                        )
                     elif chunk_type == "delta":
                         emitted_any_in_attempt = True
                         content = _INTERNAL_XML_TAG_RE.sub("", chunk.get("content") or "")
@@ -1956,13 +1977,16 @@ async def run_agentic_stream(
     # If max rounds reached without a final text response, do one final answer pass without tools
     if not cancel_event.is_set() and not await _is_disconnected(request):
         final_parts: list[str] = []
+        final_payload: dict[str, Any] = {
+            "model": active_model,
+            "messages": prune_rolling_tool_history(working_messages),
+            "temperature": temperature,
+            "stream": True,
+        }
+        if conversation_id:
+            final_payload["_session_id"] = conversation_id
         async for _used_model, chunk in _stream_with_fallback(
-            {
-                "model": active_model,
-                "messages": prune_rolling_tool_history(working_messages),
-                "temperature": temperature,
-                "stream": True,
-            },
+            final_payload,
             candidates,
         ):
             if cancel_event.is_set() or await _is_disconnected(request):
@@ -1971,7 +1995,21 @@ async def run_agentic_stream(
             chunk_type = chunk.get("type")
             if chunk_type == "meta":
                 outcome.routed_via = chunk.get("routed_via")
-                yield ("meta", {"routed_via": outcome.routed_via})
+                outcome.served_provider = chunk.get("served_provider")
+                outcome.served_model = chunk.get("served_model")
+                outcome.fallback_attempts = int(chunk.get("fallback_attempts") or 0)
+                outcome.fallback_trail = chunk.get("fallback_trail")
+                outcome.fallback_trail_summary = chunk.get("fallback_trail_summary")
+                yield (
+                    "meta",
+                    {
+                        "routed_via": outcome.routed_via,
+                        "served_provider": outcome.served_provider,
+                        "served_model": outcome.served_model,
+                        "fallback_attempts": outcome.fallback_attempts,
+                        "fallback_trail_summary": outcome.fallback_trail_summary,
+                    },
+                )
             elif chunk_type == "delta":
                 content = chunk.get("content") or ""
                 reasoning = chunk.get("reasoning")

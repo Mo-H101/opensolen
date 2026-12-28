@@ -102,6 +102,101 @@ def extract_model_platform(model_id: str) -> Optional[str]:
     return _PROVIDER_PREFIX_ALIASES.get(prefix, prefix)
 
 
+def _humanize_failure_reason(raw_reason: str) -> str:
+    low = raw_reason.strip().lower()
+    if not low:
+        return "unavailable"
+    if any(tok in low for tok in ("429", "rate", "limit", "quota", "cooldown", "throttl")):
+        return "rate-limited"
+    if any(tok in low for tok in ("timeout", "timed out", "504", "408")):
+        return "timed out"
+    if any(tok in low for tok in ("401", "403", "auth", "key", "unauthorized")):
+        return "key rejected"
+    if any(tok in low for tok in ("404", "410", "not found", "retired")):
+        return "model unavailable"
+    if any(tok in low for tok in ("500", "502", "503", "overload", "upstream")):
+        return "temporarily unavailable"
+    return "unavailable"
+
+
+def parse_routing_provenance(
+    routed_via: Optional[str],
+    fallback_attempts: Optional[str] = None,
+    fallback_trail: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Convert raw router provenance headers (`X-Routed-Via`, `X-Fallback-Attempts`,
+    `X-Fallback-Trail`) into clean, human-readable OpenSolen metadata.
+    """
+    from app.services.llm.platform_directory import format_provider_label
+
+    cleaned_via = (routed_via or "").strip() or None
+    served_provider: Optional[str] = None
+    served_model: Optional[str] = None
+    if cleaned_via:
+        if "/" in cleaned_via:
+            plat_part, model_part = cleaned_via.split("/", 1)
+            served_provider = format_provider_label(plat_part)
+            served_model = model_part.strip() or cleaned_via
+        elif ":" in cleaned_via:
+            plat_part, model_part = cleaned_via.split(":", 1)
+            served_provider = format_provider_label(plat_part)
+            served_model = model_part.strip() or cleaned_via
+        else:
+            served_provider = format_provider_label(cleaned_via)
+            served_model = cleaned_via
+
+    attempts_int = 0
+    if fallback_attempts is not None and str(fallback_attempts).strip():
+        try:
+            attempts_int = max(0, int(str(fallback_attempts).strip()))
+        except ValueError:
+            attempts_int = 0
+
+    trail_raw = (fallback_trail or "").strip() or None
+    trail_steps: list[str] = []
+    if trail_raw:
+        raw_parts = [p.strip() for p in trail_raw.replace("->", ",").replace(";", ",").split(",") if p.strip()]
+        for part in raw_parts:
+            # Formats seen in router: "openrouter/model:429", "openrouter:rate_limit", "google (429)"
+            if "(" in part and ")" in part:
+                head, rest = part.split("(", 1)
+                reason = _humanize_failure_reason(rest.rstrip(")").strip())
+                plat = head.strip().split("/", 1)[0].split(":", 1)[0].strip()
+                trail_steps.append(f"{format_provider_label(plat)} {reason}")
+            elif ":" in part:
+                head, reason_raw = part.rsplit(":", 1)
+                plat = head.strip().split("/", 1)[0].strip()
+                reason = _humanize_failure_reason(reason_raw)
+                trail_steps.append(f"{format_provider_label(plat)} {reason}")
+            else:
+                plat = part.split("/", 1)[0].strip()
+                trail_steps.append(f"{format_provider_label(plat)} unavailable")
+        if attempts_int == 0 and trail_steps:
+            attempts_int = len(trail_steps)
+
+    fallback_trail_summary: Optional[str] = None
+    if attempts_int > 0:
+        if trail_steps:
+            deduped = list(dict.fromkeys(trail_steps))
+            if served_provider:
+                fallback_trail_summary = f"{' → '.join(deduped)} → served by {served_provider}"
+            else:
+                fallback_trail_summary = " → ".join(deduped)
+        elif served_provider:
+            plural = "attempt" if attempts_int == 1 else "attempts"
+            fallback_trail_summary = f"Auto-switched after {attempts_int} fallback {plural} → served by {served_provider}"
+
+    return {
+        "routed_via": cleaned_via,
+        "served_provider": served_provider,
+        "served_model": served_model,
+        "fallback_attempts": attempts_int,
+        "fallback_trail": trail_raw,
+        "fallback_trail_summary": fallback_trail_summary,
+    }
+
+
 def is_virtual_alias_model(model_id: str) -> bool:
     """Return True for router virtual aliases (`fusion`, `claude-*`, `auto:*`) not backed by a single model."""
     low = str(model_id or "").strip().lower()
@@ -353,13 +448,20 @@ class FreeLLMAPIClient:
             return router_token
         return (settings.freellmapi_api_key or "").strip()
 
-    def _headers(self, include_content_type: bool = True) -> dict[str, str]:
+    def _headers(
+        self,
+        include_content_type: bool = True,
+        session_id: Optional[str] = None,
+    ) -> dict[str, str]:
         headers: dict[str, str] = {}
         if include_content_type:
             headers["Content-Type"] = "application/json"
         api_key = self._effective_api_key()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        cleaned_session = str(session_id or "").strip()
+        if cleaned_session:
+            headers["x-session-id"] = cleaned_session
         return headers
 
     def _parse_router_error_payload(self, body: str) -> tuple[str | None, str | None]:
@@ -539,6 +641,8 @@ class FreeLLMAPIClient:
     async def achat_messages(
         self,
         payload: dict[str, Any],
+        *,
+        session_id: Optional[str] = None,
     ) -> tuple[dict[str, Any], Optional[str]]:
         """
         Send a non-streaming OpenAI chat-completions payload to FreeLLMAPI
@@ -546,6 +650,7 @@ class FreeLLMAPIClient:
         Returns (response_json, routed_via).
         """
         request_payload = dict(payload)
+        effective_session_id = session_id or request_payload.pop("_session_id", None)
         request_payload["stream"] = False
         local_target = self.resolve_direct_local_target(str(request_payload.get("model") or ""))
 
@@ -577,13 +682,13 @@ class FreeLLMAPIClient:
             client = await self._get_client()
             response = await client.post(
                 url,
-                headers=self._headers(include_content_type=True),
+                headers=self._headers(include_content_type=True, session_id=effective_session_id),
                 json=request_payload,
             )
             if response.status_code == 401 and self._read_local_router_unified_key(force_refresh=True):
                 response = await client.post(
                     url,
-                    headers=self._headers(include_content_type=True),
+                    headers=self._headers(include_content_type=True, session_id=effective_session_id),
                     json=request_payload,
                 )
             if response.status_code == 503:
@@ -595,7 +700,7 @@ class FreeLLMAPIClient:
                     if sync_res.get("synced") and sync_res.get("synced_platforms"):
                         response = await client.post(
                             url,
-                            headers=self._headers(include_content_type=True),
+                            headers=self._headers(include_content_type=True, session_id=effective_session_id),
                             json=request_payload,
                         )
             if (
@@ -607,7 +712,7 @@ class FreeLLMAPIClient:
                 request_payload = {**request_payload, "model": "auto"}
                 response = await client.post(
                     url,
-                    headers=self._headers(include_content_type=True),
+                    headers=self._headers(include_content_type=True, session_id=effective_session_id),
                     json=request_payload,
                 )
         except httpx.TimeoutException as exc:
@@ -618,6 +723,9 @@ class FreeLLMAPIClient:
         if response.status_code >= 400:
             if self._is_rate_limit_or_cooldown_error(response.status_code, response.text):
                 self.mark_rate_pressure()
+                from app.services.llm.router_admin_client import router_admin_client
+
+                asyncio.create_task(router_admin_client.maybe_trigger_early_recovery(reason="chat_429"))
             raise FreeLLMAPIHTTPError(
                 response.status_code,
                 self._safe_error(response.status_code, response.text),
@@ -629,18 +737,21 @@ class FreeLLMAPIClient:
     async def achat_stream_messages(
         self,
         payload: dict[str, Any],
+        *,
+        session_id: Optional[str] = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """
         Stream an OpenAI chat-completions payload from FreeLLMAPI
         (or directly from local LM Studio / Ollama for `lmstudio/*` and `ollama/*`).
 
         Yields structured dicts:
-        - {"type": "meta", "routed_via": str} (when X-Routed-Via header is present)
+        - {"type": "meta", "routed_via": str, "served_provider": str, "served_model": str, "fallback_attempts": int, "fallback_trail_summary": str | None}
         - {"type": "delta", "content": str, "reasoning": str | None, "tool_calls": list | None, "chunk": dict}
         - {"type": "usage", "usage": dict}
         - {"type": "error", "error": str}
         """
         request_payload = dict(payload)
+        effective_session_id = session_id or request_payload.pop("_session_id", None)
         request_payload["stream"] = True
         local_target = self.resolve_direct_local_target(str(request_payload.get("model") or ""))
         if local_target is not None:
@@ -671,7 +782,7 @@ class FreeLLMAPIClient:
                 req_headers = (
                     {"Content-Type": "application/json", "Authorization": "Bearer local"}
                     if is_direct_local
-                    else self._headers(include_content_type=True)
+                    else self._headers(include_content_type=True, session_id=effective_session_id)
                 )
                 async with client.stream(
                     "POST",
@@ -704,6 +815,9 @@ class FreeLLMAPIClient:
                         if not retry_after_sync:
                             if self._is_rate_limit_or_cooldown_error(response.status_code, err_body):
                                 self.mark_rate_pressure()
+                                from app.services.llm.router_admin_client import router_admin_client
+
+                                asyncio.create_task(router_admin_client.maybe_trigger_early_recovery(reason="chat_stream_429"))
                             raise FreeLLMAPIHTTPError(
                                 response.status_code,
                                 self._safe_error(response.status_code, err_body),
@@ -713,13 +827,18 @@ class FreeLLMAPIClient:
                         fallback_attempts = response.headers.get("x-fallback-attempts")
                         fallback_trail = response.headers.get("x-fallback-trail")
                         if routed_via or fallback_attempts or fallback_trail:
-                            meta_evt: dict[str, Any] = {"type": "meta"}
-                            if routed_via:
-                                meta_evt["routed_via"] = routed_via.strip()
-                            if fallback_attempts:
+                            prov = parse_routing_provenance(
+                                routed_via,
+                                fallback_attempts,
+                                fallback_trail,
+                            )
+                            meta_evt: dict[str, Any] = {
+                                "type": "meta",
+                                **prov,
+                                "fallback_attempts_count": prov["fallback_attempts"],
+                            }
+                            if fallback_attempts is not None and fallback_attempts.strip():
                                 meta_evt["fallback_attempts"] = fallback_attempts.strip()
-                            if fallback_trail:
-                                meta_evt["fallback_trail"] = fallback_trail.strip()
                             yield meta_evt
 
                         lines_iter = response.aiter_lines().__aiter__()

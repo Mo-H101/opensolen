@@ -2794,6 +2794,7 @@ export default function App() {
           models={models}
           selectedModelId={selectedModelId}
           onSelectModel={handleSelectModel}
+          onRefreshModels={handleModelsRefresh}
           escalate={escalate}
           onToggleEscalate={() => setEscalate((prev) => !prev)}
           incognito={Boolean(activeConversation ? activeConversation.incognito : incognitoMode)}

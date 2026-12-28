@@ -13,13 +13,23 @@ import {
   Menu,
   MoreHorizontal,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
+  Trash2,
   Volume2,
   X,
   Zap,
 } from 'lucide-react';
-import { ModelItem, NotebookSummary, TTSModelsReady, TTSVoiceOption } from '../api/opensolen';
+import {
+  ModelItem,
+  NotebookSummary,
+  TTSModelsReady,
+  TTSVoiceOption,
+  checkAllProvidersAvailability,
+  deleteProviderKey,
+  muteRouterModel,
+} from '../api/opensolen';
 import { DEFAULT_TTS_VOICES } from '../hooks/useLocalTTS';
 import { UIConversation } from '../types/chat';
 import {
@@ -60,6 +70,7 @@ interface ChatHeaderProps {
   models: ModelItem[];
   selectedModelId: string;
   onSelectModel: (id: string) => void;
+  onRefreshModels?: () => void | Promise<void>;
   escalate: boolean;
   onToggleEscalate: () => void;
   incognito?: boolean;
@@ -107,6 +118,7 @@ function getModelDisplayName(model: ModelItem): string {
 
 function formatProviderLabel(ownedBy?: string, model?: ModelItem): string {
   if (model) {
+    if (model.id === 'auto') return 'Auto Router';
     if (model.provider_label && model.provider_label.trim()) return model.provider_label.trim();
     if (isLmStudioModel(model)) return 'LM Studio (Local)';
     if (isOllamaModel(model)) return 'Ollama (Local)';
@@ -116,6 +128,20 @@ function formatProviderLabel(ownedBy?: string, model?: ModelItem): string {
     return 'Model Router';
   }
   return raw;
+}
+
+const MODEL_PICKER_READY_KEY = 'opensolen.modelPicker.readyOnly';
+const MODEL_PICKER_HIDE_INVALID_KEY = 'opensolen.modelPicker.hideInvalid';
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+  } catch {
+    // Ignore storage errors
+  }
+  return fallback;
 }
 
 function getModelGroupLabel(model: ModelItem): string {
@@ -136,6 +162,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   models,
   selectedModelId,
   onSelectModel,
+  onRefreshModels,
   escalate,
   onToggleEscalate,
   incognito = false,
@@ -160,7 +187,73 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
 }) => {
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState('');
+  const [readyOnly, setReadyOnly] = useState<boolean>(() => readStoredBool(MODEL_PICKER_READY_KEY, false));
+  const [hideInvalid, setHideInvalid] = useState<boolean>(() => readStoredBool(MODEL_PICKER_HIDE_INVALID_KEY, false));
+  const [mutedIds, setMutedIds] = useState<Set<string>>(() => new Set());
+  const [checkingAvailability, setCheckingAvailability] = useState(false);
   const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
+
+  const toggleReadyOnly = () => {
+    setReadyOnly((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(MODEL_PICKER_READY_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const toggleHideInvalid = () => {
+    setHideInvalid((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(MODEL_PICKER_HIDE_INVALID_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const hasCoolingModels = useMemo(
+    () => models.some((m) => m.execution_status === 'cooldown'),
+    [models]
+  );
+
+  const handleCheckAvailability = async () => {
+    if (checkingAvailability) return;
+    setCheckingAvailability(true);
+    try {
+      await checkAllProvidersAvailability();
+      await Promise.resolve(onRefreshModels?.());
+    } catch {
+      // Keep picker interactive even if probe fails
+    } finally {
+      setCheckingAvailability(false);
+    }
+  };
+
+  const handleMuteOrRemoveInvalid = async (e: React.MouseEvent, model: ModelItem) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setMutedIds((prev) => new Set(prev).add(model.id));
+    try {
+      if (typeof model.router_model_id === 'number') {
+        await muteRouterModel(model.router_model_id, false);
+      } else if (typeof model.key_id === 'number') {
+        await deleteProviderKey(model.key_id);
+      }
+      await Promise.resolve(onRefreshModels?.());
+    } catch {
+      setMutedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(model.id);
+        return next;
+      });
+    }
+  };
 
   const selectedModelItem = useMemo(
     () => models.find((m) => m.id === selectedModelId) || null,
@@ -181,20 +274,28 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
 
   const filteredModels = useMemo(() => {
     const q = modelSearchQuery.trim().toLowerCase();
-    if (!q) return models;
     return models.filter((m) => {
+      if (mutedIds.has(m.id)) return false;
+      const status = m.execution_status || 'ready';
+      if (m.id !== 'auto') {
+        if (readyOnly && status !== 'ready') return false;
+        if (hideInvalid && (status === 'invalid' || status === 'needs_key')) return false;
+      }
+      if (!q) return true;
       const providerLabel = formatProviderLabel(m.owned_by, m).toLowerCase();
       const displayName = getModelDisplayName(m).toLowerCase();
       const groupLabel = getModelGroupLabel(m).toLowerCase();
+      const platformSlug = (m.platform || m.provider || '').toLowerCase();
       return (
         m.id.toLowerCase().includes(q) ||
         displayName.includes(q) ||
         providerLabel.includes(q) ||
+        platformSlug.includes(q) ||
         groupLabel.includes(q) ||
         (m.id === 'auto' && 'auto model router'.includes(q))
       );
     });
-  }, [models, modelSearchQuery]);
+  }, [models, modelSearchQuery, readyOnly, hideInvalid, mutedIds]);
 
   const groupedModels = useMemo<ModelGroup[]>(() => {
     const groups = new Map<string, ModelItem[]>();
@@ -278,7 +379,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                   onInputValueChange={(val) => setModelSearchQuery(val)}
                   filter={null}
                 >
-                  <div className="p-2 border-b border-[var(--border-subtle)]">
+                  <div className="p-2 border-b border-[var(--border-subtle)] space-y-2">
                     <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-l3)] focus-within:border-[var(--focus-ring)] text-xs text-[var(--text-primary)]">
                       <Search className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
                       <ComboboxInput
@@ -296,12 +397,58 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                         </button>
                       )}
                     </div>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="model-filter-ready-only"
+                          aria-pressed={readyOnly}
+                          onClick={toggleReadyOnly}
+                          className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                            readyOnly
+                              ? 'border-[var(--accent-fill)] bg-[var(--accent-tint)] text-[var(--accent-text)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          Ready only
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="model-filter-hide-invalid"
+                          aria-pressed={hideInvalid}
+                          onClick={toggleHideInvalid}
+                          className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                            hideInvalid
+                              ? 'border-[var(--accent-fill)] bg-[var(--accent-tint)] text-[var(--accent-text)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          Hide invalid
+                        </button>
+                      </div>
+                      {hasCoolingModels && (
+                        <button
+                          type="button"
+                          data-testid="model-picker-check-availability"
+                          onClick={() => void handleCheckAvailability()}
+                          disabled={checkingAvailability}
+                          title="Check availability for cooling providers"
+                          aria-label="Check availability"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors disabled:opacity-60"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${checkingAvailability ? 'animate-spin' : ''}`} />
+                          <span>Check</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <ComboboxList>
                     {groupedModels.length === 0 ? (
                       <ComboboxEmpty>
-                        No models match &ldquo;{modelSearchQuery}&rdquo;
+                        {modelSearchQuery
+                          ? `No models match "${modelSearchQuery}"`
+                          : 'No models match the active filters'}
                       </ComboboxEmpty>
                     ) : (
                       groupedModels.map((group) => (
@@ -309,6 +456,12 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                           <ComboboxGroupLabel>{group.provider}</ComboboxGroupLabel>
                           {group.items.map((model) => {
                             const isAuto = model.id === 'auto';
+                            const status = model.execution_status || 'ready';
+                            const providerBadge = formatProviderLabel(model.owned_by, model);
+                            const canMuteInvalid =
+                              !isAuto &&
+                              status === 'invalid' &&
+                              (typeof model.router_model_id === 'number' || typeof model.key_id === 'number');
                             return (
                               <ComboboxItem key={model.id} value={model.id}>
                                 <div className="mt-0.5 p-1.5 rounded-lg bg-[var(--bg-l3)] shrink-0">
@@ -324,10 +477,43 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                                       {getModelDisplayName(model)}
                                     </span>
                                     <span className="inline-flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        data-testid={`model-origin-badge-${model.id}`}
+                                        className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-secondary)]"
+                                      >
+                                        {providerBadge === 'Model Router' ? 'Auto Router' : providerBadge}
+                                      </span>
                                       {model.loaded && (
                                         <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                                           Loaded
                                         </span>
+                                      )}
+                                      {status === 'cooldown' && (
+                                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--warning)]">
+                                          {model.cooldown_label || 'Cooldown'}
+                                        </span>
+                                      )}
+                                      {status === 'paused' && (
+                                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--text-muted)]">
+                                          Paused
+                                        </span>
+                                      )}
+                                      {status === 'invalid' && (
+                                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-l2)] text-[var(--danger)]">
+                                          Invalid
+                                        </span>
+                                      )}
+                                      {canMuteInvalid && (
+                                        <button
+                                          type="button"
+                                          data-testid={`mute-invalid-model-${model.id}`}
+                                          aria-label={`Mute or remove ${getModelDisplayName(model)}`}
+                                          title="Mute or remove invalid model"
+                                          onClick={(e) => void handleMuteOrRemoveInvalid(e, model)}
+                                          className="p-1 rounded-md text-[var(--danger)] hover:bg-[var(--bg-l3)] transition-colors"
+                                        >
+                                          <Trash2 className="w-3 h-3" />
+                                        </button>
                                       )}
                                       <ComboboxItemIndicator>
                                         <Check className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
@@ -337,7 +523,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                                   <p className="text-xs mt-0.5 leading-snug truncate text-[var(--text-secondary)]">
                                     {isAuto
                                       ? 'Mode-aware routing across Model Router providers'
-                                      : `Provider: ${formatProviderLabel(model.owned_by, model)}`}
+                                      : `Provider: ${providerBadge}`}
                                   </p>
                                 </div>
                               </ComboboxItem>
